@@ -43,13 +43,6 @@ type folderRequest struct {
 	WorkspaceRoot string `json:"workspace_root"`
 }
 
-type scheduleRequest struct {
-	Name            string `json:"name"`
-	Prompt          string `json:"prompt"`
-	WorkspaceRoot   string `json:"workspace_root"`
-	IntervalSeconds int64  `json:"interval_seconds"`
-}
-
 type respondRequest struct {
 	Response string `json:"response"`
 }
@@ -250,8 +243,6 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/v1/autonomous/", s.handleAutonomousSession)
 	mux.HandleFunc("/v1/folders", s.handleFolders)
 	mux.HandleFunc("/v1/folders/", s.handleFolder)
-	mux.HandleFunc("/v1/schedules", s.handleSchedules)
-	mux.HandleFunc("/v1/schedules/", s.handleSchedule)
 	mux.HandleFunc("/v1/shutdown", s.handleShutdown)
 	return mux
 }
@@ -653,69 +644,6 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request,
 		case <-ticker.C:
 		}
 	}
-}
-
-func (s *Server) handleSchedules(writer http.ResponseWriter, request *http.Request) {
-	switch request.Method {
-	case http.MethodGet:
-		schedules, err := s.store.ListSchedules(request.Context())
-		if err != nil {
-			writeError(writer, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(writer, http.StatusOK, schedules)
-	case http.MethodPost:
-		var input scheduleRequest
-		if err := decodeJSON(request, &input); err != nil {
-			writeError(writer, http.StatusBadRequest, err)
-			return
-		}
-		workspace, err := validateWorkspace(input.WorkspaceRoot)
-		if err != nil {
-			writeError(writer, http.StatusBadRequest, err)
-			return
-		}
-		if strings.TrimSpace(input.Prompt) == "" {
-			writeError(writer, http.StatusBadRequest, errors.New("prompt cannot be empty"))
-			return
-		}
-		name := strings.TrimSpace(input.Name)
-		if name == "" {
-			name = "scheduled task"
-		}
-		if err := store.ValidateScheduleName(name); err != nil {
-			writeError(writer, http.StatusBadRequest, err)
-			return
-		}
-		schedule, err := s.store.CreateSchedule(
-			request.Context(), name, input.Prompt, workspace,
-			time.Duration(input.IntervalSeconds)*time.Second,
-		)
-		if err != nil {
-			writeError(writer, http.StatusBadRequest, err)
-			return
-		}
-		writeJSON(writer, http.StatusCreated, schedule)
-	default:
-		methodNotAllowed(writer)
-	}
-}
-
-func (s *Server) handleSchedule(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodDelete {
-		methodNotAllowed(writer)
-		return
-	}
-	id := strings.Trim(strings.TrimPrefix(request.URL.Path, "/v1/schedules/"), "/")
-	if id == "" {
-		http.NotFound(writer, request)
-		return
-	}
-	if err := s.store.DeleteSchedule(request.Context(), id); err != nil {
-		writeError(writer, http.StatusNotFound, err)
-		return
-	}
-	writer.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleFolders(writer http.ResponseWriter, request *http.Request) {

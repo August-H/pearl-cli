@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/August-H/pearl-cli/internal/chatgpt"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/filelock"
 	"github.com/August-H/pearl-cli/internal/store"
@@ -602,11 +603,74 @@ func TestModelRefreshKeepsAListWhenACheckFails(t *testing.T) {
 	for _, catalog := range saved {
 		byProvider[catalog.provider] = catalog
 	}
-	if len(byProvider["claude"].models) != 2 || byProvider["claude"].err != nil {
-		t.Errorf("a failed check lost the list: %+v", byProvider["claude"])
+	if len(byProvider["claude"].models) != 2 || byProvider["claude"].err != nil || !byProvider["claude"].stale {
+		t.Errorf("a failed check lost the list or stale mark: %+v", byProvider["claude"])
 	}
 	if len(byProvider["chatgpt"].models) != 0 {
 		t.Errorf("a signed-out account kept its list: %+v", byProvider["chatgpt"])
+	}
+	started := stubModelCatalogRefresh(t)
+	failIfModelsLoad(t)
+	if _, err := loadModelPicker(context.Background(), "", false); err != nil {
+		t.Fatal(err)
+	}
+	if *started != 1 {
+		t.Fatalf("a stale list wasn't rechecked in the background: started=%d", *started)
+	}
+}
+
+func TestModelRefreshDropsStaleModelsOnSignInFailure(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	saveTestModelCatalogs(t, time.Hour)
+	useTestModelCatalogs(t, []modelCatalog{
+		{lab: "anthropic", provider: "claude", connected: true, err: fmt.Errorf("%w: not logged in", daemon.ErrSubscriptionInvalid)},
+		{lab: "openai", provider: "chatgpt", connected: true, err: fmt.Errorf("%w: ChatGPT session expired", chatgpt.ErrSignInRequired)},
+		{lab: "google", provider: "antigravity", connected: true, models: []daemon.AgentModel{{ID: "gemini-4-hydrogen-high", Name: "Gemini 4 Hydrogen (High)"}}},
+	})
+	refreshModelCatalogs(context.Background())
+	saved, _, ok := readSavedModelCatalogs()
+	if !ok {
+		t.Fatal("expected valid google models to remain saved")
+	}
+	byProvider := map[string]modelCatalog{}
+	for _, catalog := range saved {
+		byProvider[catalog.provider] = catalog
+	}
+	if len(byProvider["claude"].models) != 0 || byProvider["claude"].err == nil {
+		t.Errorf("expired claude sign-in kept stale models: %+v", byProvider["claude"])
+	}
+	if len(byProvider["chatgpt"].models) != 0 || byProvider["chatgpt"].err == nil {
+		t.Errorf("expired chatgpt sign-in kept stale models: %+v", byProvider["chatgpt"])
+	}
+	notice := modelCatalogNotice(saved)
+	for _, want := range []string{"Couldn't load Anthropic models:", "Couldn't load OpenAI models:"} {
+		if !strings.Contains(notice, want) {
+			t.Errorf("notice %q missing %q", notice, want)
+		}
+	}
+}
+
+func TestModelSetReportsCatalogFailureWhenModelIsMissing(t *testing.T) {
+	writeModelTestSettings(t, `{"provider":"chatgpt","model":"openrouter/free","chatgpt_model":"gpt-6.1-sol"}`)
+	useTestModelCatalogs(t, []modelCatalog{
+		{lab: "openai", provider: "chatgpt", connected: true, err: fmt.Errorf("%w: ChatGPT session expired", chatgpt.ErrSignInRequired)},
+	})
+	oldStderr := os.Stderr
+	readPipe, writePipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = writePipe
+	code := setModel("gpt-6.2-sol")
+	_ = writePipe.Close()
+	os.Stderr = oldStderr
+	stderr, _ := io.ReadAll(readPipe)
+	_ = readPipe.Close()
+	if code == 0 {
+		t.Fatal("accepted unavailable model")
+	}
+	if !strings.Contains(string(stderr), "ChatGPT session expired") {
+		t.Fatalf("stderr = %q, want sign-in error detail", string(stderr))
 	}
 }
 

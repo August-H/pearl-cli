@@ -628,9 +628,6 @@ func jobsListPreloadCommand(job store.Job) string {
 		return ""
 	}
 	command := action + " " + dashboardEscapeCommandArgument(job.ID)
-	if action == "respond" {
-		command += " "
-	}
 	return command
 }
 

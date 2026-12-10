@@ -317,27 +317,3 @@ func (c *daemonClient) streamEvents(
 	}
 	return scanner.Err()
 }
-
-func (c *daemonClient) schedules(ctx context.Context) ([]store.Schedule, error) {
-	var schedules []store.Schedule
-	err := c.request(ctx, http.MethodGet, "/v1/schedules", nil, &schedules)
-	return schedules, err
-}
-
-func (c *daemonClient) createSchedule(
-	ctx context.Context,
-	name, prompt, workspace string,
-	interval time.Duration,
-) (store.Schedule, error) {
-	var schedule store.Schedule
-	err := c.request(ctx, http.MethodPost, "/v1/schedules", map[string]any{
-		"name": name, "prompt": prompt, "workspace_root": workspace,
-		"interval_seconds": int64(interval / time.Second),
-	}, &schedule)
-	return schedule, err
-}
-
-func (c *daemonClient) deleteSchedule(ctx context.Context, id string) error {
-	return c.request(ctx, http.MethodDelete,
-		"/v1/schedules/"+url.PathEscape(id), nil, nil)
-}

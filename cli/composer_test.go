@@ -131,6 +131,8 @@ func TestComposerKeyFromSequence(t *testing.T) {
 		"\x1b[100;5u":   4,  // Ctrl+D
 		"\x1b[101;5u":   5,  // Ctrl+E
 		"\x1b[117;5u":   21, // Ctrl+U
+		"\x1b[32;5u":    0,  // Ctrl+Space, Kitty's standard
+		"\x1b[27;5;32~": 0,  // Ctrl+Space, the older standard
 		"\x1b[9u":       '\t',
 		"\x1b[127u":     127,
 		"\x1b[65;2u":    'A',

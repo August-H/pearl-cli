@@ -43,32 +43,24 @@ Usage:
   pearl run [--detach] <job-id>                            Run or retry a job
   pearl configure                                          Set the API key and model
   pearl auth login chatgpt|claude|antigravity              Sign in; its models appear in pearl model
-  pearl auth [status|accounts|use <id>|logout]              Manage your sign-ins
+  pearl auth [status|accounts|use <id>|logout]             Manage sign-ins and CLI connections
   pearl provider [openrouter|chatgpt]                      Choose how model usage is billed
   pearl model [--list] [--set <model-id>] [--free]         Browse and set the model
   pearl usage [chatgpt|claude|antigravity]                 Show your plan's usage limits
   pearl accounts                                           Show every signed-in account and its limits
-  pearl codex                                              Check the Codex connection
-  pearl claude [login|logout]                              Check the Claude Code connection
-  pearl antigravity [login|logout]                         Check the Antigravity connection
   pearl skills [list | path]                               Open the folder for skill files
   pearl jobs [--all]                                       List jobs for this directory
     view <job-id>                                           Show job details and transcript
   pearl archive [--all]                                    List archived jobs
   pearl dashboard                                          Watch and control active jobs
   pearl attach <job-id>                                    Stream a job's output
-  pearl respond [<job-id> ["answer"]]                      Answer a paused job or follow up on a finished one
+  pearl respond <job-id>                                   Open the answer editor
   pearl cancel <job-id>                                    Cancel a job
   pearl retry <job-id>                                     Retry a finished job and stream its output
   pearl status                                             Show daemon and queue status
   pearl update [--check]                                   Update Pearl to the latest release
   pearl version                                            Show the Pearl version
   pearl autonomous ["goal"] | --latest | --resume <id>     Start or open an autonomous session
-
-  pearl schedule                                           Manage recurring jobs
-    add --every <duration> [--name name] "prompt"           Run a prompt on an interval in this workspace
-    list [--all]                                           Show schedules and their next run times
-    remove <schedule-id>                                   Delete a schedule
 
   pearl daemon                                             Manage the local background process
     run                                                    Run it in the foreground
@@ -82,7 +74,7 @@ Usage:
   pearl help [command]                                     Show this help or a command's help
 
 Inspection commands support --json: version, status, daemon status, jobs,
-jobs view, archive, and schedule list. Use <command> --help for command help.`
+jobs view, and archive. Use <command> --help for command help.`
 
 func Run(args []string) int {
 	if len(args) >= 1 && args[0] == "--workspace" {
@@ -102,7 +94,7 @@ func Run(args []string) int {
 	if commandHelp(args) {
 		return 0
 	}
-	if len(args) > 0 && (args[0] == "--json" || args[0] == "jobs" || args[0] == "archive" || args[0] == "status" || args[0] == "version" || (len(args) > 1 && (args[0] == "schedule" && args[1] == "list" || args[0] == "daemon" && args[1] == "status"))) {
+	if len(args) > 0 && (args[0] == "--json" || args[0] == "jobs" || args[0] == "archive" || args[0] == "status" || args[0] == "version" || (len(args) > 1 && args[0] == "daemon" && args[1] == "status")) {
 		if jsonOutput, rest := extractJSONFlag(args); jsonOutput {
 			return runJSONCommand(rest)
 		}
@@ -161,12 +153,6 @@ func Run(args []string) int {
 		return runFolder(args[1:])
 	case "skills", "skill":
 		return runSkills(args[1:])
-	case "codex":
-		return runCodex(args[1:])
-	case "claude":
-		return runClaude(args[1:])
-	case "antigravity":
-		return runAntigravity(args[1:])
 	case "run":
 		return runJob(args[1:])
 	case "daemon":
@@ -200,8 +186,6 @@ func Run(args []string) int {
 			return 2
 		}
 		return changeJob(args[1], args[0])
-	case "schedule":
-		return runSchedule(args[1:])
 	case "update":
 		return runUpdate(args[1:])
 	default:
@@ -710,8 +694,7 @@ func attachWithClientAfter(client *daemonClient, jobID string, after int64) int 
 		return 0
 	}
 	if job.Status == store.JobWaitingInput {
-		fmt.Printf("Job is paused. Respond with:\n  pearl respond %s \"<answer>\"\n", job.ID)
-		fmt.Println("Or run pearl respond to answer interactively.")
+		fmt.Printf("Job is paused. Open the answer editor with:\n  pearl respond %s\n", job.ID)
 		return 0
 	}
 	if job.Error != "" {
@@ -954,116 +937,6 @@ func changeJob(jobID, action string) int {
 	}
 	fmt.Printf("%s: %s\n", job.ID, job.Status)
 	return 0
-}
-
-func runSchedule(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: pearl schedule <add|list|remove>")
-		return 2
-	}
-	switch args[0] {
-	case "list":
-		showAll, rest := parseShowAllFlag(args[1:])
-		if len(rest) != 0 {
-			fmt.Fprintln(os.Stderr, "Usage: pearl schedule list [--all]")
-			return 2
-		}
-		if err := ensureDaemonRunning(); err != nil {
-			return printError("Schedule", err)
-		}
-		client, err := newDaemonClient()
-		if err != nil {
-			return printError("Schedule", err)
-		}
-		schedules, err := client.schedules(context.Background())
-		if err != nil {
-			return printError("Schedule", err)
-		}
-		if !showAll {
-			schedules = filterSchedulesForWorkspace(schedules, currentWorkspace())
-		}
-		writer := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		header := "ID\tNAME\tEVERY\tNEXT RUN\t"
-		if showAll {
-			header += "WORKSPACE\t"
-		}
-		fmt.Fprintln(writer, header+"PROMPT")
-		for _, schedule := range schedules {
-			row := fmt.Sprintf("%s\t%s\t%s\t%s\t", schedule.ID,
-				jobBoardText(schedule.Name),
-				time.Duration(schedule.IntervalSeconds)*time.Second,
-				schedule.NextRunAt.Local().Format("2006-01-02 15:04:05"))
-			if showAll {
-				row += workspaceBoardLabel(schedule.WorkspaceRoot) + "\t"
-			}
-			fmt.Fprintf(writer, row+"%s\n", jobBoardText(schedule.Prompt))
-		}
-		_ = writer.Flush()
-		return 0
-	case "remove":
-		if len(args) != 2 {
-			fmt.Fprintln(os.Stderr, "Usage: pearl schedule remove <schedule-id>")
-			return 2
-		}
-		if err := ensureDaemonRunning(); err != nil {
-			return printError("Schedule", err)
-		}
-		client, err := newDaemonClient()
-		if err != nil {
-			return printError("Schedule", err)
-		}
-		if err := client.deleteSchedule(context.Background(), args[1]); err != nil {
-			return printError("Schedule", err)
-		}
-		fmt.Println("Removed", args[1])
-		return 0
-	case "add":
-		flags := flag.NewFlagSet("schedule add", flag.ContinueOnError)
-		flags.SetOutput(flagOutput(args[1:]))
-		every := flags.Duration("every", 0, "run interval, for example 30m or 24h")
-		name := flags.String("name", "scheduled task", "schedule name")
-		workspacePath := flags.String("workspace", "", "workspace directory path")
-		if err := flags.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
-			return 2
-		}
-		prompt := strings.TrimSpace(strings.Join(flags.Args(), " "))
-		if *every <= 0 || prompt == "" {
-			fmt.Fprintln(os.Stderr, "Usage: pearl schedule add --every <duration> [--name name] \"prompt\"")
-			return 2
-		}
-		if err := store.ValidateScheduleName(*name); err != nil {
-			return printError("Schedule", err)
-		}
-		workspace, err := os.Getwd()
-		if err != nil {
-			return printError("Schedule", err)
-		}
-		if *workspacePath != "" {
-			workspace, err = explicitWorkspace(*workspacePath)
-			if err != nil {
-				return printError("Workspace", err)
-			}
-		}
-		if err := ensureDaemonRunning(); err != nil {
-			return printError("Schedule", err)
-		}
-		client, err := newDaemonClient()
-		if err != nil {
-			return printError("Schedule", err)
-		}
-		schedule, err := client.createSchedule(context.Background(), *name, prompt, workspace, *every)
-		if err != nil {
-			return printError("Schedule", err)
-		}
-		fmt.Printf("Created %s; next run %s\n", schedule.ID,
-			schedule.NextRunAt.Local().Format(time.RFC3339))
-		return 0
-	default:
-		return printInvalidCommand("schedule " + args[0])
-	}
 }
 
 func printInvalidCommand(command string) int {

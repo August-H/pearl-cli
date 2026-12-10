@@ -12,35 +12,20 @@ import (
 	"github.com/August-H/pearl-cli/internal/daemon"
 )
 
-const (
-	claudeUsage      = "Usage: pearl claude [login|logout]"
-	antigravityUsage = "Usage: pearl antigravity [login|logout]"
-)
-
 // checkClaudeSignIn is replaced in tests, which must not depend on this machine.
 var checkClaudeSignIn = daemon.ClaudeSignedIn
 
-func runClaude(args []string) int {
-	switch {
-	case len(args) == 0 || len(args) == 1 && args[0] == "status":
-		return printClaudeStatus()
-	case len(args) == 1 && args[0] == "login":
-		return claudeAuthCommand("login")
-	case len(args) == 1 && args[0] == "logout":
-		return claudeAuthCommand("logout")
-	case len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help"):
-		fmt.Println(claudeUsage)
-		fmt.Println()
-		fmt.Println("  Pearl runs your installed Claude Code CLI with its own sign-in. Pearl")
-		fmt.Println("  doesn't install it. Choose a Claude model with: pearl model")
-		fmt.Println()
-		fmt.Println("  pearl claude         Show which Claude Code Pearl uses")
-		fmt.Println("  pearl claude login   Sign in to Claude Code")
-		fmt.Println("  pearl claude logout  Sign out of Claude Code")
-		return 0
+func printCodexStatus() int {
+	path, err := daemon.FindCodex()
+	if err != nil {
+		fmt.Println(err)
+		return 1
 	}
-	fmt.Fprintln(os.Stderr, claudeUsage)
-	return 2
+	fmt.Println("Codex:", path)
+	if output, err := exec.Command(path, "--version").Output(); err == nil {
+		fmt.Println("Version:", strings.TrimSpace(string(output)))
+	}
+	return 0
 }
 
 func printClaudeStatus() int {
@@ -82,34 +67,6 @@ func claudeAuthCommand(action string) int {
 	return 0
 }
 
-func runAntigravity(args []string) int {
-	switch {
-	case len(args) == 0 || len(args) == 1 && args[0] == "status":
-		return printAntigravityStatus()
-	case len(args) == 1 && args[0] == "login":
-		return antigravityLogin()
-	case len(args) == 1 && args[0] == "logout":
-		if err := daemon.AntigravityLogout(); err != nil {
-			return printError("Antigravity", err)
-		}
-		forgetModelCatalogs()
-		fmt.Println("Signed out of Antigravity in Pearl.")
-		return 0
-	case len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help"):
-		fmt.Println(antigravityUsage)
-		fmt.Println()
-		fmt.Println("  Pearl connects to an Antigravity ACP server already on this machine. Pearl")
-		fmt.Println("  doesn't download it. Choose a Google model with: pearl model")
-		fmt.Println()
-		fmt.Println("  pearl antigravity         Show which server Pearl uses")
-		fmt.Println("  pearl antigravity login   Sign in with your Google account")
-		fmt.Println("  pearl antigravity logout  Remove Pearl's saved sign-in")
-		return 0
-	}
-	fmt.Fprintln(os.Stderr, antigravityUsage)
-	return 2
-}
-
 func printAntigravityStatus() int {
 	install, err := daemon.FindAntigravity()
 	if err != nil {
@@ -138,5 +95,14 @@ func antigravityLogin() int {
 	}
 	forgetModelCatalogs()
 	fmt.Println("Signed in to Antigravity. Choose a Google model with: pearl model")
+	return 0
+}
+
+func antigravityLogout() int {
+	if err := daemon.AntigravityLogout(); err != nil {
+		return printError("Antigravity", err)
+	}
+	forgetModelCatalogs()
+	fmt.Println("Signed out of Antigravity in Pearl.")
 	return 0
 }

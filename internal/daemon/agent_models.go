@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,36 @@ const agentModelsTimeout = 20 * time.Second
 // ClaudeSignedIn reports whether the installed Claude Code CLI is signed in.
 func ClaudeSignedIn(ctx context.Context) bool {
 	return claudeSignIn(ctx).LoggedIn
+}
+
+// ClaudeSignInState reports whether Claude Code is installed, whether it is
+// signed in, and any failure checking its status.
+func ClaudeSignInState(ctx context.Context) (installed, signedIn bool, err error) {
+	if _, err := FindClaude(); err != nil {
+		return false, false, nil
+	}
+	status, err := claudeSignInStatus(ctx)
+	return true, status.LoggedIn, err
+}
+
+func isClaudeAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrClaudeSignedOut) || errors.Is(err, ErrSubscriptionInvalid) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"authentication_error", "unauthorized", "not logged in", "please log in",
+		"login required", "token expired", "token has expired", "invalid_grant",
+		"http 401", "http 403", "status code 401", "status code 403",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 type claudeAccount struct {
@@ -74,25 +105,102 @@ func claudeSignInStatus(ctx context.Context) (claudeAccount, error) {
 func ClaudeModels(ctx context.Context) ([]AgentModel, error) {
 	response, err := claudeControlRequest(ctx, "pearl-models", "initialize")
 	if err != nil {
+		if isClaudeAuthError(err) {
+			return nil, fmt.Errorf("%w: %s", ErrSubscriptionInvalid, err)
+		}
 		return nil, err
 	}
 	var result struct {
 		Models []struct {
-			Value       string `json:"value"`
-			DisplayName string `json:"displayName"`
+			Value         string `json:"value"`
+			ResolvedModel string `json:"resolvedModel"`
+			DisplayName   string `json:"displayName"`
+			Description   string `json:"description"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(response, &result); err != nil {
 		return nil, fmt.Errorf("read Claude Code's models: %w", err)
 	}
-	var models []AgentModel
+	covered := map[string]bool{}
 	for _, model := range result.Models {
-		// "default" is an alias for a model that's also listed.
-		if model.Value != "" && model.Value != "default" {
-			models = append(models, AgentModel{ID: model.Value, Name: model.DisplayName})
+		value := strings.TrimSpace(model.Value)
+		if value == "" || value == "default" {
+			continue
+		}
+		covered[normalizeClaudeModelKey(value)] = true
+		if resolved := normalizeClaudeModelKey(model.ResolvedModel); resolved != "" {
+			covered[resolved] = true
 		}
 	}
+	var models []AgentModel
+	seen := map[string]bool{}
+	for _, model := range result.Models {
+		value := strings.TrimSpace(model.Value)
+		if value == "" {
+			continue
+		}
+		resolved := strings.TrimSpace(model.ResolvedModel)
+		display := strings.TrimSpace(model.DisplayName)
+		id := value
+		var name string
+		if value == "default" {
+			if resolved != "" {
+				if covered[normalizeClaudeModelKey(resolved)] {
+					continue
+				}
+				id = resolved
+				name = claudeModelDisplayName(resolved, resolved, "")
+			} else if len(covered) > 0 {
+				continue
+			} else {
+				name = display
+			}
+		} else {
+			name = claudeModelDisplayName(value, resolved, display)
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		models = append(models, AgentModel{ID: id, Name: name})
+	}
 	return models, nil
+}
+
+var claudeCatalogModelID = regexp.MustCompile(`^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:\[[^\]]*\])?$`)
+
+func normalizeClaudeModelKey(id string) string {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if base, _, found := strings.Cut(id, "["); found {
+		id = base
+	}
+	return id
+}
+
+func readableClaudeModelID(id string) string {
+	match := claudeCatalogModelID.FindStringSubmatch(strings.ToLower(strings.TrimSpace(id)))
+	if match == nil {
+		return ""
+	}
+	version := match[2]
+	if match[3] != "" {
+		version += "." + match[3]
+	}
+	family := match[1]
+	return strings.ToUpper(family[:1]) + family[1:] + " " + version
+}
+
+func claudeModelDisplayName(value, resolved, display string) string {
+	if display != "" && !strings.HasPrefix(strings.ToLower(display), "default") && strings.ContainsAny(display, "0123456789") {
+		return display
+	}
+	if name := readableClaudeModelID(resolved); name != "" {
+		return name
+	}
+	if name := readableClaudeModelID(value); name != "" {
+		return name
+	}
+	return display
 }
 
 // claudeControlRequest starts the installed CLI, sends it one control request and
@@ -105,7 +213,8 @@ func claudeControlRequest(ctx context.Context, requestID, subtype string) (json.
 	ctx, cancel := context.WithTimeout(ctx, agentModelsTimeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, path, "-p", "--output-format", "stream-json", "--verbose",
-		"--input-format", "stream-json", "--no-session-persistence")
+		"--input-format", "stream-json", "--no-session-persistence",
+		"--strict-mcp-config", "--settings", `{"disableAllHooks":true}`)
 	command.Dir = os.TempDir()
 	command.Env = ClaudeEnvironment()
 	command.WaitDelay = 2 * time.Second
@@ -234,12 +343,17 @@ func AntigravityModels(ctx context.Context) ([]AgentModel, error) {
 }
 
 func flattenAntigravityModels(values []acpConfigValue) []AgentModel {
-	var models []AgentModel
+	return appendAntigravityModels(nil, values, map[string]bool{})
+}
+
+func appendAntigravityModels(models []AgentModel, values []acpConfigValue, seen map[string]bool) []AgentModel {
 	for _, value := range values {
-		if value.Value != "" {
-			models = append(models, AgentModel{ID: value.Value, Name: value.Name})
+		id := strings.TrimSpace(value.Value)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			models = append(models, AgentModel{ID: id, Name: strings.TrimSpace(value.Name)})
 		}
-		models = append(models, flattenAntigravityModels(value.Options)...)
+		models = appendAntigravityModels(models, value.Options, seen)
 	}
 	return models
 }

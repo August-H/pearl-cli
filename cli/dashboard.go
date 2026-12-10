@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/store"
@@ -184,12 +185,6 @@ var dashboardCommandOptions = []dashboardCommandSuggestion{
 	{usage: "job <prompt> -n <name>", completion: "job ", description: "Give the job a custom ID"},
 	{usage: "job <prompt> [-n name] --directory", completion: "job ", description: "Choose the job directory"},
 	{usage: "job <prompt> --folder <name>", completion: "job ", description: "Create a job in a folder"},
-	{usage: "claude", completion: "claude", description: "Check the Claude Code connection"},
-	{usage: "claude login", completion: "claude login", description: "Sign in to Claude Code"},
-	{usage: "claude logout", completion: "claude logout", description: "Sign out of Claude Code"},
-	{usage: "antigravity", completion: "antigravity", description: "Check the Antigravity connection"},
-	{usage: "antigravity login", completion: "antigravity login", description: "Sign in with your Google account"},
-	{usage: "antigravity logout", completion: "antigravity logout", description: "Remove Pearl's saved sign-in"},
 	{usage: "usage", completion: "usage", description: "Show the selected plan's usage limits"},
 	{usage: "usage chatgpt", completion: "usage chatgpt", description: "Show ChatGPT usage limits"},
 	{usage: "usage claude", completion: "usage claude", description: "Show Claude usage limits"},
@@ -204,12 +199,9 @@ var dashboardCommandOptions = []dashboardCommandSuggestion{
 	{usage: "status", completion: "status", description: "Show daemon and queue status"},
 	{usage: "update", completion: "update", description: "Update Pearl to the latest release"},
 	{usage: "attach <job-id>", completion: "attach ", description: "Stream a job's output"},
-	{usage: "respond [<job-id> [\"<answer>\"]]", completion: "respond ", description: "Answer a paused job or follow up on a finished one"},
+	{usage: "respond <job-id>", completion: "respond ", description: "Open the answer editor for a paused or finished job"},
 	{usage: "cancel <job-id>", completion: "cancel ", description: "Cancel a job"},
 	{usage: "retry <job-id>", completion: "retry ", description: "Retry a finished job"},
-	{usage: "schedule list", completion: "schedule list", description: "List recurring jobs"},
-	{usage: "schedule add --every <duration> [--name <name>] \"<prompt>\"", completion: "schedule add --every ", description: "Add a recurring job"},
-	{usage: "schedule remove <schedule-id>", completion: "schedule remove ", description: "Remove a recurring job"},
 	{usage: "daemon status", completion: "daemon status", description: "Show daemon status"},
 	{usage: "daemon start", completion: "daemon start", description: "Start the daemon"},
 	{usage: "daemon stop", completion: "daemon stop", description: "Stop the daemon"},
@@ -219,9 +211,14 @@ var dashboardCommandOptions = []dashboardCommandSuggestion{
 	{usage: "auth login chatgpt", completion: "auth login chatgpt", description: "Link your ChatGPT plan"},
 	{usage: "auth login claude", completion: "auth login claude", description: "Add Claude models from Claude Code"},
 	{usage: "auth login antigravity", completion: "auth login antigravity", description: "Add Google models from Antigravity"},
-	{usage: "auth status", completion: "auth status", description: "Show the linked ChatGPT account"},
+	{usage: "auth status", completion: "auth status", description: "Show sign-in status"},
+	{usage: "auth status codex", completion: "auth status codex", description: "Check the Codex CLI connection"},
+	{usage: "auth status claude", completion: "auth status claude", description: "Check the Claude Code connection"},
+	{usage: "auth status antigravity", completion: "auth status antigravity", description: "Check the Antigravity connection"},
 	{usage: "auth accounts", completion: "auth accounts", description: "List ChatGPT accounts"},
 	{usage: "auth logout", completion: "auth logout", description: "Sign out of ChatGPT"},
+	{usage: "auth logout claude", completion: "auth logout claude", description: "Sign out of Claude Code"},
+	{usage: "auth logout antigravity", completion: "auth logout antigravity", description: "Remove Pearl's Antigravity sign-in"},
 	{usage: "provider chatgpt", completion: "provider chatgpt", description: "Use your ChatGPT plan"},
 	{usage: "provider openrouter", completion: "provider openrouter", description: "Use OpenRouter"},
 	{usage: "help", completion: "help", description: "Show command help"},
@@ -239,11 +236,9 @@ var dashboardCommandDescriptions = map[string]string{
 	"run":         "Run or retry a job",
 	"configure":   "Set the API key and model",
 	"model":       "Browse and set the model",
-	"usage":       "Show your plan's usage limits",
-	"accounts":    "Show every signed-in account and its limits",
-	"claude":      "Check the Claude Code connection",
-	"antigravity": "Check the Antigravity connection",
-	"jobs":        "List the job board",
+	"usage":     "Show your plan's usage limits",
+	"accounts":  "Show every signed-in account and its limits",
+	"jobs":      "List the job board",
 	"archive":     "List archived jobs",
 	"autonomous":  "Open or start autonomous mode",
 	"job":         "Create a job",
@@ -252,10 +247,9 @@ var dashboardCommandDescriptions = map[string]string{
 	"status":      "Show daemon and queue status",
 	"update":      "Update Pearl to the latest release",
 	"attach":      "Stream a job's output",
-	"respond":     "Answer a paused job or follow up on a finished one",
+	"respond":     "Open the answer editor for a paused or finished job",
 	"cancel":      "Cancel a job",
 	"retry":       "Retry a finished job",
-	"schedule":    "Manage recurring jobs",
 	"daemon":      "Manage the background process",
 	"help":        "Show command help",
 	"exit":        "Close the dashboard",
@@ -344,6 +338,7 @@ func dashboardLoop(
 	var autonomousView *dashboardAutonomousView
 	var autonomousFormView *autonomousForm
 	var modelView *modelPickerState
+	var responseView *responseEditor
 	dashboardWorkspace := currentWorkspace()
 	var jobsLock sync.RWMutex
 	var jobs []store.Job
@@ -468,6 +463,12 @@ func dashboardLoop(
 		}
 		if autonomousFormView != nil {
 			frame := autonomousFormView.render(width, height, color)
+			inputLock.Unlock()
+			fmt.Fprint(output, frameRenderer.render(frame, width, height))
+			return
+		}
+		if responseView != nil {
+			frame := responseView.render(width, height, color)
 			inputLock.Unlock()
 			fmt.Fprint(output, frameRenderer.render(frame, width, height))
 			return
@@ -614,6 +615,49 @@ func dashboardLoop(
 	defer subscriptions.close()
 	subscriptions.refresh()
 
+	startCommand := func(arguments []string) {
+		inputLock.Lock()
+		commandContext, cancel := context.WithCancel(sessionContext)
+		commandCancel = cancel
+		commandView = dashboardCommandView{
+			command: strings.Join(arguments, " "),
+			running: true,
+		}
+		bodyScroll.toBottom()
+		commandInput.set("")
+		selectedSuggestion = 0
+		inputLock.Unlock()
+		draw(false)
+		commandWait.Add(1)
+		go func(arguments []string) {
+			defer commandWait.Done()
+			defer cancel()
+			exitCode := executeDashboardCommand(
+				commandContext,
+				arguments,
+				func(value string) {
+					inputLock.Lock()
+					commandView.output = dashboardAppendCommandOutput(
+						commandView.output, value,
+					)
+					inputLock.Unlock()
+					draw(false)
+				},
+			)
+			inputLock.Lock()
+			commandView.running = false
+			commandView.exitCode = exitCode
+			commandCancel = nil
+			inputLock.Unlock()
+			if exitCode == 0 && subscriptionCommand(arguments) {
+				subscriptions.refresh()
+			}
+			if sessionContext.Err() == nil {
+				draw(true)
+			}
+		}(append([]string(nil), arguments...))
+	}
+
 	ticker := time.NewTicker(refresh)
 	defer ticker.Stop()
 	resize, stopResize := watchDashboardResize()
@@ -678,7 +722,13 @@ func dashboardLoop(
 				pasted, pasteErr := readComposerPaste(reader)
 				inputLock.Lock()
 				if pasteErr != nil {
-					notice = pasteErr.Error()
+					if responseView != nil {
+						responseView.notice = pasteErr.Error()
+					} else {
+						notice = pasteErr.Error()
+					}
+				} else if responseView != nil {
+					responseView.addText(pasted)
 				} else if autonomousFormView != nil {
 					autonomousFormView.addText(pasted)
 				} else if len(commandInput.text)+len(pasted) > dashboardDraftLimit {
@@ -715,6 +765,8 @@ func dashboardLoop(
 			listEntries := entriesSnapshot(snapshotArchived, snapshotShowAll, snapshotFolder)
 			inputLock.Lock()
 			switch {
+			case responseView != nil:
+				responseView.applyAction(action, readWidth())
 			case autonomousFormView != nil:
 				if !autonomousFormView.applyAction(action) {
 					inputLock.Unlock()
@@ -772,7 +824,7 @@ func dashboardLoop(
 		}
 		if character == '\r' {
 			inputLock.Lock()
-			composing := autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
+			composing := responseView == nil && autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
 				!jobsView.open && commandView.configureStep == dashboardConfigureInactive
 			continued := false
 			if composing {
@@ -793,13 +845,19 @@ func dashboardLoop(
 		// Ctrl+J sends a bare line feed, while Enter sends a carriage return.
 		if character == composerNewlineKey || character == '\n' {
 			inputLock.Lock()
+			if responseView != nil && character == composerNewlineKey {
+				responseView.addText("\n")
+				inputLock.Unlock()
+				draw(false)
+				continue
+			}
 			if autonomousFormView != nil && autonomousFormView.picker == nil && autonomousFormView.focus == autonomousFieldGoal {
 				autonomousFormView.addText("\n")
 				inputLock.Unlock()
 				draw(false)
 				continue
 			}
-			composing := autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
+			composing := responseView == nil && autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
 				!jobsView.open && commandView.configureStep == dashboardConfigureInactive
 			if composing && len(commandInput.text) < dashboardDraftLimit {
 				commandInput.insert("\n")
@@ -822,6 +880,33 @@ func dashboardLoop(
 		suggestionJobs = filterJobsForWorkspace(suggestionJobs, dashboardWorkspace)
 		navigationEntries := entriesSnapshot(snapshotArchived, snapshotShowAll, snapshotFolder)
 		inputLock.Lock()
+		if responseView != nil {
+			editor := responseView
+			submit, canceled := editor.handleKey(character)
+			if canceled {
+				responseView = nil
+				notice = "Response canceled."
+			}
+			inputLock.Unlock()
+			if submit {
+				requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
+				_, _, err := client.respondToJob(requestContext, editor.job.ID, editor.answer.text)
+				cancel()
+				inputLock.Lock()
+				if err != nil {
+					editor.notice = dashboardText(err.Error())
+				} else {
+					responseView = nil
+					notice = "Response sent to " + editor.job.ID + "."
+				}
+				inputLock.Unlock()
+				if err == nil {
+					startCommand([]string{"attach", editor.job.ID})
+				}
+			}
+			draw(submit)
+			continue
+		}
 		if autonomousFormView != nil {
 			form := autonomousFormView
 			switch form.handleKey(character) {
@@ -1328,22 +1413,38 @@ func dashboardLoop(
 				draw(false)
 				continue
 			}
-			if parsed[0] == "respond" && len(parsed) < 3 {
-				loaded, loadErr := loadJobs(false)
-				if loadErr != nil {
-					notice = "Respond: " + loadErr.Error()
+			parsed = stripDashboardPearlPrefix(parsed)
+			if len(parsed) == 0 {
+				notice = "The dashboard is already open."
+				commandInput.set("")
+				selectedSuggestion = 0
+				inputLock.Unlock()
+				draw(false)
+				continue
+			}
+			if parsed[0] == "respond" {
+				if len(parsed) != 2 {
+					notice = "Usage: respond <job-id>"
+					inputLock.Unlock()
 				} else {
-					draft, question, respondErr := dashboardRespondDraft(parsed[1:], loaded, dashboardWorkspace)
+					inputLock.Unlock()
+					requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
+					job, respondErr := client.job(requestContext, parsed[1])
+					cancel()
+					if respondErr == nil {
+						respondErr = validateRespondJob(job)
+					}
+					inputLock.Lock()
 					if respondErr != nil {
 						notice = "Respond: " + respondErr.Error()
 					} else {
-						commandInput.set(draft)
-						notice = question
+						responseView = &responseEditor{job: job}
+						commandInput.set("")
+						selectedSuggestion = 0
 						commandView = dashboardCommandView{}
 					}
+					inputLock.Unlock()
 				}
-				selectedSuggestion = 0
-				inputLock.Unlock()
 				draw(false)
 				continue
 			}
@@ -1351,8 +1452,6 @@ func dashboardLoop(
 			case "exit", "quit":
 				inputLock.Unlock()
 				return true, nil
-			case "pearl":
-				notice = "Omit the pearl prefix. Type the command directly."
 			case "dashboard":
 				notice = "The dashboard is already open."
 			case "autonomous":
@@ -1526,44 +1625,8 @@ func dashboardLoop(
 					selectedSuggestion = 0
 					break
 				}
-				commandContext, cancel := context.WithCancel(sessionContext)
-				commandCancel = cancel
-				commandView = dashboardCommandView{
-					command: strings.Join(parsed, " "),
-					running: true,
-				}
-				bodyScroll.toBottom()
-				commandInput.set("")
-				selectedSuggestion = 0
 				inputLock.Unlock()
-				draw(false)
-				commandWait.Add(1)
-				go func(arguments []string) {
-					defer commandWait.Done()
-					exitCode := executeDashboardCommand(
-						commandContext,
-						arguments,
-						func(value string) {
-							inputLock.Lock()
-							commandView.output = dashboardAppendCommandOutput(
-								commandView.output, value,
-							)
-							inputLock.Unlock()
-							draw(false)
-						},
-					)
-					inputLock.Lock()
-					commandView.running = false
-					commandView.exitCode = exitCode
-					commandCancel = nil
-					inputLock.Unlock()
-					if exitCode == 0 && subscriptionCommand(arguments) {
-						subscriptions.refresh()
-					}
-					if sessionContext.Err() == nil {
-						draw(true)
-					}
-				}(append([]string(nil), parsed...))
+				startCommand(parsed)
 				continue
 			}
 			// Accepted commands continue above; anything left was rejected.
@@ -1879,6 +1942,12 @@ func dashboardCommandSuggestionsInternal(
 	jobs []store.Job,
 	useJobIDs bool,
 ) []dashboardCommandSuggestion {
+	if _, rest, stripped := dashboardPearlPrefix(value); stripped {
+		if rest == "" {
+			return dashboardTopLevelSuggestions("")
+		}
+		value = rest
+	}
 	input := strings.TrimLeftFunc(value, unicode.IsSpace)
 	if input == "" {
 		if value == "" {
@@ -2050,8 +2119,7 @@ var dashboardJobPickers = map[string]dashboardJobPicker{
 			}
 			return 1
 		},
-		suffix: " ",
-		none:   "No paused or finished jobs",
+		none: "No paused or finished jobs",
 	},
 }
 
@@ -2111,29 +2179,13 @@ func dashboardJobIDSuggestions(
 	return suggestions
 }
 
-// dashboardRespondCommandSuggestions lists paused and finished jobs while the
-// job ID is typed, then shows what the job needs while the message is typed.
+// dashboardRespondCommandSuggestions lists jobs that can open the answer editor.
 func dashboardRespondCommandSuggestions(
 	remainder string,
 	trailingSpace bool,
 	jobs []store.Job,
 ) []dashboardCommandSuggestion {
-	picker := dashboardJobPickers["respond"]
-	for _, job := range jobs {
-		id := dashboardEscapeCommandArgument(job.ID)
-		if !picker.include(job) ||
-			!(remainder == id && trailingSpace || strings.HasPrefix(remainder, id+" ")) {
-			continue
-		}
-		usage := "\"<answer>\""
-		if job.Status != store.JobWaitingInput {
-			usage = "\"<follow-up>\""
-		}
-		return []dashboardCommandSuggestion{{
-			usage: usage, completion: "respond " + id + " ", description: picker.describe(job),
-		}}
-	}
-	return dashboardJobIDSuggestions("respond", remainder, trailingSpace, jobs, picker)
+	return dashboardJobIDSuggestions("respond", remainder, trailingSpace, jobs, dashboardJobPickers["respond"])
 }
 
 func dashboardRespondDescription(job store.Job) string {
@@ -2286,6 +2338,17 @@ func dashboardFillSuggestionForStepWithJobs(
 		selected += len(suggestions)
 	}
 	completion := suggestions[selected].completion
+	if configureStep == dashboardConfigureInactive {
+		if prefix, rest, stripped := dashboardPearlPrefix(value); stripped {
+			if strings.TrimSpace(rest) == "" {
+				return prefix + completion
+			}
+			if !strings.HasPrefix(strings.ToLower(completion), strings.ToLower(rest)) {
+				return value
+			}
+			return prefix + completion
+		}
+	}
 	if strings.TrimSpace(value) == "" {
 		return completion
 	}
@@ -2293,6 +2356,34 @@ func dashboardFillSuggestionForStepWithJobs(
 		return value
 	}
 	return completion
+}
+
+// stripDashboardPearlPrefix removes a leading "pearl" token so commands typed
+// with a "pearl " prefix inside the dashboard still run normally.
+func stripDashboardPearlPrefix(arguments []string) []string {
+	if len(arguments) > 0 && strings.EqualFold(arguments[0], "pearl") {
+		return arguments[1:]
+	}
+	return arguments
+}
+
+// dashboardPearlPrefix splits a leading "pearl" token from composer input so
+// suggestions and tab completion work even if the user types "pearl".
+func dashboardPearlPrefix(value string) (prefix, rest string, stripped bool) {
+	trimmed := strings.TrimLeftFunc(value, unicode.IsSpace)
+	if len(trimmed) < len("pearl") || !strings.EqualFold(trimmed[:len("pearl")], "pearl") {
+		return "", value, false
+	}
+	afterPearl := trimmed[len("pearl"):]
+	if afterPearl == "" {
+		return value + " ", "", true
+	}
+	firstRune, _ := utf8.DecodeRuneInString(afterPearl)
+	if !unicode.IsSpace(firstRune) {
+		return "", value, false
+	}
+	rest = strings.TrimLeftFunc(afterPearl, unicode.IsSpace)
+	return value[:len(value)-len(rest)], rest, true
 }
 
 func dashboardComposerSuggestions(
@@ -2705,8 +2796,6 @@ func dashboardCommandPrintsTable(command string) bool {
 		return len(fields) < 2 || fields[1] != "view"
 	case "archive":
 		return true
-	case "schedule":
-		return len(fields) >= 2 && fields[1] == "list"
 	case "model":
 		return slices.Contains(fields[1:], "--list")
 	}

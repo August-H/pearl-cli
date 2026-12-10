@@ -118,7 +118,7 @@ func TestJobsListSpaceBuildsTerminalPromptCommands(t *testing.T) {
 		{status: store.JobFailed, command: "retry release\\ prep"},
 		{status: store.JobCancelled, command: "retry release\\ prep"},
 		{status: store.JobInterrupted, command: "retry release\\ prep"},
-		{status: store.JobWaitingInput, command: "respond release\\ prep "},
+		{status: store.JobWaitingInput, command: "respond release\\ prep"},
 		{status: store.JobRunning, command: ""},
 	}
 	for _, test := range tests {

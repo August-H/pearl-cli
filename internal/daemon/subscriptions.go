@@ -31,13 +31,8 @@ func CheckClaudeSubscription(ctx context.Context) (bool, error) {
 		return false, ErrClaudeSignedOut
 	}
 	_, err = claudeControlRequest(ctx, "pearl-subscription", "get_usage")
-	if err != nil {
-		message := strings.ToLower(err.Error())
-		for _, marker := range []string{"authentication_error", "unauthorized", "not logged in", "please log in", "login required", "token expired", "token has expired", "invalid_grant", "http 401", "http 403", "status code 401", "status code 403"} {
-			if strings.Contains(message, marker) {
-				return true, ErrSubscriptionInvalid
-			}
-		}
+	if isClaudeAuthError(err) {
+		return true, ErrSubscriptionInvalid
 	}
 	return true, err
 }

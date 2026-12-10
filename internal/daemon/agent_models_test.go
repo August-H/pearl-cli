@@ -48,8 +48,64 @@ sleep 30
 
 func TestClaudeModelsReportsFailure(t *testing.T) {
 	t.Setenv(claudePathEnvironment, writeModelScript(t, "claude", "echo 'not logged in' >&2\nexit 1\n"))
-	if _, err := ClaudeModels(context.Background()); err == nil || !strings.Contains(err.Error(), "not logged in") {
+	if _, err := ClaudeModels(context.Background()); err == nil || !strings.Contains(err.Error(), "not logged in") || !errors.Is(err, ErrSubscriptionInvalid) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClaudeModelsKeepsUnlistedDefaultAndUsesResolvedModelVersion(t *testing.T) {
+	t.Run("unlisted default is kept", func(t *testing.T) {
+		script := writeModelScript(t, "claude", `IFS= read -r _
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"pearl-models","response":{"models":[{"value":"default","resolvedModel":"claude-fable-5-2","displayName":"Default (recommended)"},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet"},{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku"}]}}}'
+sleep 30
+`)
+		t.Setenv(claudePathEnvironment, script)
+		models, err := ClaudeModels(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(models) != 3 ||
+			models[0] != (AgentModel{ID: "claude-fable-5-2", Name: "Fable 5.2"}) ||
+			models[1] != (AgentModel{ID: "sonnet", Name: "Sonnet 5.5"}) ||
+			models[2] != (AgentModel{ID: "haiku", Name: "Haiku 5.5"}) {
+			t.Fatalf("models = %+v", models)
+		}
+	})
+
+	t.Run("listed default is skipped and versions enrich generic names", func(t *testing.T) {
+		script := writeModelScript(t, "claude", `IFS= read -r _
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"pearl-models","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus"},{"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable"},{"value":"claude-fable-5-1[1m]","resolvedModel":"claude-fable-5-1","displayName":"Fable"},{"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2"}]}}}'
+sleep 30
+`)
+		t.Setenv(claudePathEnvironment, script)
+		models, err := ClaudeModels(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(models) != 3 ||
+			models[0] != (AgentModel{ID: "opus", Name: "Opus 5.5"}) ||
+			models[1] != (AgentModel{ID: "fable", Name: "Fable 5.2"}) ||
+			models[2] != (AgentModel{ID: "claude-fable-5-1[1m]", Name: "Fable 5.1"}) {
+			t.Fatalf("models = %+v", models)
+		}
+	})
+}
+
+func TestClaudeSignInStateSeparatesErrorsFromSignedOut(t *testing.T) {
+	t.Setenv(claudePathEnvironment, writeModelScript(t, "claude", `echo '{"loggedIn":true}'`))
+	installed, signedIn, err := ClaudeSignInState(context.Background())
+	if !installed || !signedIn || err != nil {
+		t.Fatalf("signed in = %v %v %v", installed, signedIn, err)
+	}
+	t.Setenv(claudePathEnvironment, writeModelScript(t, "claude", `echo '{"loggedIn":false}'; exit 1`))
+	installed, signedIn, err = ClaudeSignInState(context.Background())
+	if !installed || signedIn || err != nil {
+		t.Fatalf("signed out = %v %v %v", installed, signedIn, err)
+	}
+	t.Setenv(claudePathEnvironment, writeModelScript(t, "claude", `echo 'not json'; exit 1`))
+	installed, signedIn, err = ClaudeSignInState(context.Background())
+	if !installed || signedIn || err == nil {
+		t.Fatalf("broken status = %v %v %v", installed, signedIn, err)
 	}
 }
 

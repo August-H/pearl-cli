@@ -98,7 +98,6 @@ CREATE TABLE IF NOT EXISTS events (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_job_sequence ON events(job_id, sequence);
-CREATE INDEX IF NOT EXISTS events_schedule_job ON events(data, job_id) WHERE type = 'schedule';
 
 CREATE TABLE IF NOT EXISTS tool_executions (
     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -119,18 +118,6 @@ CREATE TABLE IF NOT EXISTS job_change_runs (
     finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS job_change_runs_job ON job_change_runs(job_id, id);
-
-CREATE TABLE IF NOT EXISTS schedules (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    prompt TEXT NOT NULL,
-    workspace_root TEXT NOT NULL,
-    interval_seconds INTEGER NOT NULL,
-    next_run_at TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS schedules_due ON schedules(enabled, next_run_at);
 
 CREATE TABLE IF NOT EXISTS autonomous_sessions (
     id TEXT PRIMARY KEY,

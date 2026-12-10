@@ -112,15 +112,6 @@ type details struct {
 	} `json:"change_runs"`
 }
 
-type schedule struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	Prompt          string    `json:"prompt"`
-	WorkspaceRoot   string    `json:"workspace_root"`
-	IntervalSeconds int64     `json:"interval_seconds"`
-	NextRunAt       time.Time `json:"next_run_at"`
-}
-
 type message struct {
 	Role       string     `json:"role"`
 	Content    string     `json:"content"`

@@ -199,13 +199,9 @@ func TestPrintAccountEntryCleansWhatItShows(t *testing.T) {
 	}
 }
 
-func TestCodexCommandPointsToYourOwnInstall(t *testing.T) {
-	output, exitCode := captureTestStdout(t, func() int { return Run([]string{"codex", "install"}) })
-	if exitCode != 0 || !strings.Contains(output, "doesn't install Codex") {
-		t.Errorf("exit=%d output=%q", exitCode, output)
-	}
+func TestAuthStatusChecksCodexConnection(t *testing.T) {
 	t.Setenv("PEARL_CODEX_PATH", filepath.Join(t.TempDir(), "codex"))
-	output, exitCode = captureTestStdout(t, func() int { return Run([]string{"codex"}) })
+	output, exitCode := captureTestStdout(t, func() int { return Run([]string{"auth", "status", "codex"}) })
 	if exitCode != 0 || !strings.Contains(output, "Codex:") {
 		t.Errorf("exit=%d output=%q", exitCode, output)
 	}

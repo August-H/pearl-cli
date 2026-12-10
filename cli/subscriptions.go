@@ -176,7 +176,7 @@ func (m *subscriptionMonitor) refresh() {
 func (m *subscriptionMonitor) close() { m.cancel(); m.wait.Wait() }
 
 func subscriptionCommand(args []string) bool {
-	return len(args) > 0 && (args[0] == "auth" || args[0] == "claude" || args[0] == "antigravity")
+	return len(args) > 0 && args[0] == "auth"
 }
 
 func subscriptionWarningLines(warnings []subscriptionWarning, width int, color bool) string {

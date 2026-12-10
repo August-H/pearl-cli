@@ -189,7 +189,11 @@ func TestFollowUpContinuesSavedConversation(t *testing.T) {
 	f.waitStatus("follow up", "completed")
 	f.stop()
 	f.start()
-	requireContains(t, f.ok("respond", "follow up", "include examples"), "Follow-up answer with examples.")
+	response := f.command("include examples\n", "respond", "follow up")
+	if response.code != 0 {
+		t.Fatalf("follow-up failed: %+v", response)
+	}
+	requireContains(t, response.stdout, "First answer.", "Follow-up answer with examples.")
 	d := f.waitStatus("follow up", "completed")
 	transcript, _ := json.Marshal(d.Transcript)
 	requireContains(t, string(transcript), "original task", "First answer.", "include examples", "Follow-up answer with examples.")
@@ -306,7 +310,6 @@ func TestAPIRejectsInvalidRequestsWithoutMutatingJobs(t *testing.T) {
 	}{
 		{"POST", "/v1/jobs", "{", 400},
 		{"POST", "/v1/jobs", `{"prompt":"x","workspace_root":"missing"}`, 400},
-		{"POST", "/v1/schedules", "{", 400},
 		{"POST", "/v1/folders", "{", 400},
 		{"POST", "/v1/autonomous", `{}`, 400},
 		{"PUT", "/v1/jobs", "", 405},
@@ -466,52 +469,5 @@ func TestUsageCapsStopDispatchAndSurviveRestart(t *testing.T) {
 				t.Fatalf("budget accounting lost on restart: %+v", status)
 			}
 		})
-	}
-}
-
-func TestDueScheduleRunsAutomaticallyAndSkipsOverlappingFirings(t *testing.T) {
-	f := newFixture(t)
-	started, release := make(chan struct{}), make(chan struct{})
-	var count atomic.Int32
-	f.respond = func(w http.ResponseWriter, r *http.Request, _ completionRequest) {
-		if count.Add(1) == 1 {
-			close(started)
-		} else {
-			t.Error("schedule dispatched an overlapping run")
-		}
-		select {
-		case <-release:
-			sendCompletion(w, completion{text: "Scheduled work finished."})
-		case <-r.Context().Done():
-		case <-time.After(12 * time.Second):
-			t.Error("scheduled run never released")
-		}
-	}
-	f.start()
-	f.ok("schedule", "add", "--every", "1s", "--name", "recurring", "scheduled prompt")
-	schedules := decode[[]schedule](t, f.ok("schedule", "list", "--json"))
-	if len(schedules) != 1 {
-		t.Fatalf("schedule missing: %+v", schedules)
-	}
-	first := schedules[0]
-	select {
-	case <-started:
-	case <-time.After(6 * time.Second):
-		t.Fatal("due schedule did not run automatically")
-	}
-	// Let a second interval become due while its first run is still active.
-	f.eventually(func() bool {
-		current := decode[[]schedule](t, f.ok("schedule", "list", "--json"))
-		return len(current) == 1 && !current[0].NextRunAt.Before(first.NextRunAt.Add(2*time.Second))
-	}, "schedule cadence to advance while its job runs")
-	jobs := decode[[]job](t, f.ok("jobs", "--all", "--json"))
-	if len(jobs) != 1 || jobs[0].Status != "running" || jobs[0].Prompt != "scheduled prompt" {
-		t.Fatalf("schedule duplicated or lost its run: %+v", jobs)
-	}
-	f.ok("schedule", "remove", first.ID)
-	close(release)
-	f.waitStatus(jobs[0].ID, "completed")
-	if count.Load() != 1 {
-		t.Fatalf("schedule made %d provider requests, want one", count.Load())
 	}
 }

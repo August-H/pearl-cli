@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/August-H/pearl-cli/internal/chatgpt"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/filelock"
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
@@ -30,6 +31,7 @@ type savedModelCatalog struct {
 	Login     string              `json:"login"`
 	Connected bool                `json:"connected"`
 	Models    []daemon.AgentModel `json:"models,omitempty"`
+	Stale     bool                `json:"stale,omitempty"`
 	Error     string              `json:"error,omitempty"`
 }
 
@@ -66,7 +68,7 @@ func readSavedModelCatalogs() ([]modelCatalog, time.Time, bool) {
 	for _, entry := range saved.Catalogs {
 		catalog := modelCatalog{
 			lab: entry.Lab, provider: entry.Provider, login: entry.Login,
-			connected: entry.Connected, models: entry.Models,
+			connected: entry.Connected, models: entry.Models, stale: entry.Stale,
 		}
 		if entry.Error != "" {
 			catalog.err = errors.New(entry.Error)
@@ -86,7 +88,7 @@ func saveModelCatalogs(catalogs []modelCatalog) error {
 	for _, catalog := range catalogs {
 		entry := savedModelCatalog{
 			Lab: catalog.lab, Provider: catalog.provider, Login: catalog.login,
-			Connected: catalog.connected, Models: catalog.models,
+			Connected: catalog.connected, Models: catalog.models, Stale: catalog.stale,
 		}
 		if catalog.err != nil && len(catalog.models) == 0 {
 			entry.Error = catalog.err.Error()
@@ -124,9 +126,26 @@ func forgetModelCatalogs() {
 	}
 }
 
+func isCatalogSignInError(err error) bool {
+	return chatgpt.SignInRequired(err) ||
+		errors.Is(err, daemon.ErrAntigravitySignIn) ||
+		errors.Is(err, daemon.ErrClaudeSignedOut) ||
+		errors.Is(err, daemon.ErrSubscriptionInvalid)
+}
+
+func anyCatalogNeedsRefresh(catalogs []modelCatalog) bool {
+	for _, catalog := range catalogs {
+		if catalog.stale || catalog.err != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // refreshModelCatalogs asks every connection for its models and saves the result.
-// A connection that fails keeps its last list, so one bad check doesn't empty the
-// menu. A signed-out connection loses its models.
+// A connection that fails transiently keeps its last list, so one bad check
+// doesn't empty the menu. A signed-out or expired connection loses its stale
+// models so the user sees why they're unavailable instead of a frozen list.
 func refreshModelCatalogs(ctx context.Context) []modelCatalog {
 	catalogs := loadModelCatalogs(ctx)
 	previous, _, _ := readSavedModelCatalogs()
@@ -134,9 +153,13 @@ func refreshModelCatalogs(ctx context.Context) []modelCatalog {
 		if catalogs[index].err == nil {
 			continue
 		}
+		if isCatalogSignInError(catalogs[index].err) {
+			continue
+		}
 		for _, saved := range previous {
-			if saved.provider == catalogs[index].provider {
+			if saved.provider == catalogs[index].provider && len(saved.models) > 0 {
 				catalogs[index].models = saved.models
+				catalogs[index].stale = true
 			}
 		}
 	}
@@ -147,12 +170,12 @@ func refreshModelCatalogs(ctx context.Context) []modelCatalog {
 }
 
 // currentModelCatalogs returns the saved lists right away when it can, and checks
-// for changes in the background when they're old. It waits only when nothing is
-// saved or the caller asked for a fresh list.
+// for changes in the background when they're old or stale. It waits only when
+// nothing is saved or the caller asked for a fresh list.
 func currentModelCatalogs(ctx context.Context, refresh bool) []modelCatalog {
 	if !refresh {
 		if catalogs, fetchedAt, ok := readSavedModelCatalogs(); ok {
-			if time.Since(fetchedAt) >= modelCatalogMaxAge {
+			if time.Since(fetchedAt) >= modelCatalogMaxAge || anyCatalogNeedsRefresh(catalogs) {
 				startModelCatalogRefresh()
 			}
 			return catalogs
@@ -161,10 +184,11 @@ func currentModelCatalogs(ctx context.Context, refresh bool) []modelCatalog {
 	return refreshModelCatalogs(ctx)
 }
 
-// checkModelCatalogsIfOld starts a background check when the saved list is missing
-// or old, so anything that shows model names has them soon without waiting.
+// checkModelCatalogsIfOld starts a background check when the saved list is missing,
+// old, or had a failed provider check, so anything that shows model names catches
+// up without waiting.
 func checkModelCatalogsIfOld() {
-	if _, fetchedAt, ok := readSavedModelCatalogs(); !ok || time.Since(fetchedAt) >= modelCatalogMaxAge {
+	if catalogs, fetchedAt, ok := readSavedModelCatalogs(); !ok || time.Since(fetchedAt) >= modelCatalogMaxAge || anyCatalogNeedsRefresh(catalogs) {
 		startModelCatalogRefresh()
 	}
 }

@@ -367,6 +367,10 @@ func composerKeyFromSequence(sequence string) (rune, bool) {
 	bits := modifiers - 1
 	const shift, alt, ctrl = 1, 2, 4
 	switch code {
+	case ' ':
+		if bits&ctrl != 0 {
+			return 0, true // Ctrl+Space sends NUL in terminals without key reports.
+		}
 	case 13:
 		if bits&(shift|alt|ctrl) != 0 {
 			return composerNewlineKey, true

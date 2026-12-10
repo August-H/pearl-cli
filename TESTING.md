@@ -69,7 +69,6 @@ match the test functions after the `Test` prefix.
 | `SkillsFilesAreDiscoverableWithoutDaemon` | The skills path is inside the test config. Both Markdown files and folders containing `SKILL.md` appear with their names and descriptions. No file manager opens. |
 | `JobCreationWorkspaceScopingAndValidation` | Named jobs preserve quoted, Unicode, and multiline prompts. Lists include nested workspaces, exclude unrelated workspaces, and honor `--all`. Duplicate/invalid names and missing directories cannot add jobs. Creation and pending cancellation make no model requests. |
 | `FoldersMoveJobsAndRemovalKeepsThem` | Folder assignment sets a job's workspace, editing the folder moves pending jobs, and removing it keeps the jobs and their last workspace. |
-| `SchedulesAreScopedDurableAndRemovable` | Schedule name, prompt, interval, workspace filtering, `--all`, removal, and persistence survive a daemon restart. Future schedules do not run early. |
 | `DaemonRestartKeepsPendingAndCancelledJobs` | Stopping and reopening the daemon preserves job states and prompts. Both status JSON commands include resource information. |
 | `BackgroundDaemonStartsRestartsAndStopsThroughCLI` | The compiled CLI starts an actual background daemon, tolerates repeated starts/stops, and preserves a job through an actual daemon process restart. |
 
@@ -90,7 +89,6 @@ These tests are in [`workflows_test.go`](tests/functional/workflows_test.go).
 | `CommandExecutionTracksTestsAndInvalidatesAfterCodeEdits` | `run_command` executes a real passing `go test`, withholds a credential canary, clears the passed state after a code patch, and records the subsequent failing test. Model prose claiming success cannot override the exit status. |
 | `AutonomousSessionCreatesJobReviewsReportAndFinishes` | The autonomous API runs a real orchestrator turn, creates a job on the assigned model, supplies its completed report to the next turn, and saves the final summary and both turns. |
 | `UsageCapsStopDispatchAndSurviveRestart` | Separate token-cap and spending-cap cases record provider usage, fail the exhausted job, retain usage across restart, and keep subsequent work queued without calling the model. |
-| `DueScheduleRunsAutomaticallyAndSkipsOverlappingFirings` | A due interval dispatches work without a `run` command. While that run is held open, the next due interval advances the schedule without creating another job. Removing the schedule lets the single existing job finish. |
 
 ## Added failure and recovery tests
 
@@ -115,7 +113,7 @@ places to look when a refactor changes more specific behavior:
 | Dashboard commands, suggestions, workspace filtering, composer editing/paste/newlines, scrolling, keyboard navigation, job inspection, archive actions, model picker, autonomous form and live view | `cli/*_test.go`, especially `dashboard`, `composer`, `jobs_list_tui`, `jobs_view_tui`, `model_tui`, `autonomous_form`, and `autonomous_tui` |
 | Account login, token refresh/revocation, account isolation, provider/model preferences, model catalogs/cache, usage displays, subscription checks | `cli/auth_test.go`, `cli/accounts_test.go`, `cli/model_test.go`, `cli/usage_test.go`, `cli/subscriptions_test.go`, `internal/chatgpt/*_test.go`, `internal/daemon/agent_models_test.go`, `internal/daemon/usage_test.go`, `internal/daemon/subscriptions_test.go` |
 | Codex, Claude Code, Antigravity, billing labels, external-agent events and checkpoints | `internal/daemon/harness_test.go`, `codex_test.go`, `codex_proxy_test.go`, `claude_test.go`, `antigravity_test.go` |
-| Durable queue, interrupted-run recovery, migrations, checkpoint/tool journal, schedules, folders, autonomous sessions | `internal/store/*_test.go`, `internal/daemon/server_test.go` |
+| Durable queue, interrupted-run recovery, migrations, checkpoint/tool journal, folders, autonomous sessions | `internal/store/*_test.go`, `internal/daemon/server_test.go` |
 | Exclusive workspace locks, nested directories and aliases, global/session concurrency and budgets | `internal/store/workspace_lock_test.go`, `internal/store/resources_test.go`, `internal/daemon/resources_test.go`, `internal/resource/usage_test.go` |
 | Autonomous model allowlists, report-driven follow-ups, clarification, cancellation, turn retries and silence handling | `internal/daemon/autonomous_test.go`, `orchestrator_response_test.go`, `subagent_requests_test.go`, `internal/store/autonomous_response_test.go` |
 | Stream completion/errors, ChatGPT Responses history repair, context compaction, tool-call replay and follow-ups | `openrouter_request/stream_test.go`, `chatgpt_test.go`, `context_compaction_test.go`, `user_input_test.go`, `budget_test.go` |

@@ -14,9 +14,9 @@ func TestHelpAndVersionWorkWithoutStartingDaemon(t *testing.T) {
 	f := newFixture(t)
 	for _, command := range []string{
 		"", "configure", "job", "run", "folder", "skills", "auth", "provider", "model",
-		"usage", "accounts", "codex", "claude", "antigravity", "jobs", "jobs view",
+		"usage", "accounts", "jobs", "jobs view",
 		"archive", "dashboard", "autonomous", "status", "version", "attach", "respond",
-		"cancel", "retry", "schedule", "schedule add", "schedule list", "schedule remove",
+		"cancel", "retry",
 		"daemon", "daemon run", "daemon start", "daemon stop", "daemon restart",
 		"daemon status", "daemon install", "daemon uninstall", "update",
 	} {
@@ -40,14 +40,13 @@ func TestHelpAndVersionWorkWithoutStartingDaemon(t *testing.T) {
 func TestUsageErrorsHaveNonzeroExitAndDoNotStartDaemon(t *testing.T) {
 	f := newFixture(t)
 	for _, args := range [][]string{
-		{"unknown-command"}, {"version", "extra"}, {"--workspace"},
+		{"unknown-command"}, {"codex"}, {"claude"}, {"antigravity"}, {"version", "extra"}, {"--workspace"},
 		{"job"}, {"run"}, {"cancel"}, {"retry"}, {"attach"},
+		{"respond"}, {"respond", "job", "inline answer"},
 		{"jobs", "view"}, {"archive", "extra"}, {"configure", "extra"},
 		{"folder", "create"}, {"folder", "remove"}, {"skills", "unknown"},
 		{"model", "--bogus"}, {"model", "--free", "--set", "x"},
 		{"auth", "use"}, {"provider", "unknown"}, {"usage", "unknown"}, {"accounts", "extra"},
-		{"schedule"}, {"schedule", "add", "--every", "0s", "task"},
-		{"schedule", "add", "--every", "invalid", "task"}, {"schedule", "remove"},
 		{"daemon", "unknown"}, {"update", "--bogus"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
@@ -64,7 +63,7 @@ func TestOfflineJSONQueriesReturnOneErrorOnStderr(t *testing.T) {
 	f := newFixture(t)
 	for _, args := range [][]string{
 		{"status"}, {"daemon", "status"}, {"jobs"}, {"jobs", "view", "missing"},
-		{"archive"}, {"schedule", "list"}, {"jobs", "extra"},
+		{"archive"}, {"jobs", "extra"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			r := f.command("", append(args, "--json")...)
@@ -203,33 +202,6 @@ func TestFoldersMoveJobsAndRemovalKeepsThem(t *testing.T) {
 	if d.Job.Folder != "" || d.Job.Status != "pending" || !sameDirectory(d.Job.WorkspaceRoot, other) {
 		t.Fatalf("folder removal lost/changed job: %+v", d.Job)
 	}
-}
-
-func TestSchedulesAreScopedDurableAndRemovable(t *testing.T) {
-	f := newFixture(t)
-	f.start()
-	other := filepath.Join(f.root, "other")
-	if err := os.MkdirAll(other, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	f.ok("schedule", "add", "--every", "24h", "--name", "daily", "check the repo")
-	f.ok("schedule", "add", "--every", "48h", "--workspace", other, "other task")
-	schedules := decode[[]schedule](t, f.ok("schedule", "list", "--json"))
-	if len(schedules) != 1 || schedules[0].Name != "daily" || schedules[0].Prompt != "check the repo" || schedules[0].IntervalSeconds != 86400 {
-		t.Fatalf("schedules: %+v", schedules)
-	}
-	id := schedules[0].ID
-	f.stop()
-	f.start()
-	schedules = decode[[]schedule](t, f.ok("schedule", "list", "--all", "--json"))
-	if len(schedules) != 2 {
-		t.Fatalf("schedules lost on restart: %+v", schedules)
-	}
-	f.ok("schedule", "remove", id)
-	if left := decode[[]schedule](t, f.ok("schedule", "list", "--json")); len(left) != 0 {
-		t.Fatalf("schedule not removed: %+v", left)
-	}
-	assertIDs(t, decode[[]job](t, f.ok("jobs", "--all", "--json")))
 }
 
 func TestDaemonRestartKeepsPendingAndCancelledJobs(t *testing.T) {

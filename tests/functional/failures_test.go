@@ -115,7 +115,7 @@ func TestRejectedJobActionsPreserveHistoryAndQueuedCancellationPreventsDispatch(
 	f.ok("run", "--detach", "queued")
 	for _, id := range []string{"active", "queued"} {
 		before := f.view(id)
-		for _, args := range [][]string{{"run", "--detach", id}, {"retry", id}, {"respond", id, "unsolicited response"}} {
+		for _, args := range [][]string{{"run", "--detach", id}, {"retry", id}, {"respond", id}} {
 			if r := f.command("", args...); r.code == 0 || r.stderr == "" {
 				t.Fatalf("invalid action accepted: %v: %+v", args, r)
 			}
@@ -139,7 +139,7 @@ func TestRejectedJobActionsPreserveHistoryAndQueuedCancellationPreventsDispatch(
 		t.Fatalf("completed job archive failed: %d: %s", status, body)
 	}
 	before := f.view("active")
-	for _, args := range [][]string{{"run", "--detach", "active"}, {"retry", "active"}, {"respond", "active", "follow-up"}} {
+	for _, args := range [][]string{{"run", "--detach", "active"}, {"retry", "active"}, {"respond", "active"}} {
 		if r := f.command("", args...); r.code == 0 || r.stderr == "" {
 			t.Fatalf("archived job accepted action: %v: %+v", args, r)
 		}

@@ -21,14 +21,16 @@ const authUsage = `Usage:
   pearl auth login chatgpt [--no-browser] [--new-account | --account <number-or-id>]
   pearl auth login claude
   pearl auth login antigravity
-  pearl auth status
+  pearl auth status [chatgpt | codex | claude | antigravity]
   pearl auth accounts
   pearl auth use <number-or-id>
-  pearl auth logout [claude | antigravity]
+  pearl auth logout [chatgpt | claude | antigravity]
 
 Each sign-in adds its models to pearl model: GPT from ChatGPT, Claude from your
 installed Claude Code, and Gemini from your installed Antigravity server.
-Use the account numbers shown by pearl auth accounts to select or refresh a sign-in.
+Use pearl auth status <codex|claude|antigravity> to check the local CLI or server
+that Pearl runs. Use the account numbers shown by pearl auth accounts to select
+or refresh a ChatGPT sign-in.
 
 Continue with ChatGPT to use an eligible ChatGPT plan in Pearl.
 Login uses your browser and stores credentials in Pearl's config directory.
@@ -60,7 +62,20 @@ func runAuth(args []string) int {
 		case "claude":
 			return claudeAuthCommand(args[0])
 		case "antigravity":
-			return runAntigravity(args[:1])
+			if args[0] == "login" {
+				return antigravityLogin()
+			}
+			return antigravityLogout()
+		}
+	}
+	if len(args) == 2 && args[0] == "status" {
+		switch args[1] {
+		case "codex":
+			return printCodexStatus()
+		case "claude":
+			return printClaudeStatus()
+		case "antigravity":
+			return printAntigravityStatus()
 		}
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -146,11 +161,15 @@ func runAuth(args []string) int {
 		}
 		fmt.Println("ChatGPT connected. Pearl now uses your ChatGPT plan.")
 		return printAuthStatus(ctx, client, false)
-	case "status", "accounts":
+	case "status":
+		if len(args) == 1 || (len(args) == 2 && args[1] == "chatgpt") {
+			return printAuthStatus(ctx, client, false)
+		}
+	case "accounts":
 		if len(args) != 1 {
 			break
 		}
-		return printAuthStatus(ctx, client, args[0] == "accounts")
+		return printAuthStatus(ctx, client, true)
 	case "use":
 		if len(args) != 2 {
 			break
@@ -168,7 +187,7 @@ func runAuth(args []string) int {
 		}
 		return printAuthStatus(ctx, client, false)
 	case "logout":
-		if len(args) != 1 {
+		if len(args) != 1 && !(len(args) == 2 && args[1] == "chatgpt") {
 			break
 		}
 		if err := client.Logout(ctx); err != nil {

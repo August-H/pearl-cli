@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -306,17 +305,6 @@ func TestValidateJobNameLimitsCustomIDs(t *testing.T) {
 	}
 	if isLegacyJobID("job_custom") {
 		t.Fatal("custom job ID was mistaken for a legacy generated ID")
-	}
-}
-
-func TestValidateScheduleNameRejectsControlCharacters(t *testing.T) {
-	for _, name := range []string{"line\nbreak", "tab\tname", "escape\x1bname"} {
-		if err := ValidateScheduleName(name); err == nil {
-			t.Fatalf("invalid schedule name %q was accepted", name)
-		}
-	}
-	if err := ValidateScheduleName("repository check"); err != nil {
-		t.Fatalf("valid schedule name was rejected: %v", err)
 	}
 }
 
@@ -817,32 +805,6 @@ func TestRecoveryMarksRunningJobInterruptedAndRetryQueuesIt(t *testing.T) {
 	}
 	if retrySequence == 0 {
 		t.Fatal("retry event sequence was not returned")
-	}
-}
-
-func TestScheduleFiresOnceAndAdvances(t *testing.T) {
-	ctx := context.Background()
-	state := openTestStore(t)
-	schedule, err := state.CreateSchedule(ctx, "test", "scheduled prompt", t.TempDir(), time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	job, fired, err := state.FireSchedule(ctx, schedule, schedule.NextRunAt)
-	if err != nil || !fired {
-		t.Fatalf("fire schedule: job=%#v fired=%v err=%v", job, fired, err)
-	}
-	if job.Prompt != schedule.Prompt || job.Status != JobQueued {
-		t.Fatalf("scheduled job = %#v", job)
-	}
-	if words := strings.Split(job.ID, "-"); len(words) != 2 {
-		t.Fatalf("scheduled job ID %q is not two words", job.ID)
-	}
-	if _, fired, err := state.FireSchedule(ctx, schedule, schedule.NextRunAt); err != nil || fired {
-		t.Fatalf("duplicate fire: fired=%v err=%v", fired, err)
-	}
-	listed, err := state.ListSchedules(ctx)
-	if err != nil || len(listed) != 1 || !listed[0].NextRunAt.After(schedule.NextRunAt) {
-		t.Fatalf("schedules = %#v err=%v", listed, err)
 	}
 }
 

@@ -122,17 +122,6 @@ type Folder struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
-type Schedule struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	Prompt          string    `json:"prompt"`
-	WorkspaceRoot   string    `json:"workspace_root"`
-	IntervalSeconds int64     `json:"interval_seconds"`
-	NextRunAt       time.Time `json:"next_run_at"`
-	Enabled         bool      `json:"enabled"`
-	CreatedAt       time.Time `json:"created_at"`
-}
-
 const (
 	AutonomousRunning      = "running"
 	AutonomousReviewing    = "reviewing"

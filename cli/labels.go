@@ -75,9 +75,11 @@ func readableModelID(id string) string {
 	}
 	if match := geminiModelID.FindStringSubmatch(id); match != nil {
 		words := strings.TrimPrefix(match[2], "-")
-		for _, level := range []string{"low", "medium", "high"} {
-			if base, found := strings.CutSuffix(words, "-"+level); found {
-				return "Gemini " + match[1] + modelNameWords("-"+base) + " (" + capitalized(level) + ")"
+		for _, level := range []struct{ suffix, label string }{
+			{"xhigh", "XHigh"}, {"low", "Low"}, {"medium", "Medium"}, {"high", "High"},
+		} {
+			if base, found := strings.CutSuffix(words, "-"+level.suffix); found {
+				return "Gemini " + match[1] + modelNameWords("-"+base) + " (" + level.label + ")"
 			}
 		}
 		return "Gemini " + match[1] + modelNameWords(match[2])

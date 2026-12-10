@@ -107,14 +107,10 @@ func (m *Manager) CleanupWorktree(ctx context.Context, job store.Job) {
 }
 
 func (m *Manager) Start(ctx context.Context) {
-	m.wait.Add(2)
+	m.wait.Add(1)
 	go func() {
 		defer m.wait.Done()
 		m.workerLoop(ctx)
-	}()
-	go func() {
-		defer m.wait.Done()
-		m.scheduleLoop(ctx)
 	}()
 	m.Wake()
 }
@@ -358,30 +354,6 @@ func (m *Manager) finishJob(jobID, status, result, errorText string) {
 		time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
 	}
 	log.Printf("Pearl could not finish job %s: %v", jobID, lastError)
-}
-
-func (m *Manager) scheduleLoop(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			schedules, err := m.store.DueSchedules(ctx, now)
-			if err != nil {
-				log.Printf("Pearl schedule query error: %v", err)
-				continue
-			}
-			for _, schedule := range schedules {
-				if _, fired, err := m.store.FireSchedule(ctx, schedule, now); err != nil {
-					log.Printf("Pearl schedule %s error: %v", schedule.ID, err)
-				} else if fired {
-					m.Wake()
-				}
-			}
-		}
-	}
 }
 
 func (m *Manager) integrateWorktreeJob(

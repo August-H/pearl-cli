@@ -58,22 +58,6 @@ func filterJobsForWorkspace(jobs []store.Job, workspace string) []store.Job {
 	return scoped
 }
 
-func filterSchedulesForWorkspace(
-	schedules []store.Schedule,
-	workspace string,
-) []store.Schedule {
-	if workspace == "" {
-		return schedules
-	}
-	scoped := make([]store.Schedule, 0, len(schedules))
-	for _, schedule := range schedules {
-		if jobBelongsToWorkspace(schedule.WorkspaceRoot, workspace) {
-			scoped = append(scoped, schedule)
-		}
-	}
-	return scoped
-}
-
 func jobBelongsToWorkspace(workspaceRoot, root string) bool {
 	return pathContains(resolveWorkspacePath(root), resolveWorkspacePath(workspaceRoot))
 }

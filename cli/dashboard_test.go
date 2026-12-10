@@ -416,11 +416,11 @@ func TestRenderDashboardComposerHidesSuggestionsWhileRecalling(t *testing.T) {
 		return renderDashboardComposer(nil, "respond", "", 80, false, 0, false,
 			dashboardConfigureInactive, recalling, "", "", 0, 0, 0, true)
 	}
-	if browsing := render(false); !strings.Contains(browsing, "Answer a paused job") {
+	if browsing := render(false); !strings.Contains(browsing, "Open the answer editor") {
 		t.Fatalf("typed command is missing suggestions:\n%s", browsing)
 	}
 	recalled := render(true)
-	if strings.Contains(recalled, "Answer a paused job") || !strings.Contains(recalled, "↑/↓ history") {
+	if strings.Contains(recalled, "Open the answer editor") || !strings.Contains(recalled, "↑/↓ history") {
 		t.Fatalf("recalled command shows suggestions or lacks the history hint:\n%s", recalled)
 	}
 }
@@ -649,7 +649,7 @@ func TestRenderDashboardShowsAutocompleteDropdown(t *testing.T) {
 		1,
 	)
 	for _, expected := range []string{
-		"├", "│ › respond  Answer a paused job", "Tab to fill", "↑/↓ choose",
+		"├", "│ › respond  Open the answer editor", "Tab to fill", "↑/↓ choose",
 	} {
 		if !strings.Contains(output, expected) {
 			t.Fatalf("dashboard autocomplete is missing %q:\n%s", expected, output)
@@ -996,22 +996,21 @@ func TestDashboardRespondSuggestsPausedJobsAndTheirQuestions(t *testing.T) {
 	}
 	items := dashboardCommandSuggestionsWithJobs("respond ", jobs)
 	if len(items) != 3 || items[0].usage != "quiet-otter" ||
-		items[0].completion != "respond quiet-otter " || items[0].description != "Asks: Which port?" ||
-		items[1].completion != `respond fix\ tests ` || items[2].usage != "quick-fox" ||
+		items[0].completion != "respond quiet-otter" || items[0].description != "Asks: Which port?" ||
+		items[1].completion != `respond fix\ tests` || items[2].usage != "quick-fox" ||
 		!strings.HasPrefix(items[2].description, "Follow up on completed job") {
 		t.Fatalf("respond suggestions = %#v", items)
 	}
-	if followUp := dashboardCommandSuggestionsWithJobs("respond quick-fox ", jobs); len(followUp) != 1 ||
-		followUp[0].usage != `"<follow-up>"` {
+	if followUp := dashboardCommandSuggestionsWithJobs("respond quick-fox ", jobs); len(followUp) != 0 {
 		t.Fatalf("follow-up suggestions = %#v", followUp)
 	}
 	if got := dashboardFillSuggestionForStepWithJobs(
 		"respond qu", dashboardConfigureInactive, 0, jobs,
-	); got != "respond quiet-otter " {
+	); got != "respond quiet-otter" {
 		t.Fatalf("Tab filled %q", got)
 	}
 	answer := dashboardCommandSuggestionsWithJobs("respond quiet-otter 80", jobs)
-	if len(answer) != 1 || answer[0].description != "Asks: Which port?" {
+	if len(answer) != 0 {
 		t.Fatalf("answer suggestions = %#v", answer)
 	}
 	if got := dashboardFillSuggestionForStepWithJobs(
@@ -1083,7 +1082,7 @@ func TestDashboardFrameNeverOutgrowsTheTerminal(t *testing.T) {
 	}
 }
 
-func TestDashboardSuggestsTheClaudeAndAntigravityCommands(t *testing.T) {
+func TestDashboardUnifiesAuthCommands(t *testing.T) {
 	usages := func(input string) string {
 		var found []string
 		for _, suggestion := range dashboardCommandSuggestions(input) {
@@ -1091,16 +1090,10 @@ func TestDashboardSuggestsTheClaudeAndAntigravityCommands(t *testing.T) {
 		}
 		return strings.Join(found, "\n")
 	}
-	if top := usages("anti"); !strings.Contains(top, "antigravity") {
-		t.Fatalf("top-level suggestions = %q", top)
-	}
-	if top := usages("cla"); !strings.Contains(top, "claude") {
-		t.Fatalf("top-level suggestions = %q", top)
-	}
 	for input, want := range map[string][]string{
-		"antigravity ": {"login", "logout"},
-		"claude ":      {"login", "logout"},
 		"auth login ":  {"chatgpt", "claude", "antigravity"},
+		"auth status ": {"codex", "claude", "antigravity"},
+		"auth logout ": {"claude", "antigravity"},
 	} {
 		items := usages(input)
 		for _, item := range want {
@@ -1109,13 +1102,15 @@ func TestDashboardSuggestsTheClaudeAndAntigravityCommands(t *testing.T) {
 			}
 		}
 	}
-	for _, command := range []string{"claude", "antigravity"} {
-		if _, known := dashboardCommandDescriptions[command]; !known {
-			t.Errorf("the dashboard would reject %q", command)
+	for _, removed := range []string{"codex", "claude", "antigravity", "harness"} {
+		if _, known := dashboardCommandDescriptions[removed]; known {
+			t.Errorf("the %q command should be gone", removed)
 		}
-	}
-	if _, known := dashboardCommandDescriptions["harness"]; known {
-		t.Error("the harness command should be gone")
+		for _, suggestion := range dashboardCommandSuggestions(removed) {
+			if strings.HasPrefix(suggestion.usage, removed) {
+				t.Errorf("unexpected top-level suggestion %q for %q", suggestion.usage, removed)
+			}
+		}
 	}
 }
 
@@ -1229,5 +1224,123 @@ func TestDashboardPartsMakeTheSameScreen(t *testing.T) {
 	}
 	if strings.Contains(body, "Harness:") || !strings.Contains(body, "line 5") || !strings.Contains(composer, "Harness:") {
 		t.Fatalf("body=%q composer=%q", body, composer)
+	}
+}
+
+func TestStripDashboardPearlPrefix(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{name: "pearl prefix with command", input: "pearl status", want: []string{"status"}},
+		{name: "capitalized pearl prefix", input: `Pearl run "fix login"`, want: []string{"run", "fix login"}},
+		{name: "pearl respond", input: "pearl respond job_123", want: []string{"respond", "job_123"}},
+		{name: "bare pearl", input: "pearl", want: nil},
+		{name: "no pearl prefix", input: "status", want: []string{"status"}},
+		{name: "double pearl strips once", input: "pearl pearl status", want: []string{"pearl", "status"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			parsed, err := parseDashboardCommand(test.input)
+			if err != nil {
+				t.Fatalf("parseDashboardCommand(%q) error = %v", test.input, err)
+			}
+			got := stripDashboardPearlPrefix(parsed)
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("stripDashboardPearlPrefix(%q) = %#v, want %#v", test.input, got, test.want)
+			}
+		})
+	}
+}
+
+func TestDashboardSuggestionsAndFillWorkWithPearlPrefix(t *testing.T) {
+	all := dashboardCommandSuggestions(" ")
+	for _, input := range []string{"pearl", "pearl ", "Pearl", "  pearl  "} {
+		got := dashboardCommandSuggestions(input)
+		if !slices.Equal(got, all) {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want full top-level list", input, got)
+		}
+	}
+	if got := dashboardCommandSuggestions("pearls"); len(got) != 0 {
+		t.Fatalf("dashboardCommandSuggestions(\"pearls\") = %#v, want none", got)
+	}
+	for _, input := range []string{"pearl r", "Pearl r"} {
+		got := dashboardCommandSuggestions(input)
+		want := dashboardCommandSuggestions("r")
+		if !slices.Equal(got, want) {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want %#v", input, got, want)
+		}
+	}
+	if got := dashboardCommandSuggestions("pearl daemon re"); !slices.Equal(got, dashboardCommandSuggestions("daemon re")) {
+		t.Fatalf("dashboardCommandSuggestions(\"pearl daemon re\") = %#v", got)
+	}
+	if got := dashboardMoveSuggestion("pearl r", 0, -1); got != 2 {
+		t.Fatalf("dashboardMoveSuggestion(\"pearl r\", 0, -1) = %d, want 2", got)
+	}
+	for input, test := range map[string]struct {
+		selected int
+		want     string
+	}{
+		"pearl":                 {selected: 0, want: "pearl run"},
+		"pearl ":                {selected: 3, want: "pearl jobs"},
+		"pearl r":               {selected: 1, want: "pearl respond"},
+		"Pearl r":               {selected: 1, want: "Pearl respond"},
+		"pearl run ":            {selected: 1, want: "pearl run --detach "},
+		"pearl respond job_123": {selected: 0, want: "pearl respond job_123"},
+	} {
+		if got := dashboardFillSuggestion(input, test.selected); got != test.want {
+			t.Fatalf("dashboardFillSuggestion(%q, %d) = %q, want %q", input, test.selected, got, test.want)
+		}
+	}
+
+	jobs := []store.Job{
+		{ID: "release prep", Status: store.JobPending, Prompt: "prepare release"},
+		{ID: "quiet-otter", Status: store.JobWaitingInput, Question: "Which port?"},
+	}
+	if got := dashboardCommandSuggestionsWithJobs("pearl run rel", jobs); len(got) != 1 || got[0].usage != "release prep" {
+		t.Fatalf("pearl run suggestions = %#v", got)
+	}
+	if got := dashboardFillSuggestionForStepWithJobs("pearl run rel", dashboardConfigureInactive, 0, jobs); got != `pearl run release\ prep` {
+		t.Fatalf("filled pearl run suggestion = %q", got)
+	}
+	if got := dashboardCommandSuggestionsWithJobs("pearl respond ", jobs); len(got) != 1 || got[0].usage != "quiet-otter" {
+		t.Fatalf("pearl respond suggestions = %#v", got)
+	}
+	if got := dashboardFillSuggestionForStepWithJobs("pearl respond qu", dashboardConfigureInactive, 0, jobs); got != "pearl respond quiet-otter" {
+		t.Fatalf("filled pearl respond suggestion = %q", got)
+	}
+	if got := dashboardCommandSuggestionsWithJobs("pearl jobs view rel", jobs); len(got) != 1 || got[0].usage != "release prep" {
+		t.Fatalf("pearl jobs view suggestions = %#v", got)
+	}
+
+	output := renderDashboardWithSelection(
+		jobs,
+		time.Date(2026, time.August, 19, 12, 30, 0, 0, time.UTC),
+		80,
+		false,
+		nil,
+		"pearl r",
+		"",
+		1,
+	)
+	for _, expected := range []string{"├", "│ › respond  Open the answer editor", "Tab to fill"} {
+		if !strings.Contains(output, expected) {
+			t.Fatalf("dashboard with pearl prefix is missing %q:\n%s", expected, output)
+		}
+	}
+	bareOutput := renderDashboardWithSelection(
+		jobs,
+		time.Date(2026, time.August, 19, 12, 30, 0, 0, time.UTC),
+		80,
+		false,
+		nil,
+		"pearl",
+		"",
+		0,
+	)
+	if !strings.Contains(bareOutput, "├") || !strings.Contains(bareOutput, "│ › run  Run or retry a job") {
+		t.Fatalf("dashboard with bare pearl is missing suggestions:\n%s", bareOutput)
 	}
 }

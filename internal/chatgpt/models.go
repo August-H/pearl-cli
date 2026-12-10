@@ -11,10 +11,11 @@ import (
 )
 
 type Model struct {
-	ID            string `json:"slug"`
-	Name          string `json:"display_name"`
-	Visibility    string `json:"visibility"`
-	ContextWindow int64  `json:"context_window"`
+	ID             string `json:"slug"`
+	Name           string `json:"display_name"`
+	Visibility     string `json:"visibility"`
+	SupportedInAPI *bool  `json:"supported_in_api,omitempty"`
+	ContextWindow  int64  `json:"context_window"`
 }
 
 // CheckAccount validates a saved sign-in without changing the selected account
@@ -54,10 +55,18 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 		return nil, errors.New("invalid ChatGPT model catalog")
 	}
 	var models []Model
+	seen := map[string]bool{}
 	for _, model := range catalog.Models {
-		if model.Visibility == "list" && model.ID != "" {
-			models = append(models, model)
+		model.ID = strings.TrimSpace(model.ID)
+		model.Name = strings.TrimSpace(model.Name)
+		if model.Visibility != "list" || model.ID == "" || seen[model.ID] {
+			continue
 		}
+		if model.SupportedInAPI != nil && !*model.SupportedInAPI {
+			continue
+		}
+		seen[model.ID] = true
+		models = append(models, model)
 	}
 	if len(models) == 0 {
 		return nil, errors.New("ChatGPT returned no available models for this account")

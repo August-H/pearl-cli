@@ -39,15 +39,10 @@ func runJSONCommand(args []string) int {
 		case "archive":
 			_, rest := parseShowAllFlag(args[1:])
 			valid = len(rest) == 0
-		case "schedule":
-			if len(args) >= 2 && args[1] == "list" {
-				_, rest := parseShowAllFlag(args[2:])
-				valid = len(rest) == 0
-			}
 		}
 	}
 	if !valid {
-		return write(nil, fmt.Errorf("--json supports version, status, daemon status, jobs [view <id>], archive, and schedule list"))
+		return write(nil, fmt.Errorf("--json supports version, status, daemon status, jobs [view <id>], and archive"))
 	}
 	client, err := newDaemonClient()
 	if err != nil {
@@ -95,19 +90,6 @@ func runJSONCommand(args []string) int {
 			jobs = []store.Job{}
 		}
 		return write(jobs, nil)
-	case "schedule":
-		all, _ := parseShowAllFlag(args[2:])
-		schedules, err := client.schedules(ctx)
-		if err != nil {
-			return write(nil, err)
-		}
-		if !all {
-			schedules = filterSchedulesForWorkspace(schedules, currentWorkspace())
-		}
-		if schedules == nil {
-			schedules = []store.Schedule{}
-		}
-		return write(schedules, nil)
 	}
 	return 2
 }
@@ -149,25 +131,21 @@ func commandHelp(args []string) bool {
 	switch {
 	case len(args) == 2 && (args[1] == "--help" || args[1] == "-h"):
 		key = args[0]
-	case len(args) == 3 && (args[2] == "--help" || args[2] == "-h") && (args[0] == "daemon" || args[0] == "schedule" || args[0] == "jobs"):
+	case len(args) == 3 && (args[2] == "--help" || args[2] == "-h") && (args[0] == "daemon" || args[0] == "jobs"):
 		key = args[0] + " " + args[1]
 	default:
 		return false
 	}
 	help := map[string]string{
-		"configure":       "pearl configure",
-		"dashboard":       "pearl dashboard",
-		"daemon":          "pearl daemon <run|start|stop|restart|status|install|uninstall>",
-		"jobs":            "pearl jobs [--all] [--json] [view <job-id>]",
-		"jobs view":       "pearl jobs view <job-id> [--json]",
-		"archive":         "pearl archive [--all] [--json]",
-		"schedule":        "pearl schedule <add|list|remove>",
-		"schedule add":    "pearl schedule add --every <duration> [--name name] [--workspace path] \"prompt\"",
-		"schedule list":   "pearl schedule list [--all] [--json]",
-		"schedule remove": "pearl schedule remove <schedule-id>",
-		"status":          "pearl status [--json]", "version": "pearl version [--json]",
+		"configure": "pearl configure",
+		"dashboard": "pearl dashboard",
+		"daemon":    "pearl daemon <run|start|stop|restart|status|install|uninstall>",
+		"jobs":      "pearl jobs [--all] [--json] [view <job-id>]",
+		"jobs view": "pearl jobs view <job-id> [--json]",
+		"archive":   "pearl archive [--all] [--json]",
+		"status":    "pearl status [--json]", "version": "pearl version [--json]",
 		"attach": "pearl attach <job-id>", "cancel": "pearl cancel <job-id>",
-		"retry": "pearl retry <job-id>", "respond": "pearl respond [<job-id> [\"answer\"]]",
+		"retry": "pearl retry <job-id>", "respond": "pearl respond <job-id>",
 	}
 	for _, action := range []string{"run", "start", "stop", "restart", "status", "install", "uninstall"} {
 		help["daemon "+action] = "pearl daemon " + action

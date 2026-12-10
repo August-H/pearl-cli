@@ -1,10 +1,7 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,46 +10,11 @@ import (
 	"github.com/August-H/pearl-cli/internal/store"
 )
 
-func TestRespondPromptsAndResumesWaitingJob(t *testing.T) {
-	for _, mode := range []string{"bare", "job ID", "inline"} {
-		t.Run(mode, func(t *testing.T) {
-			client := startTestDaemon(t, &userInputRunner{})
-			directory := t.TempDir()
-			t.Chdir(directory)
-			job, err := client.submit(context.Background(), "pick a color", directory)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, _, err := client.startJob(context.Background(), job.ID); err != nil {
-				t.Fatal(err)
-			}
-			waitForTestJobStatus(t, client, job.ID, store.JobWaitingInput)
-
-			args := []string{"respond"}
-			if mode != "bare" {
-				args = append(args, job.ID)
-			}
-			if mode == "inline" {
-				args = append(args, "Blue", "please")
-			}
-			setRespondTestInput(t, "Blue please\n")
-			output, exitCode := captureTestStdout(t, func() int { return Run(args) })
-			if exitCode != 0 || !strings.Contains(output, "continued with Blue please") {
-				t.Fatalf("respond exit=%d output=%q", exitCode, output)
-			}
-			if mode != "inline" && (!strings.Contains(output, "Which color should I use?") || !strings.Contains(output, "Answer: ")) {
-				t.Fatalf("missing interactive question: %q", output)
-			}
-			waitForTestJobStatus(t, client, job.ID, store.JobCompleted)
-		})
-	}
-}
-
-func TestRespondWithoutLocalWaitingJobsDoesNotReadInput(t *testing.T) {
+func TestRespondResumesWaitingJobWithMultilineAnswer(t *testing.T) {
 	client := startTestDaemon(t, &userInputRunner{})
-	other := t.TempDir()
-	t.Chdir(t.TempDir())
-	job, err := client.submit(context.Background(), "pick a color elsewhere", other)
+	directory := t.TempDir()
+	t.Chdir(directory)
+	job, err := client.submit(context.Background(), "pick a color", directory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,80 +22,107 @@ func TestRespondWithoutLocalWaitingJobsDoesNotReadInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForTestJobStatus(t, client, job.ID, store.JobWaitingInput)
-	setRespondTestInput(t, "do not send this\n")
-	output, exitCode := captureTestStdout(t, func() int { return Run([]string{"respond"}) })
-	if exitCode != 0 || !strings.Contains(output, "No jobs are waiting for input in this workspace.") {
+	setRespondTestInput(t, "Blue please\nUse a light shade.\n")
+	output, exitCode := captureTestStdout(t, func() int { return Run([]string{"respond", job.ID}) })
+	if exitCode != 0 || !strings.Contains(output, "continued with Blue please\nUse a light shade.") {
 		t.Fatalf("respond exit=%d output=%q", exitCode, output)
 	}
-	remaining, err := io.ReadAll(os.Stdin)
-	if err != nil || string(remaining) != "do not send this\n" {
-		t.Fatalf("unexpected input consumption: %q, %v", remaining, err)
+	if !strings.Contains(output, "Which color should I use?") {
+		t.Fatalf("missing question: %q", output)
 	}
-	waitForTestJobStatus(t, client, job.ID, store.JobWaitingInput)
+	waitForTestJobStatus(t, client, job.ID, store.JobCompleted)
 }
 
-func TestPromptForJobResponseSelectionAndValidation(t *testing.T) {
-	jobs := []store.Job{
-		{ID: "first", Question: "Which color?"},
-		{ID: "second job", Question: "Which port?"},
+func TestResponseEditorEditingAndSubmission(t *testing.T) {
+	editor := &responseEditor{}
+	if submit, cancel := editor.handleKey('\r'); submit || cancel || editor.notice == "" {
+		t.Fatal("empty answer was accepted")
 	}
-	for _, test := range []struct {
-		name, input, wantID, wantAnswer string
-		wantEOF                         bool
-	}{
-		{name: "number", input: "2\n8080\n", wantID: "second job", wantAnswer: "8080"},
-		{name: "ID", input: "second job\n8080\n", wantID: "second job", wantAnswer: "8080"},
-		{name: "invalid selection and blank answer", input: "0\n3\nmissing\n1\n  \nBlue\n", wantID: "first", wantAnswer: "Blue"},
-		{name: "answer without newline", input: "1\nBlue", wantID: "first", wantAnswer: "Blue"},
-		{name: "selection EOF", input: "", wantEOF: true},
-		{name: "answer EOF", input: "1\n", wantEOF: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			var output bytes.Buffer
-			job, answer, err := promptForJobResponse(jobs, strings.NewReader(test.input), &output)
-			if test.wantEOF {
-				if !errors.Is(err, io.EOF) || job.ID != "" || answer != "" {
-					t.Fatalf("EOF result = %q, %q, %v", job.ID, answer, err)
-				}
-				return
-			}
-			if err != nil || job.ID != test.wantID || answer != test.wantAnswer {
-				t.Fatalf("response = %q, %q, %v", job.ID, answer, err)
-			}
-			if !strings.Contains(output.String(), job.Question+"\nAnswer: ") {
-				t.Fatalf("selected question was not shown: %q", output.String())
-			}
-		})
+	editor.addText("Blue\r\nplease\x1b\x00")
+	if editor.answer.text != "Blue\nplease" {
+		t.Fatalf("paste = %q", editor.answer.text)
+	}
+	editor.applyAction("home", 80)
+	editor.addText("yes, ")
+	editor.applyAction("end", 80)
+	editor.handleKey(127)
+	editor.handleKey('é')
+	if submit, cancel := editor.handleKey(0); submit || cancel || editor.answer.text != "Blue\nyes, pleasé\n" {
+		t.Fatalf("Ctrl+Space should add a newline: %q", editor.answer.text)
+	}
+	for _, key := range []rune{'\r', '\n'} {
+		if submit, cancel := editor.handleKey(key); !submit || cancel {
+			t.Fatalf("Enter key %d did not submit", key)
+		}
+	}
+	for _, key := range []rune{3, 4, escapeKey} {
+		if submit, cancel := editor.handleKey(key); submit || !cancel {
+			t.Fatalf("key %d did not cancel", key)
+		}
 	}
 }
 
-func TestDashboardRespondDraft(t *testing.T) {
-	workspace := t.TempDir()
-	waiting := store.Job{ID: "waiting job", WorkspaceRoot: workspace, Status: store.JobWaitingInput, Question: "Which color?"}
-	second := store.Job{ID: "second", WorkspaceRoot: workspace, Status: store.JobWaitingInput, Question: "Which port?"}
-	other := store.Job{ID: "elsewhere", WorkspaceRoot: t.TempDir(), Status: store.JobWaitingInput}
-	finished := store.Job{ID: "finished", WorkspaceRoot: workspace, Status: store.JobCompleted}
-	for _, test := range []struct {
-		name      string
-		args      []string
-		jobs      []store.Job
-		wantDraft string
-		wantText  string
-		wantError bool
-	}{
-		{name: "one local waiting job", jobs: []store.Job{other, finished, waiting}, wantDraft: `respond waiting\ job `, wantText: waiting.Question},
-		{name: "several jobs", jobs: []store.Job{waiting, second}, wantDraft: "respond ", wantText: "Choose a waiting job"},
-		{name: "no local waiting jobs", jobs: []store.Job{other, finished}, wantText: "No jobs are waiting"},
-		{name: "explicit ID", args: []string{second.ID}, jobs: []store.Job{waiting, second}, wantDraft: "respond second ", wantText: second.Question},
-		{name: "finished ID", args: []string{finished.ID}, jobs: []store.Job{finished}, wantError: true},
-		{name: "missing ID", args: []string{"missing"}, jobs: []store.Job{waiting}, wantError: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			draft, text, err := dashboardRespondDraft(test.args, test.jobs, workspace)
-			if (err != nil) != test.wantError || draft != test.wantDraft || !strings.Contains(text, test.wantText) {
-				t.Fatalf("draft = %q, %q, %v", draft, text, err)
+func TestResponseEditorShowsQuestionAndAnswerWithinTerminal(t *testing.T) {
+	for _, size := range [][2]int{{80, 24}, {40, 16}, {20, 12}} {
+		editor := &responseEditor{job: store.Job{ID: "colors", Status: store.JobWaitingInput, Question: "Which color?\nPlease explain why."}}
+		editor.addText("Blue\nSky")
+		frame := editor.render(size[0], size[1], false)
+		for _, want := range []string{"Which color?", "Answer", "Blue", "█", "Enter send"} {
+			if !strings.Contains(frame, want) {
+				t.Fatalf("size %v missing %q:\n%s", size, want, frame)
 			}
-		})
+		}
+		lines := strings.Split(frame, "\n")
+		if len(lines) > size[1] {
+			t.Fatalf("size %v overflowed height: %d", size, len(lines))
+		}
+		for _, line := range lines {
+			if len([]rune(line)) > size[0] {
+				t.Fatalf("size %v overflowed width: %q", size, line)
+			}
+		}
+	}
+}
+
+func TestResponseEditorScrollsLongQuestionWithoutLosingAnswer(t *testing.T) {
+	editor := &responseEditor{job: store.Job{Status: store.JobWaitingInput, Question: strings.Repeat("Details\n", 50) + "Final question?"}}
+	editor.addText("My answer")
+	editor.render(60, 20, false)
+	for range 20 {
+		editor.applyAction("page_down", 60)
+	}
+	frame := editor.render(60, 20, false)
+	if !strings.Contains(frame, "Final question?") || !strings.Contains(frame, "My answer") {
+		t.Fatalf("scroll lost question or answer:\n%s", frame)
+	}
+	editor.applyAction("page_up", 60)
+	if editor.questionScroll == 0 {
+		t.Fatal("page up should move by one page")
+	}
+}
+
+func TestRespondValidatesJobBeforeReadingAnswer(t *testing.T) {
+	for _, status := range []string{store.JobPending, store.JobQueued, store.JobRunning} {
+		if err := validateRespondJob(store.Job{ID: "job", Status: status}); err == nil {
+			t.Fatalf("accepted %s job", status)
+		}
+	}
+	for _, status := range []string{store.JobWaitingInput, store.JobCompleted, store.JobFailed, store.JobCancelled, store.JobInterrupted} {
+		if err := validateRespondJob(store.Job{ID: "job", Status: status}); err != nil {
+			t.Fatalf("rejected %s job: %v", status, err)
+		}
+	}
+}
+
+func TestReadResponsePreservesLinesAndRejectsEmptyOrOversizedAnswers(t *testing.T) {
+	answer, err := readResponse(strings.NewReader("Blue\nplease\n"))
+	if err != nil || answer != "Blue\nplease" {
+		t.Fatalf("answer = %q, %v", answer, err)
+	}
+	for _, text := range []string{"", " \n\t", strings.Repeat("x", dashboardDraftLimit+1)} {
+		if _, err := readResponse(strings.NewReader(text)); err == nil {
+			t.Fatal("invalid answer accepted")
+		}
 	}
 }
 

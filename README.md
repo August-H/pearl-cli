@@ -10,7 +10,6 @@ Pearl is an agent task manager. You can assign work as jobs, close the terminal,
 - Pauses a job when the agent needs input without blocking the rest of the queue.
 - Provides a terminal dashboard for running, retrying, answering, reviewing, and
   archiving jobs.
-- Supports recurring jobs through interval schedules.
 - Runs autonomous sessions where an orchestrator starts subagent jobs on the models
   it picks, reads their reports and test results, and assigns follow-up work.
 
@@ -223,8 +222,8 @@ Free Tier.
 `waiting_input` jobs in the current workspace, with recent finished jobs below.
 Use `pearl --workspace <path>` to open the dashboard for another directory.
 Type any Pearl command at the prompt
-without the `pearl` prefix, such as `cancel <job-id>` or `respond <job-id>
-"answer"`. Commands that take a job ID, such as `run`, `attach`, `respond`,
+without the `pearl` prefix, such as `cancel <job-id>` or `respond <job-id>`.
+Commands that take a job ID, such as `run`, `attach`, `respond`,
 `cancel`, `retry`, and `jobs view`, list matching jobs as you type; press Tab
 to fill one in. Run `jobs` to open the selectable job list inside the dashboard; it
 shows the current directory by default and `jobs --all` shows every workspace.
@@ -274,7 +273,7 @@ them. Press Shift+Enter to insert a newline, or Ctrl+E to edit the entire draft 
 `$VISUAL`, `$EDITOR`, or `vi`. Enter submits the draft. Some terminals, including
 macOS Terminal, can't tell Shift+Enter from Enter, so Shift+Enter submits there. Use
 Ctrl+J or type `\` then Enter instead, which work everywhere. Alt+Enter also adds a newline. Quote multiline prompts
-as you would any argument, for example `respond <job-id> "first line` followed
+as you would any argument, for example `job "first line` followed
 by the remaining lines and a closing quote. A command error keeps the draft.
 
 Each running job shows its recorded provider, model, harness, and test status.
@@ -322,16 +321,16 @@ the job in the `waiting_input` state. The question appears in the attached
 output. Respond and resume the same job with:
 
 ```bash
-pearl respond
-# Or specify the job and answer directly:
-pearl respond <job-id> "your answer"
+pearl respond <job-id>
 ```
 
-With no arguments, `pearl respond` shows the waiting question in the current
-workspace and prompts for your answer. If several jobs are waiting, choose a
-job first. You can also run `pearl respond <job-id>` to answer a specific waiting
-job interactively. In the dashboard, type `respond` to fill in the waiting job
-and show its question, then append your answer and press Enter.
+This opens an editor with the question above a multiline answer box. Type your
+answer, press Ctrl+Space for a new line, and press Enter to send it. Esc cancels
+without sending. Use PgUp/PgDn to scroll a long question. In the dashboard, run
+`respond <job-id>` to open the same editor. Tab completes waiting job IDs.
+
+For scripts, pipe the answer into `pearl respond <job-id>`. Pearl reads through
+end of input and preserves line breaks.
 
 The response is added to the saved agent transcript, so the resumed run keeps
 the messages and completed tool calls from before the question. A waiting job
@@ -437,7 +436,7 @@ yours to manage too. If you used an earlier version of Pearl, its downloaded cop
 Codex is deleted the next time the daemon starts.
 
 ```bash
-pearl codex                  # show which Codex the harness uses
+pearl auth status codex      # show which Codex the harness uses
 ```
 
 Pearl looks for `codex` on your `PATH`, then in common install locations. Set
@@ -452,8 +451,8 @@ retried Codex job resumes its Codex session.
 
 Pearl tells Codex to start its final message with `PEARL_QUESTION:` when it
 needs something from you. The job then pauses like any other job that is
-waiting for input, and `pearl respond <job-id> "answer"` sends your answer back
-into the same Codex session. Weaker models sometimes ask in plain text instead,
+waiting for input. Use `pearl respond <job-id>` to open the answer editor and
+send your response back into the same Codex session. Weaker models sometimes ask in plain text instead,
 in which case the job finishes with the question as its result. Codex also sends a
 much larger prompt with each request than Pearl's harness, which costs more on
 paid models.
@@ -463,7 +462,7 @@ paid models.
 ```bash
 pearl auth login claude           # sign in with Claude Code's own login
 pearl auth logout claude          # sign out of Claude Code
-pearl claude                      # show which Claude Code Pearl uses
+pearl auth status claude          # show which Claude Code Pearl uses
 ```
 
 Pearl runs the `claude` CLI you installed, and it uses that CLI's sign-in and
@@ -495,7 +494,7 @@ resumes its Claude Code session.
 ```bash
 pearl auth login antigravity      # sign in with your Google account
 pearl auth logout antigravity     # remove Pearl's saved sign-in
-pearl antigravity                 # show which server Pearl uses
+pearl auth status antigravity     # show which server Pearl uses
 ```
 
 Pearl talks to an Antigravity ACP server (`agy_acp_server`) over the Agent Client
@@ -521,7 +520,7 @@ projects you trust. Where no sandbox is available, jobs fail unless you set
 Skills are sent with the first prompt, up to 64 KiB in total. Retrying or
 answering a job resumes its Antigravity session.
 
-The durable queue, schedules, and daemon lifecycle remain available as advanced
+The durable queue and daemon lifecycle remain available as advanced
 operations:
 
 ```bash
@@ -535,7 +534,7 @@ pearl archive
 pearl dashboard
 pearl model
 pearl attach <job-id>
-pearl respond <job-id> "your answer"
+pearl respond <job-id>
 pearl cancel <job-id>
 pearl retry <job-id>
 pearl autonomous ["goal"]
@@ -550,10 +549,10 @@ Running `pearl` without a command opens the dashboard.
 the selectable list, use the arrow keys, the mouse wheel or trackpad, or `j`
 and `k` to move between jobs. Use Page Up and Page Down to move faster, and
 Enter to open the selected job. Space preloads `run <job-id>` for pending
-jobs, `retry <job-id>` for finished jobs, or `respond <job-id> ` for jobs waiting
+jobs, `retry <job-id>` for finished jobs, or `respond <job-id>` for jobs waiting
 for input. The list closes and fills the terminal prompt without running the
-command. Type the response when needed, then press Enter to confirm. Press `d`
-to archive the selected job, then confirm with `y` or Enter. Pearl keeps the
+command. Press Enter to run it. For `respond`, this opens the answer editor.
+Press `d` to archive the selected job, then confirm with `y` or Enter. Pearl keeps the
 job transcript, changed files, tool activity, and timestamps. Queued and running
 jobs must finish or be cancelled before archival.
 
@@ -703,7 +702,7 @@ the job's events. Questions it can't resolve stay waiting for you, while other
 work continues. The session pauses when nothing else can move. Detach and answer with:
 
 ```bash
-pearl respond <job-id> "answer"
+pearl respond <job-id>
 ```
 
 Some things to know:
@@ -771,25 +770,6 @@ pearl daemon uninstall
 An asleep or powered-off laptop cannot execute jobs. Run Pearl on an always-on
 machine if wall-clock 24/7 execution is required.
 
-## Schedules
-
-Interval schedules persist in SQLite and enqueue normal jobs when due:
-
-```bash
-pearl schedule add --every 30m --name repository-check "inspect the repository for regressions"
-pearl schedule list
-pearl schedule list --all
-pearl schedule remove <schedule-id>
-```
-
-A schedule captures the working directory in which it was created. Scheduled
-jobs use the same single-agent queue as interactive jobs, so they cannot overlap.
-If an earlier run of that schedule is queued, running, or waiting for input,
-Pearl skips the firing and advances to the next interval. Missed intervals do
-not accumulate catch-up jobs. Separate schedules keep their own cadence.
-`schedule list` shows schedules for the current directory and its subfolders.
-Use `schedule list --all` to include every workspace and add a WORKSPACE column.
-
 ## Architecture
 
 ```text
@@ -798,8 +778,8 @@ pearl CLI
     ▼
 Pearl daemon
     ├── HTTP API and event stream
-    ├── SQLite jobs, events, transcripts, tool journal, schedules
-    ├── scheduler ──► durable FIFO queue
+    ├── SQLite jobs, events, transcripts, tool journal
+    ├── durable FIFO queue
     └── one worker
            ├── Pearl or Codex agent loop, using ChatGPT or OpenRouter
            │      └── workspace-scoped file tools
@@ -809,13 +789,13 @@ Pearl daemon
 The important package boundaries are:
 
 - `cli`: command parsing, daemon client, streamed output, and service lifecycle.
-- `internal/daemon`: local HTTP server, scheduler, cancellation, and one worker.
-- `internal/store`: SQLite queue, events, checkpoints, tool journal, and schedules.
+- `internal/daemon`: local HTTP server, cancellation, and one worker.
+- `internal/store`: SQLite queue, events, checkpoints, and tool journal.
 - `openrouter_request`: context-aware model/tool loop.
 - `agent_functions`: filesystem operations used by model tool calls.
 
 The local API exposes `/v1/status`, `/v1/jobs`, job
-run/event/cancel/retry/respond routes, `/v1/schedules`, and `/v1/shutdown`. It
+run/event/cancel/retry/respond routes, and `/v1/shutdown`. It
 is intentionally reachable only through the Unix socket.
 
 ## Durability and recovery
@@ -847,7 +827,7 @@ If the process disappears while a job is running, that job becomes
 future tools may have irreversible side effects. Inspect it and use
 `pearl retry <job-id>` when appropriate. A job that errors before the agent
 produces any work is marked `failed`; fix the blocking problem and retry it.
-Queued jobs and schedules survive a restart automatically.
+Queued jobs survive a restart automatically.
 
 ## Safety settings
 
@@ -1026,14 +1006,13 @@ pearl job "fix failing tests" -n "fix tests" --workspace /path/to/project
 pearl --workspace /path/to/project jobs --json
 pearl jobs view "fix tests" --json
 pearl status --json
-pearl schedule list --all --json
 pearl daemon --help
 ```
 
-The global `--workspace <path>` goes before the command. `job`, `schedule add`,
-and new `autonomous` goals also accept their own `--workspace` flag. JSON output
-is available for `version`, `status`, `daemon status`, `jobs`, `jobs view`,
-`archive`, and `schedule list`. It bypasses interactive views and emits one JSON
+The global `--workspace <path>` goes before the command. `job` and new
+`autonomous` goals also accept their own `--workspace` flag. JSON output is
+available for `version`, `status`, `daemon status`, `jobs`, `jobs view`, and
+`archive`. It bypasses interactive views and emits one JSON
 value on stdout, or a JSON error on stderr with a nonzero exit code. JSON queries
 do not start the daemon automatically; start it with `pearl daemon start` first.
 

@@ -214,13 +214,70 @@ func TestAuthRecognizesSignInErrors(t *testing.T) {
 
 func TestAuthHelpAndInvalidArguments(t *testing.T) {
 	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
-	for _, args := range [][]string{{"login"}, {"login", "other"}, {"login", "2", "--new-account"}, {"login", "2", "--account", "1"}, {"login", "2", "extra"}, {"login", "chatgpt", "--new-account", "--account", "id"}, {"use"}, {"logout", "extra"}} {
+	for _, args := range [][]string{{"login"}, {"login", "other"}, {"login", "2", "--new-account"}, {"login", "2", "--account", "1"}, {"login", "2", "extra"}, {"login", "chatgpt", "--new-account", "--account", "id"}, {"status", "other"}, {"use"}, {"logout", "extra"}} {
 		if code := runAuth(args); code != 2 {
 			t.Errorf("args %v exited %d", args, code)
 		}
 	}
 	output, _ := captureTestStdout(t, func() int { return Run([]string{"auth", "--help"}) })
-	if !strings.Contains(output, "Continue with ChatGPT") || !strings.Contains(output, "auth login <number> [--no-browser]") {
+	if !strings.Contains(output, "Continue with ChatGPT") || !strings.Contains(output, "auth login <number> [--no-browser]") || !strings.Contains(output, "auth status [chatgpt | codex | claude | antigravity]") {
 		t.Error("missing account sign-in help")
+	}
+	for _, removed := range []string{"codex", "claude", "antigravity"} {
+		if code := Run([]string{removed}); code != 2 {
+			t.Errorf("removed top-level command %q exited %d, want 2", removed, code)
+		}
+	}
+}
+
+func TestAuthUnifiedToolStatusAndLogout(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+
+	// Codex status via auth status codex.
+	t.Setenv("PEARL_CODEX_PATH", filepath.Join(t.TempDir(), "codex"))
+	output, code := captureTestStdout(t, func() int { return Run([]string{"auth", "status", "codex"}) })
+	if code != 0 || !strings.Contains(output, "Codex:") {
+		t.Fatalf("auth status codex: code=%d output=%q", code, output)
+	}
+
+	// Claude status via auth status claude.
+	claudeBin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\necho '1.0.0'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PEARL_CLAUDE_PATH", claudeBin)
+	originalCheck := checkClaudeSignIn
+	checkClaudeSignIn = func(context.Context) bool { return true }
+	t.Cleanup(func() { checkClaudeSignIn = originalCheck })
+	output, code = captureTestStdout(t, func() int { return Run([]string{"auth", "status", "claude"}) })
+	if code != 0 || !strings.Contains(output, "Claude Code: "+claudeBin) || !strings.Contains(output, "Signed in: yes") {
+		t.Fatalf("auth status claude: code=%d output=%q", code, output)
+	}
+
+	// Antigravity status and logout via auth.
+	agDir := t.TempDir()
+	agServer := filepath.Join(agDir, "agy_acp_server")
+	agHarness := filepath.Join(agDir, "localharness_external")
+	for _, p := range []string{agServer, agHarness} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agHome := t.TempDir()
+	t.Setenv("PEARL_ANTIGRAVITY_PATH", agServer)
+	t.Setenv("PEARL_ANTIGRAVITY_HOME", agHome)
+	output, code = captureTestStdout(t, func() int { return Run([]string{"auth", "status", "antigravity"}) })
+	if code != 1 || !strings.Contains(output, "Antigravity server: "+agServer) || !strings.Contains(output, "pearl auth login antigravity") {
+		t.Fatalf("auth status antigravity (signed out): code=%d output=%q", code, output)
+	}
+	output, code = captureTestStdout(t, func() int { return Run([]string{"auth", "logout", "antigravity"}) })
+	if code != 0 || !strings.Contains(output, "Signed out of Antigravity") {
+		t.Fatalf("auth logout antigravity: code=%d output=%q", code, output)
+	}
+
+	// Explicit chatgpt logout via auth logout chatgpt.
+	output, code = captureTestStdout(t, func() int { return Run([]string{"auth", "logout", "chatgpt"}) })
+	if code != 0 || !strings.Contains(output, "Signed out of the selected ChatGPT account") {
+		t.Fatalf("auth logout chatgpt: code=%d output=%q", code, output)
 	}
 }

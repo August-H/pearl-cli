@@ -344,13 +344,19 @@ func TestModelsUseAccountCatalog(t *testing.T) {
 		if r.URL.Path != "/models" || r.Header.Get("Authorization") != "Bearer access-secret" {
 			t.Error("wrong catalog or credential")
 		}
-		io.WriteString(w, `{"models":[{"slug":"available-model","display_name":"Available","visibility":"list"},{"slug":"hidden-model","visibility":"hide"}]}`)
+		io.WriteString(w, `{"models":[
+			{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","supported_in_api":true},
+			{"slug":"gpt-6.2-astra","display_name":"GPT-6.2-Astra","visibility":"list"},
+			{"slug":"gpt-6.2-sol","display_name":"Duplicate","visibility":"list"},
+			{"slug":"unsupported-api","display_name":"No API","visibility":"list","supported_in_api":false},
+			{"slug":"hidden-model","visibility":"hide"}
+		]}`)
 	}))
 	defer server.Close()
 	c := &Client{apiURL: server.URL}
 	testCredentials(t, c, time.Now().Add(time.Hour))
 	models, err := c.Models(context.Background())
-	if err != nil || len(models) != 1 || models[0].ID != "available-model" {
+	if err != nil || len(models) != 2 || models[0].ID != "gpt-6.2-sol" || models[1].ID != "gpt-6.2-astra" {
 		t.Fatalf("catalog=%v, %v", models, err)
 	}
 }

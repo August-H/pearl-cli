@@ -338,8 +338,7 @@ func TestHelpListsEveryCommandWithoutAdvancedTopic(t *testing.T) {
 	for _, command := range []string{
 		"pearl run", "<job-id>", "pearl job", "pearl configure", "pearl jobs", "view <job-id>", "pearl archive", "pearl dashboard",
 		"pearl attach", "pearl respond", "pearl cancel", "pearl retry",
-		"pearl status", "pearl schedule", "add --every", "list",
-		"remove <schedule-id>", "pearl daemon", "run", "start", "stop", "restart",
+		"pearl status", "pearl daemon", "run", "start", "stop", "restart",
 		"status", "install", "uninstall", "pearl help",
 	} {
 		if !strings.Contains(output, command) {
@@ -352,8 +351,8 @@ func TestHelpListsEveryCommandWithoutAdvancedTopic(t *testing.T) {
 	if strings.Contains(output, "pearl goal") || strings.Contains(output, "saved goal") {
 		t.Fatalf("help output still contains the goal command:\n%s", output)
 	}
-	if count := strings.Count(output, "pearl schedule"); count != 1 {
-		t.Fatalf("pearl schedule appears %d times, want one grouped header:\n%s", count, output)
+	if strings.Contains(output, "pearl schedule") {
+		t.Fatalf("help output still contains the schedule command:\n%s", output)
 	}
 	if count := strings.Count(output, "pearl daemon"); count != 1 {
 		t.Fatalf("pearl daemon appears %d times, want one grouped header:\n%s", count, output)
@@ -392,7 +391,7 @@ func TestInvalidCommandsShowShortHelpHint(t *testing.T) {
 	}{
 		{arguments: []string{"frobnicate"}, command: "frobnicate"},
 		{arguments: []string{"daemon", "frobnicate"}, command: "daemon frobnicate"},
-		{arguments: []string{"schedule", "frobnicate"}, command: "schedule frobnicate"},
+		{arguments: []string{"schedule"}, command: "schedule"},
 		{arguments: []string{"jobs", "frobnicate"}, command: "jobs frobnicate"},
 	}
 	for _, test := range tests {
@@ -767,49 +766,6 @@ func TestJobsBoardScopesToCurrentWorkspaceByDefault(t *testing.T) {
 	}
 }
 
-func TestScheduleListScopesByWorkspaceAndSanitizesRows(t *testing.T) {
-	client := startTestDaemon(t, answerRunner{})
-	local := t.TempDir()
-	other := t.TempDir()
-	t.Chdir(local)
-	ctx := context.Background()
-	if _, err := client.createSchedule(
-		ctx, "local schedule", "first\nsecond\t\x1b[2J", local, time.Hour,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.createSchedule(
-		ctx, "other schedule", "other prompt", other, 2*time.Hour,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.createSchedule(
-		ctx, "bad\nname", "bad name", local, time.Hour,
-	); err == nil || !strings.Contains(err.Error(), "control characters") {
-		t.Fatalf("multiline schedule name error = %v", err)
-	}
-
-	output, exitCode := captureTestStdout(t, func() int {
-		return Run([]string{"schedule", "list"})
-	})
-	if exitCode != 0 || !strings.Contains(output, "local schedule") ||
-		strings.Contains(output, "other schedule") || strings.Contains(output, "WORKSPACE") {
-		t.Fatalf("scoped schedule list exit=%d output=%q", exitCode, output)
-	}
-	if strings.Contains(output, "\x1b") || !strings.Contains(output, "first second  [2J") {
-		t.Fatalf("schedule list did not sanitize its prompt: %q", output)
-	}
-
-	allOutput, allExitCode := captureTestStdout(t, func() int {
-		return Run([]string{"schedule", "list", "--all"})
-	})
-	if allExitCode != 0 || !strings.Contains(allOutput, "local schedule") ||
-		!strings.Contains(allOutput, "other schedule") ||
-		!strings.Contains(allOutput, "WORKSPACE") {
-		t.Fatalf("all schedule list exit=%d output=%q", allExitCode, allOutput)
-	}
-}
-
 func TestStopDaemonIsIdempotentWhenAlreadyStopped(t *testing.T) {
 	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
 	output, exitCode := captureTestStdout(t, stopDaemon)
@@ -971,7 +927,6 @@ func TestHelpTopicsPrintToStdout(t *testing.T) {
 		{"help", "job"}, {"job", "--help"},
 		{"help", "update"}, {"help", "autonomous"},
 		{"help", "attach"}, {"help", "daemon", "start"},
-		{"schedule", "add", "--help"},
 	} {
 		var output string
 		var exitCode int

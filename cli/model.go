@@ -111,11 +111,16 @@ func setModel(id string) int {
 		rows = connectedModelRows(catalogs, currentProvider(), id)
 	}
 	known := modelRowsInclude(rows, id)
+	var refreshed []modelCatalog
 	if !known {
-		rows = connectedModelRows(refreshModelCatalogs(ctx), currentProvider(), id)
+		refreshed = refreshModelCatalogs(ctx)
+		rows = connectedModelRows(refreshed, currentProvider(), id)
 		known = modelRowsInclude(rows, id)
 	}
 	if !known && currentProvider() != openrouter_request.ProviderOpenRouter {
+		if notice := modelCatalogNotice(refreshed); notice != "" {
+			return printError("Model", fmt.Errorf("model %q isn't offered by your signed-in accounts (%s); run `pearl model --list`", id, notice))
+		}
 		return printError("Model", fmt.Errorf("model %q isn't offered by your signed-in accounts; run `pearl model --list`", id))
 	}
 	settingsPath, err := saveModelChoice(rows, id)
@@ -153,6 +158,7 @@ type modelCatalog struct {
 	login     string
 	connected bool
 	models    []daemon.AgentModel
+	stale     bool
 	err       error
 }
 
@@ -168,7 +174,16 @@ var loadModelCatalogs = func(ctx context.Context) []modelCatalog {
 	}
 	load := map[string]func(*modelCatalog){
 		openrouter_request.ProviderClaude: func(catalog *modelCatalog) {
-			if catalog.connected = daemon.ClaudeSignedIn(ctx); catalog.connected {
+			installed, signedIn, err := daemon.ClaudeSignInState(ctx)
+			if !installed {
+				return
+			}
+			if err != nil {
+				catalog.connected = true
+				catalog.err = err
+				return
+			}
+			if catalog.connected = signedIn; catalog.connected {
 				catalog.models, catalog.err = daemon.ClaudeModels(ctx)
 			}
 		},
@@ -199,6 +214,7 @@ func loadChatGPTCatalog(ctx context.Context) modelCatalog {
 	client := newChatGPTClient()
 	accounts, err := client.Accounts(ctx)
 	if err != nil {
+		catalog.err = err
 		return catalog
 	}
 	for _, account := range accounts {
