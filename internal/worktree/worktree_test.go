@@ -291,7 +291,7 @@ func TestConflictPreparationResolutionAndRequeue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != "change from A\nchange from B\n" {
+	if strings.ReplaceAll(string(got), "\r\n", "\n") != "change from A\nchange from B\n" {
 		t.Fatalf("main README.md = %q", string(got))
 	}
 }

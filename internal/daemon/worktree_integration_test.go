@@ -232,7 +232,7 @@ func TestDaemonWorktreeConflictAutoResolutionAndRequeue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != "line A\nline B\n" {
+	if strings.ReplaceAll(string(got), "\r\n", "\n") != "line A\nline B\n" {
 		t.Fatalf("main shared.txt = %q, want both edits", string(got))
 	}
 }
@@ -296,7 +296,7 @@ func TestDaemonWorktreePostRebaseCheckFailureAutoFixAndRequeue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != "fixed\n" {
+	if strings.ReplaceAll(string(got), "\r\n", "\n") != "fixed\n" {
 		t.Fatalf("main feature.txt = %q, want fixed", string(got))
 	}
 }

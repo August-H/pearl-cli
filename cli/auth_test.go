@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -257,7 +258,11 @@ func TestAuthUnifiedToolStatusAndLogout(t *testing.T) {
 	// Antigravity status and logout via auth.
 	agDir := t.TempDir()
 	agServer := filepath.Join(agDir, "agy_acp_server")
-	agHarness := filepath.Join(agDir, "localharness_external")
+	harnessName := "localharness_external"
+	if runtime.GOOS == "windows" {
+		harnessName += ".exe"
+	}
+	agHarness := filepath.Join(agDir, harnessName)
 	for _, p := range []string{agServer, agHarness} {
 		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0755); err != nil {
 			t.Fatal(err)
