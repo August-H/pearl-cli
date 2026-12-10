@@ -287,7 +287,84 @@ func TestModelRejectsBadUsage(t *testing.T) {
 	}
 }
 
+type cliTestHelperSpec struct {
+	WriteArg1 string `json:"write_arg1,omitempty"`
+	ExitCode  int    `json:"exit_code,omitempty"`
+}
+
+func maybeRunCLITestHelper() {
+	candidates := []string{os.Args[0] + ".clihelper.json"}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, exe+".clihelper.json")
+	}
+	var data []byte
+	for _, candidate := range candidates {
+		if raw, err := os.ReadFile(candidate); err == nil {
+			data = raw
+			break
+		}
+	}
+	if data == nil {
+		return
+	}
+	var spec cliTestHelperSpec
+	if err := json.Unmarshal(data, &spec); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if spec.WriteArg1 != "" && len(os.Args) > 1 {
+		if err := os.WriteFile(os.Args[1], []byte(spec.WriteArg1), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	}
+	os.Exit(spec.ExitCode)
+}
+
+func writeCLITestHelper(t *testing.T, directory, name string, spec cliTestHelperSpec) string {
+	t.Helper()
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+		name += ".exe"
+	}
+	target := filepath.Join(directory, name)
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(executable, target); err != nil {
+			src, openErr := os.Open(executable)
+			if openErr != nil {
+				t.Fatal(openErr)
+			}
+			dst, createErr := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+			if createErr != nil {
+				src.Close()
+				t.Fatal(createErr)
+			}
+			_, copyErr := io.Copy(dst, src)
+			src.Close()
+			closeErr := dst.Close()
+			if copyErr != nil {
+				t.Fatal(copyErr)
+			}
+			if closeErr != nil {
+				t.Fatal(closeErr)
+			}
+		}
+	}
+	encoded, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target+".clihelper.json", encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
 func TestMain(m *testing.M) {
+	maybeRunCLITestHelper()
 	// Tests must not depend on what's signed in on this machine.
 	loadModelCatalogs = func(context.Context) []modelCatalog { return nil }
 	checkClaudeSignIn = func(context.Context) bool { return false }
@@ -712,13 +789,7 @@ func TestModelSetUsesTheSavedListThenChecks(t *testing.T) {
 }
 
 func TestSigningInOrOutClearsTheSavedList(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake Claude Code script needs a POSIX shell")
-	}
-	script := filepath.Join(t.TempDir(), "claude")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	script := writeCLITestHelper(t, t.TempDir(), "claude", cliTestHelperSpec{ExitCode: 0})
 	t.Setenv("PEARL_CLAUDE_PATH", script)
 	for _, action := range []string{"login", "logout"} {
 		t.Setenv("PEARL_CONFIG_DIR", t.TempDir())

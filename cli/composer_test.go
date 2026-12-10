@@ -6,7 +6,6 @@ import (
 	"github.com/August-H/pearl-cli/internal/store"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -77,22 +76,17 @@ func TestDashboardScopesSuggestionsAndLabelsActiveRun(t *testing.T) {
 }
 
 func TestEditorUpdatesDraftAndPreservesItOnFailure(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("test editor uses POSIX shell")
-	}
 	directory := t.TempDir()
-	editor := filepath.Join(directory, "editor")
-	if err := os.WriteFile(editor, []byte("#!/bin/sh\nprintf 'respond job \"first\\nsecond\"' > \"$1\"\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("VISUAL", editor)
+	editor := writeCLITestHelper(t, directory, "editor", cliTestHelperSpec{
+		WriteArg1: "respond job \"first\nsecond\"",
+		ExitCode:  0,
+	})
+	t.Setenv("VISUAL", filepath.ToSlash(editor))
 	text, err := editDashboardDraft(context.Background(), "original", nil, os.Stdout)
 	if err != nil || text != "respond job \"first\nsecond\"" {
 		t.Fatalf("draft=%q, %v", text, err)
 	}
-	if err := os.WriteFile(editor, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeCLITestHelper(t, directory, "editor", cliTestHelperSpec{ExitCode: 1})
 	text, err = editDashboardDraft(context.Background(), "original", nil, os.Stdout)
 	if err == nil || text != "original" {
 		t.Fatal("failed editor lost original draft")

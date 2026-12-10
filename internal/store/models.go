@@ -153,24 +153,24 @@ type AutonomousConfig struct {
 }
 
 type AutonomousSession struct {
-	ID            string            `json:"id"`
-	Goal          string            `json:"goal"`
-	WorkspaceRoot string            `json:"workspace_root"`
-	Status        string            `json:"status"`
-	Summary       string            `json:"summary,omitempty"`
-	Error         string            `json:"error,omitempty"`
-	Orchestrator  AutonomousModel   `json:"orchestrator"`
-	AllowedModels []AutonomousModel `json:"allowed_models,omitempty"`
-	AllModels     bool              `json:"all_models,omitempty"`
-	MaxSubagents  int               `json:"max_subagents"`
-	MaxJobs          int        `json:"max_jobs"`
-	MaxTokens        int64      `json:"max_tokens"`
-	MaxCostUSD       float64    `json:"max_cost_usd"`
-	WorktreesEnabled bool       `json:"worktrees_enabled,omitempty"`
-	Plan             string     `json:"plan,omitempty"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
-	FinishedAt    *time.Time        `json:"finished_at,omitempty"`
+	ID               string            `json:"id"`
+	Goal             string            `json:"goal"`
+	WorkspaceRoot    string            `json:"workspace_root"`
+	Status           string            `json:"status"`
+	Summary          string            `json:"summary,omitempty"`
+	Error            string            `json:"error,omitempty"`
+	Orchestrator     AutonomousModel   `json:"orchestrator"`
+	AllowedModels    []AutonomousModel `json:"allowed_models,omitempty"`
+	AllModels        bool              `json:"all_models,omitempty"`
+	MaxSubagents     int               `json:"max_subagents"`
+	MaxJobs          int               `json:"max_jobs"`
+	MaxTokens        int64             `json:"max_tokens"`
+	MaxCostUSD       float64           `json:"max_cost_usd"`
+	WorktreesEnabled bool              `json:"worktrees_enabled,omitempty"`
+	Plan             string            `json:"plan,omitempty"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+	FinishedAt       *time.Time        `json:"finished_at,omitempty"`
 }
 
 func (session AutonomousSession) Terminal() bool {

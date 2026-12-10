@@ -17,44 +17,23 @@ import (
 // fakeACPServer answers Pearl's requests in order. It reads one request at a
 // time and replies with the same id, after sending anything scripted for that
 // method. The server also records what it was asked.
-func fakeACPServer(t *testing.T, promptSteps string, sessionNew string) (AntigravityInstall, string) {
+func fakeACPServer(t *testing.T, promptActions []acpPromptAction, sessionNewStderr string, sessionNewSleep int) (AntigravityInstall, string) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("fake ACP server needs a POSIX shell")
-	}
 	directory := t.TempDir()
 	record := filepath.Join(directory, "record")
-	script := filepath.Join(directory, "agy_acp_server.par")
-	body := `#!/bin/sh
-env > "` + record + `.env"
-pwd > "` + record + `.cwd"
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "` + record + `.requests"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"}]}}\n' "$id" ;;
-    *'"method":"authenticate"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
-    *'"method":"session/new"'*)
-      ` + sessionNew + `
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"session-a","configOptions":[{"id":"mode","category":"mode","currentValue":"yolo"},{"id":"model","category":"model","currentValue":"gemini-default"}]}}\n' "$id" ;;
-    *'"method":"session/resume"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id" ;;
-    *'"method":"session/set_config_option"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
-    *'"method":"session/prompt"'*)
-      ` + promptSteps + `
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
-    *)
-      printf '%s\n' "$line" >> "` + record + `.other" ;;
-  esac
-done
-`
-	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
-		t.Fatal(err)
+	serverName, harnessName := "agy_acp_server.par", "localharness_external"
+	if runtime.GOOS == "windows" {
+		serverName, harnessName = "agy_acp_server.exe", "localharness_external.exe"
 	}
-	harness := filepath.Join(directory, "localharness_external")
+	script := writeFakeCLIBinary(t, directory, serverName, fakeCLISpec{
+		Mode:                "acp",
+		RecordPrefix:        record,
+		ACPAuthMethods:      true,
+		ACPSessionNewStderr: sessionNewStderr,
+		ACPSessionNewSleep:  sessionNewSleep,
+		ACPPromptActions:    promptActions,
+	})
+	harness := filepath.Join(directory, harnessName)
 	if err := os.WriteFile(harness, nil, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -79,22 +58,25 @@ func setUpAntigravity(t *testing.T, settings string, signedIn bool) string {
 	return profile
 }
 
-func acpUpdate(body string) string {
-	return `printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-a","update":` + body + `}}'`
+func acpUpdate(body string) acpPromptAction {
+	return acpPromptAction{
+		Print: `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-a","update":` + body + `}}`,
+	}
 }
 
 func TestAntigravityRunnerRunsAJob(t *testing.T) {
 	profile := setUpAntigravity(t, `{"model":"m","antigravity_model":"gemini-chosen","max_depth":5,"allow_unsandboxed_commands":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
-	steps := strings.Join([]string{
+	filePath := filepath.Join(job.WorkspaceRoot, "a.go")
+	steps := []acpPromptAction{
 		acpUpdate(`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}`),
 		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Run tests","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"go test ./..."}}`),
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","rawOutput":{"combinedOutput":"ok"}}`),
-		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"t2","title":"Edit","kind":"edit","status":"completed","locations":[{"path":"` + job.WorkspaceRoot + `/a.go"}]}`),
+		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"t2","title":"Edit","kind":"edit","status":"completed","locations":[{"path":` + mustJSONString(t, filePath) + `}]}`),
 		acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All "}}`),
 		acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}`),
-	}, "\n      ")
-	install, record := fakeACPServer(t, steps, "")
+	}
+	install, record := fakeACPServer(t, steps, "", 0)
 	seen := map[string]string{}
 	sink := func(event openrouter_request.AgentEvent) error {
 		seen[event.Type] += event.Data + "\n"
@@ -105,7 +87,7 @@ func TestAntigravityRunnerRunsAJob(t *testing.T) {
 		t.Fatalf("answer=%q err=%v", answer, err)
 	}
 	requests := readCodexRecord(t, record, ".requests")
-	for _, want := range []string{`"protocolVersion":1`, `"readTextFile":true`, `"methodId":"oauth-personal"`, job.WorkspaceRoot, "PEARL_QUESTION", "do the task"} {
+	for _, want := range []string{`"protocolVersion":1`, `"readTextFile":true`, `"methodId":"oauth-personal"`, mustJSONString(t, job.WorkspaceRoot), "PEARL_QUESTION", "do the task"} {
 		if !strings.Contains(requests, want) {
 			t.Fatalf("requests are missing %q:\n%s", want, requests)
 		}
@@ -120,7 +102,11 @@ func TestAntigravityRunnerRunsAJob(t *testing.T) {
 	if strings.Contains(environment, "must-not-reach-the-server") {
 		t.Fatal("a Gemini API key would override the Google sign-in")
 	}
-	for _, want := range []string{"GEMINI_HOME=" + profile, "AGY_ACP_FORCE_FILE_STORAGE=1", "BROWSER=true", "ANTIGRAVITY_HARNESS_PATH=" + install.Harness} {
+	wantEnv := []string{"GEMINI_HOME=" + profile, "AGY_ACP_FORCE_FILE_STORAGE=1", "ANTIGRAVITY_HARNESS_PATH=" + install.Harness}
+	if runtime.GOOS != "windows" {
+		wantEnv = append(wantEnv, "BROWSER=true")
+	}
+	for _, want := range wantEnv {
 		if !strings.Contains(environment, want) {
 			t.Fatalf("environment is missing %q", want)
 		}
@@ -143,7 +129,7 @@ func TestAntigravityRunnerRunsAJob(t *testing.T) {
 func TestAntigravityRunnerNeedsASignIn(t *testing.T) {
 	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, false)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
-	install, record := fakeACPServer(t, "", "")
+	install, record := fakeACPServer(t, nil, "", 0)
 	_, err := (AntigravityRunner{Install: &install}).Run(context.Background(), job, nil, state)
 	if !errors.Is(err, ErrAntigravitySignIn) {
 		t.Fatalf("err = %v", err)
@@ -157,7 +143,7 @@ func TestAntigravityJobEndsWhenTheSignInStopsWorking(t *testing.T) {
 	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
 	// session/new blocks on a browser login, as the real server does.
-	install, _ := fakeACPServer(t, "", `echo '`+antigravityAuthLinkPrefix+`https://accounts.google.com/x' >&2; sleep 600`)
+	install, _ := fakeACPServer(t, nil, antigravityAuthLinkPrefix+"https://accounts.google.com/x", 600)
 	_, err := (AntigravityRunner{Install: &install}).Run(context.Background(), job, nil, state)
 	if !errors.Is(err, ErrAntigravitySignIn) {
 		t.Fatalf("err = %v", err)
@@ -167,8 +153,11 @@ func TestAntigravityJobEndsWhenTheSignInStopsWorking(t *testing.T) {
 func TestAntigravityQuestionPausesTheJob(t *testing.T) {
 	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
-	question := `printf '%s\n' '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"session-a","toolCall":{"toolCallId":"interaction_1","title":"Which database?"},"options":[{"optionId":"a","name":"Postgres","kind":"allow_once"},{"optionId":"b","name":"SQLite","kind":"allow_once"}]}}'; IFS= read -r reply; printf '%s\n' "$reply" >> "$0.replies"; IFS= read -r cancel; printf '%s\n' "$cancel" >> "$0.replies"`
-	install, _ := fakeACPServer(t, question, "")
+	steps := []acpPromptAction{{
+		Print:     `{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"session-a","toolCall":{"toolCallId":"interaction_1","title":"Which database?"},"options":[{"optionId":"a","name":"Postgres","kind":"allow_once"},{"optionId":"b","name":"SQLite","kind":"allow_once"}]}}`,
+		ReadReply: 2,
+	}}
+	install, _ := fakeACPServer(t, steps, "", 0)
 	_, err := (AntigravityRunner{Install: &install}).Run(context.Background(), job, nil, state)
 	var inputRequired *openrouter_request.UserInputRequiredError
 	if !errors.As(err, &inputRequired) {
@@ -195,7 +184,9 @@ func TestAntigravityResumesItsSession(t *testing.T) {
 	if _, err := state.AppendEvent(ctx, job.ID, antigravitySessionEvent, "session-saved"); err != nil {
 		t.Fatal(err)
 	}
-	install, record := fakeACPServer(t, acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"resumed"}}`), "")
+	install, record := fakeACPServer(t, []acpPromptAction{
+		acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"resumed"}}`),
+	}, "", 0)
 	answer, err := (AntigravityRunner{Install: &install}).Run(ctx, job, nil, state)
 	if err != nil || answer != "resumed" {
 		t.Fatalf("answer=%q err=%v", answer, err)
@@ -350,31 +341,17 @@ func TestFindAntigravity(t *testing.T) {
 }
 
 func TestAntigravityLoginPrintsTheLinkAndSavesTheSignIn(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake ACP server needs a POSIX shell")
-	}
 	profile := setUpAntigravity(t, `{"model":"m","max_depth":5}`, false)
 	directory := t.TempDir()
-	server := filepath.Join(directory, "agy_acp_server.par")
-	body := `#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
-    *'"method":"authenticate"'*)
-      echo '` + antigravityAuthLinkPrefix + `https://accounts.google.com/o/oauth2/v2/auth?state=abc' >&2
-      sleep 1
-      printf '{}' > "$GEMINI_HOME/antigravity-acp/` + antigravityTokenFile + `"
-      printf 'BROWSER=[%s]\n' "$BROWSER" > "$GEMINI_HOME/browser.txt"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
-  esac
-done
-`
-	if err := os.WriteFile(server, []byte(body), 0o700); err != nil {
-		t.Fatal(err)
+	serverName, harnessName := "agy_acp_server.par", "localharness_external"
+	if runtime.GOOS == "windows" {
+		serverName, harnessName = "agy_acp_server.exe", "localharness_external.exe"
 	}
-	if err := os.WriteFile(filepath.Join(directory, "localharness_external"), nil, 0o700); err != nil {
+	server := writeFakeCLIBinary(t, directory, serverName, fakeCLISpec{
+		Mode:         "acp",
+		ACPLoginLink: antigravityAuthLinkPrefix + "https://accounts.google.com/o/oauth2/v2/auth?state=abc",
+	})
+	if err := os.WriteFile(filepath.Join(directory, harnessName), nil, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(antigravityPathEnvironment, server)
@@ -409,19 +386,20 @@ done
 func TestAntigravityHandlesTheRealServersToolUpdates(t *testing.T) {
 	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
-	file := job.WorkspaceRoot + "/n.txt"
-	steps := strings.Join([]string{
+	file := filepath.Join(job.WorkspaceRoot, "n.txt")
+	fileJSON := mustJSONString(t, file)
+	steps := []acpPromptAction{
 		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"run1","title":"pwd","kind":"execute","status":"pending","rawInput":{"CommandLine":"pwd"}}`),
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"run1","status":"failed","rawOutput":"Tool execution failed"}`),
-		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"edit1","title":"Run client_create_file?","kind":"edit","status":"pending","rawInput":{"code_content":"ok","target_file":"` + file + `"},"content":[{"path":"` + file + `","newText":"ok","_meta":{"kind":"add"},"type":"diff"}],"locations":[{"path":"` + file + `"}]}`),
+		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"edit1","title":"Run client_create_file?","kind":"edit","status":"pending","rawInput":{"code_content":"ok","target_file":` + fileJSON + `},"content":[{"path":` + fileJSON + `,"newText":"ok","_meta":{"kind":"add"},"type":"diff"}],"locations":[{"path":` + fileJSON + `}]}`),
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"edit1","title":"Running client_create_file","kind":"edit","status":"in_progress"}`),
-		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"call_3","title":"Running view_file","kind":"read","status":"in_progress","rawInput":{"absolute_path":"` + file + `"}}`),
+		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"call_3","title":"Running view_file","kind":"read","status":"in_progress","rawInput":{"absolute_path":` + fileJSON + `}}`),
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"call_3","status":"completed"}`),
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"edit1","status":"completed"}`),
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"never-announced","status":"completed"}`),
 		acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}`),
-	}, "\n      ")
-	install, _ := fakeACPServer(t, steps, "")
+	}
+	install, _ := fakeACPServer(t, steps, "", 0)
 	var tools []string
 	sink := func(event openrouter_request.AgentEvent) error {
 		if event.Type == "tool" {
@@ -457,16 +435,19 @@ func TestAntigravityHandlesTheRealServersToolUpdates(t *testing.T) {
 func TestAntigravityRecordsWhatReallyHappened(t *testing.T) {
 	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
-	file := job.WorkspaceRoot + "/f.txt"
-	write := `printf '%s\n' '{"jsonrpc":"2.0","id":901,"method":"fs/write_text_file","params":{"sessionId":"session-a","path":"` + file + `","content":"ok"}}'; IFS= read -r reply`
-	steps := strings.Join([]string{
+	file := filepath.Join(job.WorkspaceRoot, "f.txt")
+	fileJSON := mustJSONString(t, file)
+	steps := []acpPromptAction{
 		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"bad","title":"go test","kind":"execute","status":"pending","rawInput":{"CommandLine":"go test ./..."}}`),
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"bad","status":"completed","rawOutput":{"exitCode":1,"combinedOutput":"FAIL"}}`),
-		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"edit","title":"Create","kind":"edit","status":"in_progress","locations":[{"path":"` + file + `"}]}`),
-		write,
+		acpUpdate(`{"sessionUpdate":"tool_call","toolCallId":"edit","title":"Create","kind":"edit","status":"in_progress","locations":[{"path":` + fileJSON + `}]}`),
+		{
+			Print:     `{"jsonrpc":"2.0","id":901,"method":"fs/write_text_file","params":{"sessionId":"session-a","path":` + fileJSON + `,"content":"ok"}}`,
+			ReadReply: 1,
+		},
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"failed","rawOutput":"Denied by user"}`),
-	}, "\n      ")
-	install, _ := fakeACPServer(t, steps, "")
+	}
+	install, _ := fakeACPServer(t, steps, "", 0)
 	seen := map[string]string{}
 	sink := func(event openrouter_request.AgentEvent) error {
 		seen[event.Type] += event.Data + "\n"

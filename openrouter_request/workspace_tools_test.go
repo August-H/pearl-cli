@@ -204,6 +204,9 @@ func TestSandboxKeepsCommandsInTheWorkspace(t *testing.T) {
 	sandbox := commandSandbox{Writable: []string{workspace}, Denied: []string{secret}}
 	program, arguments, err := sandbox.wrap(executable, []string{"-test.run=^TestCommandHelper$", "--", "escape"}, workspace)
 	if errors.Is(err, errNoSandbox) {
+		if os.Getenv("PEARL_REQUIRE_SANDBOX") == "1" {
+			t.Fatal("command sandbox is required (PEARL_REQUIRE_SANDBOX=1) but unavailable on this system")
+		}
 		t.Skip("no command sandbox on this system")
 	}
 	if err != nil {

@@ -654,7 +654,7 @@ func orchestratorPrompt(
 			Result:      shortenMiddle(job.Result, resultLimit),
 			Error:       shortenMiddle(job.Error, resultLimit),
 			Question:    job.Question, Command: job.VerificationCommand,
-			Requests:    readSubagentJobRequests(job.Result, resultLimit),
+			Requests: readSubagentJobRequests(job.Result, resultLimit),
 		}
 		if job.AssignedProvider != "" {
 			report.Model = job.AssignedProvider + "/" + job.AssignedModel

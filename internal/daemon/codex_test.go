@@ -65,29 +65,20 @@ func writeCodexTestConfig(t *testing.T, settings string) {
 	}
 }
 
-// writeFakeCodex writes a script that records how it was called and prints
-// the given JSONL events, then exits with exitCode.
+// writeFakeCodex writes a cross-platform helper that records how it was called
+// and prints the given JSONL events, then exits with exitCode.
 func writeFakeCodex(t *testing.T, events []string, exitCode int) (script, record string) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("fake Codex script needs a POSIX shell")
-	}
 	directory := t.TempDir()
 	record = filepath.Join(directory, "record")
 	eventsFile := filepath.Join(directory, "events.jsonl")
-	script = filepath.Join(directory, "codex")
+	script = writeFakeCLIBinary(t, directory, "codex", fakeCLISpec{
+		Mode:         "codex",
+		RecordPrefix: record,
+		EventsFile:   eventsFile,
+		ExitCode:     exitCode,
+	})
 	setFakeCodexEvents(t, script, events)
-	contents := `#!/bin/sh
-printf '%s\n' "$@" > "` + record + `.args"
-printf '%s' "$` + codexAPIKeyEnvironment + `" > "` + record + `.key"
-cat > "` + record + `.stdin"
-pwd > "` + record + `.cwd"
-cat "` + eventsFile + `"
-exit ` + string(rune('0'+exitCode)) + `
-`
-	if err := os.WriteFile(script, []byte(contents), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	return script, record
 }
 
@@ -122,7 +113,7 @@ func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
 		`{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"Checking files"}}`,
 		`{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc 'ls -a'","status":"in_progress"}}`,
 		`{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc 'ls -a'","aggregated_output":"a.txt\n","exit_code":0,"status":"completed"}}`,
-		`{"type":"item.completed","item":{"id":"item_3","type":"file_change","changes":[{"path":"` + notes + `","kind":"add"}],"status":"completed"}}`,
+		`{"type":"item.completed","item":{"id":"item_3","type":"file_change","changes":[{"path":` + mustJSONString(t, notes) + `,"kind":"add"}],"status":"completed"}}`,
 		`{"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"\n\n"}}`,
 		`{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"done"}}`,
 		`{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}`,

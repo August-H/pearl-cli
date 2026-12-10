@@ -58,18 +58,27 @@ func TestParseClaudeUsageNullSpendAndExtraUsage(t *testing.T) {
 	}
 }
 
-func claudeUsageScript(t *testing.T, answer string) string {
-	return writeModelScript(t, "claude", `if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
-IFS= read -r request
-printf '%s' "$request" > "$0.request"
-`+answer+`
-sleep 30
-`)
+func claudeUsageScript(t *testing.T, answer string) (string, string) {
+	t.Helper()
+	directory := t.TempDir()
+	requestFile := filepath.Join(directory, "claude.request")
+	var lines []string
+	if answer != "" {
+		lines = []string{answer}
+	}
+	script := writeFakeCLIBinary(t, directory, "claude", fakeCLISpec{
+		Mode:         "claude_simple",
+		AuthStdout:   `{"loggedIn":true}`,
+		ReadStdinTo:  requestFile,
+		StdoutLines:  lines,
+		SleepSeconds: 30,
+	})
+	return script, requestFile
 }
 
 func TestClaudeUsageAsksTheCLIWithoutAPrompt(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
-	script := claudeUsageScript(t, `echo '{"type":"control_response","response":{"subtype":"success","request_id":"pearl-usage","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":3}}}}}'`)
+	script, requestFile := claudeUsageScript(t, `{"type":"control_response","response":{"subtype":"success","request_id":"pearl-usage","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":3}}}}}`)
 	t.Setenv(claudePathEnvironment, script)
 	usage, err := ClaudeUsage(context.Background())
 	if err != nil {
@@ -78,7 +87,7 @@ func TestClaudeUsageAsksTheCLIWithoutAPrompt(t *testing.T) {
 	if usage.Plan != "max" || len(usage.Windows) != 1 {
 		t.Fatalf("usage = %+v", usage)
 	}
-	request, err := os.ReadFile(script + ".request")
+	request, err := os.ReadFile(requestFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,14 +98,17 @@ func TestClaudeUsageAsksTheCLIWithoutAPrompt(t *testing.T) {
 
 func TestClaudeUsageWithAnAPIKeyHasNoPlanLimits(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "key")
-	t.Setenv(claudePathEnvironment, claudeUsageScript(t, ""))
+	script, _ := claudeUsageScript(t, "")
+	t.Setenv(claudePathEnvironment, script)
 	if _, err := ClaudeUsage(context.Background()); !errors.Is(err, ErrNoPlanLimits) {
 		t.Fatalf("err = %v", err)
 	}
 }
 
 func TestClaudeUsageNeedsASignIn(t *testing.T) {
-	t.Setenv(claudePathEnvironment, writeModelScript(t, "claude", `echo '{"loggedIn":false}'`))
+	t.Setenv(claudePathEnvironment, writeModelHelper(t, "claude", fakeCLISpec{
+		StdoutLines: []string{`{"loggedIn":false}`},
+	}))
 	if _, err := ClaudeUsage(context.Background()); err == nil || !strings.Contains(err.Error(), "pearl auth login claude") {
 		t.Fatalf("err = %v", err)
 	}
@@ -146,15 +158,16 @@ func TestParseCodexUsageWithAnAPIKeyHasNoPlanLimits(t *testing.T) {
 
 // fakeCodexServer answers Codex's requests in the order Pearl sends them.
 func fakeCodexServer(t *testing.T, account, limits string) string {
-	return writeModelScript(t, "codex", `[ "$1" = app-server ] || exit 9
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
-    *'"method":"account/read"'*) echo '{"method":"note","params":{}}'; echo '{"id":2,`+account+`}' ;;
-    *'"method":"account/rateLimits/read"'*) echo '{"id":3,`+limits+`}' ;;
-  esac
-done
-`)
+	t.Helper()
+	return writeFakeCLIBinary(t, t.TempDir(), "codex", fakeCLISpec{
+		Mode:        "codex_app_server",
+		RequireArg1: "app-server",
+		MethodResponses: map[string][]string{
+			"initialize":              {`{"id":1,"result":{}}`},
+			"account/read":            {`{"method":"note","params":{}}`, `{"id":2,` + account + `}`},
+			"account/rateLimits/read": {`{"id":3,` + limits + `}`},
+		},
+	})
 }
 
 func TestCodexUsageAsksTheAppServer(t *testing.T) {
@@ -179,14 +192,15 @@ func TestCodexUsageExplainsASignedOutCodex(t *testing.T) {
 }
 
 func TestCodexUsageHandlesAnswersInEitherOrder(t *testing.T) {
-	t.Setenv(codexPathEnvironment, writeModelScript(t, "codex", `while IFS= read -r line; do
-  case "$line" in
-    *'"method":"account/rateLimits/read"'*)
-      echo '{"id":3,"error":{"code":-32600,"message":"authentication required"}}'
-      echo '{"id":2,"result":{"account":null}}' ;;
-  esac
-done
-`))
+	t.Setenv(codexPathEnvironment, writeFakeCLIBinary(t, t.TempDir(), "codex", fakeCLISpec{
+		Mode: "codex_app_server",
+		MethodResponses: map[string][]string{
+			"account/rateLimits/read": {
+				`{"id":3,"error":{"code":-32600,"message":"authentication required"}}`,
+				`{"id":2,"result":{"account":null}}`,
+			},
+		},
+	}))
 	if _, err := CodexUsage(context.Background()); err == nil || !strings.Contains(err.Error(), "isn't signed in") {
 		t.Fatalf("err = %v", err)
 	}
@@ -198,7 +212,10 @@ func TestCodexUsageReportsFailures(t *testing.T) {
 	if _, err := CodexUsage(context.Background()); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("err = %v", err)
 	}
-	t.Setenv(codexPathEnvironment, writeModelScript(t, "codex", "echo 'it broke' >&2\nexit 1\n"))
+	t.Setenv(codexPathEnvironment, writeModelHelper(t, "codex", fakeCLISpec{
+		StderrLines: []string{"it broke"},
+		ExitCode:    1,
+	}))
 	if _, err := CodexUsage(context.Background()); err == nil || !strings.Contains(err.Error(), "it broke") {
 		t.Fatalf("err = %v", err)
 	}
@@ -415,11 +432,12 @@ func TestBillingFor(t *testing.T) {
 
 func TestUsageNamesTheSignedInAccounts(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
-	t.Setenv(claudePathEnvironment, writeModelScript(t, "claude", `if [ "$1" = auth ]; then echo '{"loggedIn":true,"email":"me@example.com"}'; exit 0; fi
-IFS= read -r request
-echo '{"type":"control_response","response":{"subtype":"success","request_id":"pearl-usage","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":3}}}}}'
-sleep 30
-`))
+	t.Setenv(claudePathEnvironment, writeModelHelper(t, "claude", fakeCLISpec{
+		AuthStdout:   `{"loggedIn":true,"email":"me@example.com"}`,
+		ReadStdinTo:  "-",
+		StdoutLines:  []string{`{"type":"control_response","response":{"subtype":"success","request_id":"pearl-usage","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":3}}}}}`},
+		SleepSeconds: 30,
+	}))
 	usage, err := ClaudeUsage(context.Background())
 	if err != nil || usage.Account != "me@example.com" {
 		t.Fatalf("usage = %+v, err = %v", usage, err)
@@ -433,7 +451,9 @@ sleep 30
 }
 
 func TestClaudeSignedOutIsItsOwnError(t *testing.T) {
-	t.Setenv(claudePathEnvironment, writeModelScript(t, "claude", `echo '{"loggedIn":false}'`))
+	t.Setenv(claudePathEnvironment, writeModelHelper(t, "claude", fakeCLISpec{
+		StdoutLines: []string{`{"loggedIn":false}`},
+	}))
 	if _, err := ClaudeUsage(context.Background()); !errors.Is(err, ErrClaudeSignedOut) {
 		t.Fatalf("err = %v", err)
 	}

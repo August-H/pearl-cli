@@ -23,18 +23,21 @@ func TestClaudeSubscriptionChecksWithoutInferenceAndClassifiesFailures(t *testin
 		{"outage", `{"subtype":"error","error":"network unavailable"}`, false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			script := writeModelScript(t, "claude", `if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
-IFS= read -r request
-printf '%s' "$request" > "$0.request"
-echo '{"type":"control_response","response":{"request_id":"pearl-subscription",`+strings.TrimPrefix(test.response, "{")+`}'
-sleep 30
-`)
+			directory := t.TempDir()
+			requestFile := filepath.Join(directory, "claude.request")
+			script := writeFakeCLIBinary(t, directory, "claude", fakeCLISpec{
+				Mode:         "claude_simple",
+				AuthStdout:   `{"loggedIn":true}`,
+				ReadStdinTo:  requestFile,
+				StdoutLines:  []string{`{"type":"control_response","response":{"request_id":"pearl-subscription",` + strings.TrimPrefix(test.response, "{") + `}`},
+				SleepSeconds: 30,
+			})
 			t.Setenv(claudePathEnvironment, script)
 			connected, err := CheckClaudeSubscription(context.Background())
 			if !connected || (err != nil) != test.failure || errors.Is(err, ErrSubscriptionInvalid) != test.invalid {
 				t.Fatalf("connected=%v err=%v", connected, err)
 			}
-			request, err := os.ReadFile(script + ".request")
+			request, err := os.ReadFile(requestFile)
 			if err != nil || !strings.Contains(string(request), "get_usage") || strings.Contains(string(request), `"type":"user"`) {
 				t.Fatalf("unexpected probe: %s, %v", request, err)
 			}
@@ -44,7 +47,9 @@ sleep 30
 
 func TestClaudeSubscriptionDoesNotTreatBrokenStatusAsSignedOut(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
-	t.Setenv(claudePathEnvironment, writeModelScript(t, "claude", `echo '{}'`))
+	t.Setenv(claudePathEnvironment, writeModelHelper(t, "claude", fakeCLISpec{
+		StdoutLines: []string{`{}`},
+	}))
 	if _, err := CheckClaudeSubscription(context.Background()); err == nil || errors.Is(err, ErrClaudeSignedOut) {
 		t.Fatalf("broken status = %v", err)
 	}

@@ -1,13 +1,22 @@
-param([Parameter(Mandatory=$true)][string]$Binary)
+param(
+    [Parameter(Mandatory=$true)][string]$Binary,
+    [string]$WorkDir = "",
+    [string]$ExpectedVersion = ""
+)
 $ErrorActionPreference = 'Stop'
 $Binary = (Resolve-Path -LiteralPath $Binary).Path
-$smokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('pearl-smoke-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+if ($WorkDir) {
+    New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+    $smokeRoot = (Resolve-Path -LiteralPath $WorkDir).Path
+} else {
+    $smokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('pearl-smoke-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+}
 $previousConfig = $env:PEARL_CONFIG_DIR
 $previousSocket = $env:PEARL_SOCKET
 $previousColor = $env:NO_COLOR
 $configRoot = Join-Path $smokeRoot 'config'
 $workspace = Join-Path $smokeRoot 'workspace'
-New-Item -ItemType Directory -Path $configRoot, $workspace | Out-Null
+New-Item -ItemType Directory -Force -Path $configRoot, $workspace | Out-Null
 $env:PEARL_CONFIG_DIR = $configRoot
 $env:PEARL_SOCKET = Join-Path $smokeRoot 'p.sock'
 $env:NO_COLOR = '1'
@@ -20,6 +29,13 @@ function Invoke-Pearl {
 try {
     'OPENROUTER_API_KEY=dummy-smoke-key' | Set-Content -LiteralPath (Join-Path $configRoot '.env')
     Invoke-Pearl version
+    $versionInfo = Invoke-Pearl version --json | ConvertFrom-Json
+    if (-not $versionInfo.version -or -not $versionInfo.commit -or -not $versionInfo.date) {
+        throw "Version JSON missing required fields: $($versionInfo | ConvertTo-Json -Compress)"
+    }
+    if ($ExpectedVersion -and $versionInfo.version -ne $ExpectedVersion) {
+        throw "Version mismatch: got '$($versionInfo.version)', want '$ExpectedVersion'"
+    }
     Invoke-Pearl daemon --help
     Invoke-Pearl daemon start
     Invoke-Pearl job --workspace $workspace -n 'smoke job' 'Synthetic pending job; never execute'

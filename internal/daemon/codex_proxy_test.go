@@ -5,10 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -101,12 +98,6 @@ func TestCodexInstructionsListSkillsAsValidTOML(t *testing.T) {
 }
 
 func TestCodexRunnerRecordsTheModelOpenRouterRoutedTo(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake Codex script needs a POSIX shell")
-	}
-	if _, err := exec.LookPath("curl"); err != nil {
-		t.Skip("curl is not installed")
-	}
 	writeCodexTestConfig(t, `{"model":"openrouter/free"}`)
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Header.Get("Authorization") != "Bearer test-key" {
@@ -118,19 +109,15 @@ func TestCodexRunnerRecordsTheModelOpenRouterRoutedTo(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	directory := t.TempDir()
-	script := filepath.Join(directory, "codex")
-	contents := `#!/bin/sh
-cat > /dev/null
-base=$(printf '%s\n' "$@" | sed -n 's/^model_providers.openrouter.base_url="\(.*\)"$/\1/p')
-curl -sf -H "Authorization: Bearer $` + codexAPIKeyEnvironment + `" -d '{}' "$base/responses" > /dev/null || exit 3
-echo '{"type":"thread.started","thread_id":"thread-1"}'
-echo '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"done"}}'
-echo '{"type":"turn.completed"}'
-`
-	if err := os.WriteFile(script, []byte(contents), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	script := writeFakeCLIBinary(t, t.TempDir(), "codex", fakeCLISpec{
+		Mode:               "codex",
+		PostProxyResponses: true,
+		StdoutLines: []string{
+			`{"type":"thread.started","thread_id":"thread-1"}`,
+			`{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"done"}}`,
+			`{"type":"turn.completed"}`,
+		},
+	})
 
 	state, err := store.Open(filepath.Join(t.TempDir(), "pearl.db"))
 	if err != nil {

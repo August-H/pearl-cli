@@ -1,0 +1,75 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: Number of startup benchmark samples per scenario
+        required: false
+        default: "15"
+  schedule:
+    - cron: "0 8 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: SQLite store open benchmark
+        run: |
+          mkdir -p test-results
+          go test -run='^$' -bench=. -benchmem -count=3 ./internal/store | tee test-results/store-bench.txt
+      - name: Build release-like binary
+        run: |
+          COMMIT="$(git rev-parse --short HEAD)"
+          DATE="$(date -u +%Y-%m-%d)"
+          go build -trimpath \
+            -ldflags "-s -w \
+              -X github.com/August-H/pearl-cli/cli.version=0.0.0-bench \
+              -X github.com/August-H/pearl-cli/cli.commit=${COMMIT} \
+              -X github.com/August-H/pearl-cli/cli.date=${DATE}" \
+            -o test-results/pearl ./cmd/pearl
+      - name: Run startup benchmark
+        env:
+          SAMPLES: ${{ inputs.samples || '15' }}
+        run: |
+          python3 ./testenv/startup_benchmark.py \
+            --samples "$SAMPLES" \
+            --output test-results/startup-benchmark.json \
+            ./test-results/pearl
+      - name: Write benchmark summary
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib
+
+          os_name = os.environ.get("RUNNER_OS", "Unknown")
+          data = json.loads(pathlib.Path("test-results/startup-benchmark.json").read_text())
+          binary, metrics = next(iter(data["results"].items()))
+          print(f"## Startup Benchmarks ({os_name}, {data['samples']} samples)\n")
+          print("| Scenario | Median (ms) | p95 (ms) |")
+          print("|---|---:|---:|")
+          for scenario, stats in metrics.items():
+              print(f"| `{scenario}` | {stats['median_ms']:.2f} | {stats['p95_ms']:.2f} |")
+          print("\n### Store Open Benchmark\n```")
+          print(pathlib.Path("test-results/store-bench.txt").read_text().strip())
+          print("```\n")
+          PY
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-${{ matrix.os }}
+          path: |
+            test-results/startup-benchmark.json
+            test-results/store-bench.txt
+          retention-days: 30

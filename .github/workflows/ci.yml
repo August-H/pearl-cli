@@ -6,46 +6,186 @@ on:
     branches: [main]
   workflow_call:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Check Go modules
+        run: |
+          go mod verify
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+      - name: Vet
+        run: go vet ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+      - name: Vulnerability check
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: Shellcheck
+        run: shellcheck install.sh testenv/smoke.sh testenv/monitor-daemon.sh testenv/test-install.sh
+
+  cross-compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install C cross-toolchains
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu gcc-mingw-w64-x86-64
+      - name: Build linux/arm64
+        env:
+          GOOS: linux
+          GOARCH: arm64
+          CGO_ENABLED: "1"
+          CC: aarch64-linux-gnu-gcc
+        run: go build -trimpath -o /dev/null ./cmd/pearl
+      - name: Build windows/amd64
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "1"
+          CC: x86_64-w64-mingw32-gcc
+        run: go build -trimpath -o /dev/null ./cmd/pearl
+      - name: Verify platform fallback build tags
+        run: |
+          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build ./agent_functions ./internal/filelock ./internal/goal ./internal/pearlpaths ./internal/resource ./internal/verification ./internal/workspacechanges ./internal/workspacepath ./internal/worktree ./openrouter_request ./cli
+          GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go build ./cli ./openrouter_request ./internal/workspacepath
+
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Install Linux command sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --unshare-net true
       - name: Install Windows C compiler
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           install: mingw-w64-ucrt-x86_64-gcc
+          cache: true
       - name: Configure Windows compiler
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           'C:\msys64\ucrt64\bin' | Out-File -FilePath $env:GITHUB_PATH -Append
           'CC=gcc' | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Vet
-        run: go vet ./...
-      - name: Tests with race detection
+      - name: Tests with race detection (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         env:
-          CGO_ENABLED: '1'
-        run: go test -race ./... -timeout 5m
-      - name: Build
-        run: go build -o test-results/smoke/pearl.exe ./cmd/pearl
-      - name: CLI smoke test (Windows)
+          CGO_ENABLED: "1"
+          PEARL_REQUIRE_SANDBOX: "1"
+        run: |
+          mkdir -p test-results
+          set +e
+          go test -race -count=1 -timeout 5m -coverprofile=test-results/coverage.out -json ./... > test-results/test-events.jsonl
+          status=$?
+          set -e
+          go run ./testenv/ci_summary.go -events test-results/test-events.jsonl -cover test-results/coverage.out -title "Tests (${{ matrix.os }})"
+          exit "$status"
+      - name: Tests with race detection (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./testenv/smoke.ps1 -Binary ./test-results/smoke/pearl.exe
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          New-Item -ItemType Directory -Force -Path test-results | Out-Null
+          go test -race -count=1 -timeout 5m -coverprofile=test-results/coverage.out -json ./... > test-results/test-events.jsonl
+          $status = $LASTEXITCODE
+          go run ./testenv/ci_summary.go -events test-results/test-events.jsonl -cover test-results/coverage.out -title "Tests (${{ matrix.os }})"
+          exit $status
+      - name: Fuzz smoke checks
+        if: runner.os == 'Linux'
+        run: |
+          go test -run='^$' -fuzz=FuzzOpenRouterStreamParsing -fuzztime=5s ./openrouter_request
+          go test -run='^$' -fuzz=FuzzUnifiedDiff -fuzztime=5s ./internal/workspacechanges
+          go test -run='^$' -fuzz=FuzzResolveContainment -fuzztime=5s ./internal/workspacepath
+      - name: Build CLI (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p test-results/smoke
+          COMMIT="$(git rev-parse --short HEAD)"
+          DATE="$(date -u +%Y-%m-%d)"
+          go build -trimpath \
+            -ldflags "-s -w \
+              -X github.com/August-H/pearl-cli/cli.version=0.0.0-ci \
+              -X github.com/August-H/pearl-cli/cli.commit=${COMMIT} \
+              -X github.com/August-H/pearl-cli/cli.date=${DATE}" \
+            -o test-results/smoke/pearl ./cmd/pearl
+      - name: Build CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path test-results/smoke | Out-Null
+          $commit = (git rev-parse --short HEAD).Trim()
+          $date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          go build -trimpath `
+            -ldflags "-s -w -X github.com/August-H/pearl-cli/cli.version=0.0.0-ci -X github.com/August-H/pearl-cli/cli.commit=$commit -X github.com/August-H/pearl-cli/cli.date=$date" `
+            -o test-results/smoke/pearl.exe ./cmd/pearl
       - name: CLI smoke test (Unix)
         if: runner.os != 'Windows'
         shell: bash
-        run: bash ./testenv/smoke.sh ./test-results/smoke/pearl.exe
+        env:
+          PEARL_SMOKE_DIR: test-results/smoke-logs
+          PEARL_EXPECT_VERSION: 0.0.0-ci
+        run: bash ./testenv/smoke.sh ./test-results/smoke/pearl
+      - name: CLI smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./testenv/smoke.ps1 -Binary ./test-results/smoke/pearl.exe -WorkDir test-results/smoke-logs -ExpectedVersion 0.0.0-ci
+      - name: Installer test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash ./testenv/test-install.sh ./test-results/smoke/pearl
+      - name: Installer test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./testenv/test-install.ps1 -Binary ./test-results/smoke/pearl.exe
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.os }}
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: ignore

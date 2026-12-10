@@ -3,9 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -13,30 +11,17 @@ import (
 	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
-// writeFakeClaude writes a CLI that records how it was started, prints events,
-// then, for each control request, reads Pearl's answer from stdin.
+// writeFakeClaude writes a cross-platform CLI helper that records how it was
+// started, prints events, then, for each control request, reads Pearl's answer from stdin.
 func writeFakeClaude(t *testing.T, lines []string) (script, record string) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("fake Claude Code script needs a POSIX shell")
-	}
 	directory := t.TempDir()
 	record = filepath.Join(directory, "record")
-	body := "#!/bin/sh\n" +
-		`printf '%s\n' "$@" > "` + record + `.args"` + "\n" +
-		`printf '%s' "$CLAUDECODE" > "` + record + `.marker"` + "\n" +
-		`pwd > "` + record + `.cwd"` + "\n" +
-		`IFS= read -r first; printf '%s\n' "$first" > "` + record + `.stdin"` + "\n"
-	for _, line := range lines {
-		body += "cat <<'PEARL_EVENT'\n" + line + "\nPEARL_EVENT\n"
-		if strings.Contains(line, `"control_request"`) {
-			body += `IFS= read -r answer; printf '%s\n' "$answer" >> "` + record + `.answers"` + "\n"
-		}
-	}
-	script = filepath.Join(directory, "claude")
-	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	script = writeFakeCLIBinary(t, directory, "claude", fakeCLISpec{
+		Mode:         "claude",
+		RecordPrefix: record,
+		StdoutLines:  lines,
+	})
 	return script, record
 }
 
@@ -68,9 +53,9 @@ func TestClaudeRunnerStreamsAJobAndAnswersPermissionRequests(t *testing.T) {
 		`{"type":"system","subtype":"init","session_id":"session-1","model":"claude-test-model"}`,
 		`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"planning"},{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"go test ./..."}}]}}`,
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"ok"}]}}`,
-		`{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"` + inside + `","content":"x"}}}`,
-		`{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"` + outside + `","content":"x"}}}`,
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool-2","name":"Write","input":{"file_path":"` + inside + `"}}]}}`,
+		`{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":` + mustJSONString(t, inside) + `,"content":"x"}}}`,
+		`{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":` + mustJSONString(t, outside) + `,"content":"x"}}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool-2","name":"Write","input":{"file_path":` + mustJSONString(t, inside) + `}}]}}`,
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-2","content":[{"type":"text","text":"created"}]}]}}`,
 		`{"type":"assistant","parent_tool_use_id":"tool-9","message":{"content":[{"type":"text","text":"subagent note"}]}}`,
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"All done"}]}}`,
