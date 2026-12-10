@@ -385,8 +385,9 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 	}
 
 	// Check every eligible candidate: a blocked workspace must not hold up jobs
-	// in other checkouts. Both the check and the claim use the same transaction.
-	rows, err := transaction.QueryContext(ctx, "SELECT workspace_root FROM jobs WHERE status = ?", JobRunning)
+	// in other checkouts. Jobs with isolated Git worktrees run in their own
+	// directories and do not contend for the shared workspace lock.
+	rows, err := transaction.QueryContext(ctx, "SELECT workspace_root FROM jobs WHERE status = ? AND use_worktree = 0", JobRunning)
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -419,10 +420,12 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 			return Job{}, false, err
 		}
 		blocked := false
-		for _, root := range occupied {
-			if workspacepath.ContainsPath(root, candidate.WorkspaceRoot) || workspacepath.ContainsPath(candidate.WorkspaceRoot, root) {
-				blocked = true
-				break
+		if !candidate.UseWorktree {
+			for _, root := range occupied {
+				if workspacepath.ContainsPath(root, candidate.WorkspaceRoot) || workspacepath.ContainsPath(candidate.WorkspaceRoot, root) {
+					blocked = true
+					break
+				}
 			}
 		}
 		if !blocked {
@@ -441,7 +444,7 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 
 	started := time.Now().UTC()
 	result, err := transaction.ExecContext(ctx, `
-UPDATE jobs SET status = ?, started_at = ?, finished_at = NULL, error = '', verification = '', verification_command = '', provider = '', model = ''
+UPDATE jobs SET status = ?, started_at = ?, finished_at = NULL, error = '', verification = '', verification_command = '', provider = '', model = '', merge_status = '', merge_commit = '', merge_error = ''
 WHERE id = ? AND status = ?`, JobRunning, started.Format(time.RFC3339Nano), job.ID, JobQueued)
 	if err != nil {
 		return Job{}, false, err
@@ -459,7 +462,54 @@ WHERE id = ? AND status = ?`, JobRunning, started.Format(time.RFC3339Nano), job.
 	job.Status = JobRunning
 	job.StartedAt = &started
 	job.Verification, job.VerificationCommand, job.Provider, job.Model = "", "", "", ""
+	job.MergeStatus, job.MergeCommit, job.MergeError = "", "", ""
 	return job, true, nil
+}
+
+// SetJobWorktree records the isolated Git worktree assigned to a job.
+func (s *Store) SetJobWorktree(ctx context.Context, id, wtRoot, wtPath, wtBranch string) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET worktree_root = ?, worktree_path = ?, worktree_branch = ? WHERE id = ?`,
+		wtRoot, wtPath, wtBranch, id)
+	return err
+}
+
+// SetJobMergeState records the merge queue state for a worktree job.
+func (s *Store) SetJobMergeState(ctx context.Context, id, status, commit, errText string) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET merge_status = ?, merge_commit = ?, merge_error = ? WHERE id = ?`,
+		status, commit, errText, id)
+	return err
+}
+
+// SetJobFollowUp stores a follow-up message on a running job (such as a merge
+// conflict or post-rebase test failure prompt) so any harness resumes its
+// session with that message.
+func (s *Store) SetJobFollowUp(ctx context.Context, id, followUpID, message string) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET input_tool_call_id = ?, input_response = ? WHERE id = ?`,
+		followUpID, message, id)
+	return err
+}
+
+// HasNonWorktreeRunningJob reports whether any running non-worktree job holds
+// an overlapping workspace directory with repoRoot.
+func (s *Store) HasNonWorktreeRunningJob(ctx context.Context, repoRoot string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT workspace_root FROM jobs WHERE status = ? AND use_worktree = 0", JobRunning)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var root string
+		if err := rows.Scan(&root); err != nil {
+			return false, err
+		}
+		if workspacepath.ContainsPath(root, repoRoot) || workspacepath.ContainsPath(repoRoot, root) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *Store) FinishJob(ctx context.Context, id, status, resultText, errorText string) error {

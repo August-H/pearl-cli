@@ -2,6 +2,7 @@ package openrouter_request
 
 type Settings struct {
 	AllowedCommands           []string `json:"allowed_commands,omitempty"`
+	MergeCheckCommand         []string `json:"merge_check_command,omitempty"`
 	Username                  string   `json:"username"`
 	Model                     string   `json:"model"`
 	Provider                  string   `json:"provider,omitempty"`

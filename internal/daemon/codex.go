@@ -138,7 +138,7 @@ func (r CodexRunner) Run(
 	); err != nil {
 		return "", err
 	}
-	if err := workspacepath.CheckJobDirectory(job.WorkspaceRoot); err != nil {
+	if err := workspacepath.CheckJobDirectory(job.ExecutionRoot()); err != nil {
 		return "", err
 	}
 	executable := strings.TrimSpace(r.Executable)
@@ -227,7 +227,7 @@ func (r CodexRunner) Run(
 	}
 	arguments := codexArgumentsForProvider(strings.TrimSpace(settings.Model), contextWindow, threadID, baseURL, provider)
 	command := exec.CommandContext(ctx, executable, arguments...)
-	command.Dir = job.WorkspaceRoot
+	command.Dir = job.ExecutionRoot()
 	command.Env = append(os.Environ(), codexAPIKeyEnvironment+"="+apiKey)
 	command.Stdin = strings.NewReader(prompt + codexQuestionReminder)
 	command.Cancel = func() error { return command.Process.Signal(os.Interrupt) }
@@ -706,7 +706,7 @@ func (p *codexEventParser) completeItem(item codexItem) error {
 			case "delete":
 				name = "delete_file"
 			}
-			path := codexRelativePath(p.job.WorkspaceRoot, change.Path)
+			path := codexRelativePath(p.job.ExecutionRoot(), change.Path)
 			if err := p.emit("tool", "edit: "+path); err != nil {
 				return err
 			}

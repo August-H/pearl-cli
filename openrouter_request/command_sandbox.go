@@ -14,7 +14,8 @@ import (
 // commandPolicy comes from the user's own settings only. A repository's
 // settings.json can't enable commands or loosen the sandbox.
 type commandPolicy struct {
-	AllowedCommands []string `json:"allowed_commands"`
+	AllowedCommands   []string `json:"allowed_commands"`
+	MergeCheckCommand []string `json:"merge_check_command"`
 	// AllowUnsandboxed runs commands without a sandbox where none is available.
 	AllowUnsandboxed bool `json:"allow_unsandboxed_commands"`
 	// AllowNetwork lets sandboxed commands reach the network.

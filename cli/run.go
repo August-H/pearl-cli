@@ -617,6 +617,18 @@ func attachWithClientAfter(client *daemonClient, jobID string, after int64) int 
 		case "recovery":
 			fmt.Printf("\n[recovery] %s\n", event.Data)
 			currentSection = ""
+		case "worktree":
+			if currentSection != "" {
+				fmt.Println()
+				currentSection = ""
+			}
+			fmt.Printf("[worktree] %s\n", event.Data)
+		case "merge":
+			if currentSection != "" {
+				fmt.Println()
+				currentSection = ""
+			}
+			fmt.Printf("[merge] %s\n", event.Data)
 		case "live":
 			live = true
 		case "reasoning", "answer":

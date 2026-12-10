@@ -122,3 +122,63 @@ func Shell(command string) bool {
 }
 
 var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*=`)
+
+// ParseCommand parses a single recognized test command into its executable and
+// arguments without invoking a shell. Compound commands, shell metacharacters,
+// environment assignments, and unrecognized programs return ok=false.
+func ParseCommand(command string) (program string, args []string, ok bool) {
+	var words []string
+	var word strings.Builder
+	quote := rune(0)
+	escaped := false
+	flush := func() {
+		if word.Len() > 0 {
+			words = append(words, word.String())
+			word.Reset()
+		}
+	}
+	runes := []rune(strings.TrimSpace(command))
+	for _, r := range runes {
+		if escaped {
+			word.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' && quote != '\'' {
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				if quote == '"' && (r == '$' || r == '`') {
+					return "", nil, false
+				}
+				word.WriteRune(r)
+			}
+			continue
+		}
+		switch r {
+		case '\'', '"':
+			quote = r
+		case ' ', '\t':
+			flush()
+		case '&', '|', ';', '<', '>', '$', '`', '\n', '(', ')', '#':
+			return "", nil, false
+		default:
+			word.WriteRune(r)
+		}
+	}
+	if quote != 0 || escaped {
+		return "", nil, false
+	}
+	flush()
+	if len(words) == 0 || assignment.MatchString(words[0]) || words[0] == "env" || words[0] == "cd" {
+		return "", nil, false
+	}
+	if !Command(words[0], words[1:]) {
+		return "", nil, false
+	}
+	return words[0], words[1:], true
+}

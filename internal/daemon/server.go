@@ -456,10 +456,12 @@ func (s *Server) handleJob(writer http.ResponseWriter, request *http.Request) {
 			}
 			writeJSON(writer, http.StatusOK, job)
 		case http.MethodDelete:
+			archivedJob, _ := s.store.GetJob(request.Context(), jobID)
 			if err := s.store.ArchiveJob(request.Context(), jobID); err != nil {
 				writeError(writer, http.StatusBadRequest, err)
 				return
 			}
+			s.manager.CleanupWorktree(request.Context(), archivedJob)
 			writer.WriteHeader(http.StatusNoContent)
 		default:
 			methodNotAllowed(writer)
@@ -547,7 +549,11 @@ func (s *Server) handleJob(writer http.ResponseWriter, request *http.Request) {
 			writeError(writer, http.StatusBadRequest, err)
 			return
 		}
-		s.manager.Cancel(jobID)
+		if job.Status == store.JobRunning {
+			s.manager.Cancel(jobID)
+		} else {
+			s.manager.CleanupWorktree(request.Context(), job)
+		}
 		writeJSON(writer, http.StatusOK, job)
 	case "retry":
 		if request.Method != http.MethodPost {

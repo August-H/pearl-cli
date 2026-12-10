@@ -141,10 +141,13 @@ type ContextCheckpointStore interface {
 
 type RunOptions struct {
 	// Provider and Model override the selected model for this run.
-	Provider                string
-	Model                   string
-	JobID                   string
-	WorkspaceRoot           string
+	Provider      string
+	Model         string
+	JobID         string
+	WorkspaceRoot string
+	// ApprovalWorkspaceRoot overrides the directory checked against
+	// approved_workspace_roots when running inside an isolated Git worktree.
+	ApprovalWorkspaceRoot   string
 	MaxDuration             time.Duration
 	MaxFileBytes            int64
 	MaxToolDepth            int
@@ -244,7 +247,11 @@ func Run(ctx context.Context, prompt string, options RunOptions) (string, error)
 	if !workspaceInfo.IsDir() {
 		return "", fmt.Errorf("workspace root %q is not a directory", workspaceRoot)
 	}
-	if err := validateApprovedWorkspace(workspaceRoot, settings.Approved_workspace_roots); err != nil {
+	approvalRoot := strings.TrimSpace(options.ApprovalWorkspaceRoot)
+	if approvalRoot == "" {
+		approvalRoot = workspaceRoot
+	}
+	if err := validateApprovedWorkspace(approvalRoot, settings.Approved_workspace_roots); err != nil {
 		return "", err
 	}
 	if err := workspacepath.CheckJobDirectory(workspaceRoot); err != nil {

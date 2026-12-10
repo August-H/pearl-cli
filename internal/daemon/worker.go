@@ -14,8 +14,11 @@ import (
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/verification"
+	"github.com/August-H/pearl-cli/internal/worktree"
 	"github.com/August-H/pearl-cli/openrouter_request"
 )
+
+const maxMergeResolutionAttempts = 3
 
 type AgentRunner interface {
 	Run(
@@ -35,12 +38,13 @@ func (OpenRouterRunner) Run(
 	state openrouter_request.CheckpointStore,
 ) (string, error) {
 	options := openrouter_request.RunOptions{
-		Provider:      job.AssignedProvider,
-		Model:         job.AssignedModel,
-		JobID:         job.ID,
-		WorkspaceRoot: job.WorkspaceRoot,
-		Events:        events,
-		State:         state,
+		Provider:              job.AssignedProvider,
+		Model:                 job.AssignedModel,
+		JobID:                 job.ID,
+		WorkspaceRoot:         job.ExecutionRoot(),
+		ApprovalWorkspaceRoot: job.WorkspaceRoot,
+		Events:                events,
+		State:                 state,
 	}
 	if strings.HasPrefix(job.InputToolCallID, store.FollowUpIDPrefix) {
 		followUp, found, err := state.LoadUserInputResponse(ctx, job.ID, job.InputToolCallID)
@@ -70,9 +74,15 @@ type runningJob struct {
 }
 
 type Manager struct {
-	store  *store.Store
-	runner AgentRunner
-	wake   chan struct{}
+	store     *store.Store
+	runner    AgentRunner
+	worktrees *worktree.Manager
+	wake      chan struct{}
+
+	// MergeCheck optionally overrides post-rebase verification inside the
+	// serialized merge queue. When nil, Pearl uses merge_check_command from
+	// user settings or re-runs the job's recorded test command after rebase.
+	MergeCheck func(ctx context.Context, job store.Job, execDir string, rebased bool, events openrouter_request.EventSink) (command, output string, err error)
 
 	mu      sync.Mutex
 	running []runningJob
@@ -81,10 +91,19 @@ type Manager struct {
 
 func NewManager(store *store.Store, runner AgentRunner) *Manager {
 	return &Manager{
-		store:  store,
-		runner: runner,
-		wake:   make(chan struct{}, 1),
+		store:     store,
+		runner:    runner,
+		worktrees: worktree.NewManager(),
+		wake:      make(chan struct{}, 1),
 	}
+}
+
+// CleanupWorktree removes any leftover Git worktree and branch for a job.
+func (m *Manager) CleanupWorktree(ctx context.Context, job store.Job) {
+	if m.worktrees == nil || (job.WorktreeRoot == "" && job.WorktreeBranch == "") {
+		return
+	}
+	_ = m.worktrees.Cleanup(ctx, job.WorkspaceRoot, job.WorktreeRoot, job.WorktreeBranch)
 }
 
 func (m *Manager) Start(ctx context.Context) {
@@ -207,22 +226,59 @@ func (m *Manager) runJob(parent context.Context, job store.Job) {
 	if job.AssignedProvider != "" {
 		job.Prompt += "\n\n" + autonomousSubagentInstructions
 	}
+
+	var wt worktree.Worktree
+	if job.UseWorktree {
+		var wtErr error
+		wt, wtErr = m.worktrees.Prepare(jobContext, job.WorkspaceRoot, job.ID, job.WorktreeRoot, job.WorktreeBranch)
+		if wtErr != nil {
+			m.finishJob(job.ID, store.JobFailed, "", "prepare git worktree: "+wtErr.Error())
+			return
+		}
+		writeCtx, writeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		saveErr := m.store.SetJobWorktree(writeCtx, job.ID, wt.Root, wt.ExecDir, wt.Branch)
+		writeCancel()
+		if saveErr != nil {
+			m.finishJob(job.ID, store.JobFailed, "", "save git worktree metadata: "+saveErr.Error())
+			return
+		}
+		job.WorktreeRoot = wt.Root
+		job.WorktreePath = wt.ExecDir
+		job.WorktreeBranch = wt.Branch
+		if evErr := events(openrouter_request.AgentEvent{
+			Type: "worktree",
+			Data: fmt.Sprintf("Isolated worktree on branch %s", wt.Branch),
+		}); evErr != nil {
+			m.finishJob(job.ID, store.JobFailed, "", evErr.Error())
+			return
+		}
+	}
+
 	changes, err := m.beginChanges(jobContext, job)
 	if err != nil {
 		m.finishJob(job.ID, store.JobFailed, "", "save starting files: "+err.Error())
 		return
 	}
 	var result string
+	cleanupWorktree := false
 	err = resource.Check(jobContext)
 	if err == nil {
 		result, err = m.runner.Run(jobContext, job, events, m.store)
 		if err == nil {
 			err = resource.Check(jobContext)
 		}
+		if err == nil && job.UseWorktree {
+			result, cleanupWorktree, err = m.integrateWorktreeJob(jobContext, &job, wt, result, events)
+		}
 	}
 	captureErr := finishChanges(m.store, changes, false)
 	if captureErr != nil {
 		err = errors.Join(err, fmt.Errorf("save workspace changes: %w", captureErr))
+	}
+	if cleanupWorktree {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = m.worktrees.Cleanup(cleanupCtx, job.WorkspaceRoot, wt.Root, wt.Branch)
+		cleanupCancel()
 	}
 	if err == nil {
 		m.finishJob(job.ID, store.JobCompleted, result, "")
@@ -263,6 +319,11 @@ func (m *Manager) runJob(parent context.Context, job store.Job) {
 			errorText = "Pearl stopped while this job was running"
 		} else {
 			status = store.JobCancelled
+			if job.UseWorktree && wt.Root != "" {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = m.worktrees.Cleanup(cleanupCtx, job.WorkspaceRoot, wt.Root, wt.Branch)
+				cleanupCancel()
+			}
 		}
 	}
 	errorContext, errorCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -321,4 +382,265 @@ func (m *Manager) scheduleLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (m *Manager) integrateWorktreeJob(
+	ctx context.Context,
+	job *store.Job,
+	wt worktree.Worktree,
+	initialResult string,
+	events openrouter_request.EventSink,
+) (result string, cleanup bool, err error) {
+	result = initialResult
+	checkMarkers := false
+
+	saveMergeState := func(status, commit, errText string) {
+		writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.store.SetJobMergeState(writeCtx, job.ID, status, commit, errText)
+		job.MergeStatus = status
+		job.MergeCommit = commit
+		job.MergeError = errText
+	}
+
+	for attempt := 0; attempt <= maxMergeResolutionAttempts; attempt++ {
+		if err := resource.Check(ctx); err != nil {
+			return "", false, err
+		}
+		if _, commitErr := m.worktrees.CommitChanges(ctx, wt, worktreeCommitMessage(*job), checkMarkers); commitErr != nil {
+			if markersErr, ok := worktree.IsUnresolvedMarkers(commitErr); ok && attempt < maxMergeResolutionAttempts {
+				msg := fmt.Sprintf("Unresolved conflict markers remain in %s; asking agent to finish resolving (attempt %d/%d)",
+					strings.Join(markersErr.Files, ", "), attempt+1, maxMergeResolutionAttempts)
+				_ = events(openrouter_request.AgentEvent{Type: "merge", Data: msg})
+				saveMergeState(store.MergeResolving, "", markersErr.Error())
+				prompt := fmt.Sprintf(
+					"Unresolved Git conflict markers (<<<<<<<, =======, >>>>>>>) still remain in: %s.\n"+
+						"Please remove all remaining conflict markers, ensure the code compiles and tests pass, and summarize the fix.",
+					strings.Join(markersErr.Files, ", "),
+				)
+				nextResult, runErr := m.runMergeResolution(ctx, job, prompt, events)
+				if runErr != nil {
+					return "", false, runErr
+				}
+				if strings.TrimSpace(nextResult) != "" {
+					result = nextResult
+				}
+				checkMarkers = true
+				continue
+			}
+			saveMergeState(store.MergeFailed, "", commitErr.Error())
+			_ = events(openrouter_request.AgentEvent{Type: "merge", Data: "Commit failed: " + commitErr.Error()})
+			return "", false, commitErr
+		}
+
+		mergeResult, mergeErr := m.worktrees.Integrate(ctx, wt, worktree.IntegrateOptions{
+			OnQueued: func() {
+				saveMergeState(store.MergeQueued, "", "")
+				_ = events(openrouter_request.AgentEvent{
+					Type: "merge",
+					Data: fmt.Sprintf("Queued branch %s for serialized merge", wt.Branch),
+				})
+			},
+			OnMerging: func(baseLabel string) {
+				saveMergeState(store.MergeMerging, "", "")
+				_ = events(openrouter_request.AgentEvent{
+					Type: "merge",
+					Data: fmt.Sprintf("Rebasing %s onto %s", wt.Branch, baseLabel),
+				})
+			},
+			Verify: func(verifyCtx context.Context, execDir string, rebased bool) (string, string, error) {
+				return m.runMergeCheck(verifyCtx, *job, execDir, rebased, events)
+			},
+			WaitForMainWorkspace: m.waitForMainWorkspace,
+		})
+		if mergeErr != nil {
+			if ctx.Err() != nil {
+				return "", false, mergeErr
+			}
+			saveMergeState(store.MergeFailed, "", mergeErr.Error())
+			_ = events(openrouter_request.AgentEvent{Type: "merge", Data: "Merge failed: " + mergeErr.Error()})
+			return "", false, mergeErr
+		}
+
+		baseLabel := mergeResult.TargetBranch
+		if baseLabel == "" {
+			baseLabel = mergeResult.TargetCommit
+			if len(baseLabel) > 8 {
+				baseLabel = baseLabel[:8]
+			}
+		}
+
+		switch mergeResult.Status {
+		case worktree.MergeStatusMerged:
+			saveMergeState(store.MergeMerged, mergeResult.MergedCommit, "")
+			shortCommit := mergeResult.MergedCommit
+			if len(shortCommit) > 8 {
+				shortCommit = shortCommit[:8]
+			}
+			_ = events(openrouter_request.AgentEvent{
+				Type: "merge",
+				Data: fmt.Sprintf("Fast-forward merged %s into %s (%s)", wt.Branch, baseLabel, shortCommit),
+			})
+			return result, true, nil
+
+		case worktree.MergeStatusNoChanges:
+			saveMergeState(store.MergeNoChanges, "", "")
+			_ = events(openrouter_request.AgentEvent{
+				Type: "merge",
+				Data: fmt.Sprintf("No file changes to merge from %s", wt.Branch),
+			})
+			return result, true, nil
+
+		case worktree.MergeStatusConflict:
+			if attempt < maxMergeResolutionAttempts {
+				_ = events(openrouter_request.AgentEvent{
+					Type: "merge",
+					Data: fmt.Sprintf("%s; asking agent to resolve on %s (attempt %d/%d)",
+						mergeResult.Error, wt.Branch, attempt+1, maxMergeResolutionAttempts),
+				})
+				saveMergeState(store.MergeResolving, "", mergeResult.Error)
+				prompt := worktree.FormatConflictResolutionPrompt(wt, baseLabel, mergeResult.Conflict)
+				nextResult, runErr := m.runMergeResolution(ctx, job, prompt, events)
+				if runErr != nil {
+					return "", false, runErr
+				}
+				if strings.TrimSpace(nextResult) != "" {
+					result = nextResult
+				}
+				checkMarkers = true
+				continue
+			}
+			saveMergeState(store.MergeConflict, "", mergeResult.Error)
+			_ = events(openrouter_request.AgentEvent{
+				Type: "merge",
+				Data: fmt.Sprintf("Merge conflict unresolved after %d attempts; branch %s preserved", maxMergeResolutionAttempts, wt.Branch),
+			})
+			return "", false, fmt.Errorf("merge conflict after %d resolution attempts (branch %s preserved): %s",
+				maxMergeResolutionAttempts, wt.Branch, mergeResult.Error)
+
+		case worktree.MergeStatusCheckFailed:
+			if attempt < maxMergeResolutionAttempts {
+				_ = events(openrouter_request.AgentEvent{
+					Type: "merge",
+					Data: fmt.Sprintf("Post-rebase verification failed (%s); asking agent to fix on %s (attempt %d/%d)",
+						mergeResult.CheckCommand, wt.Branch, attempt+1, maxMergeResolutionAttempts),
+				})
+				saveMergeState(store.MergeResolving, "", mergeResult.Error)
+				prompt := worktree.FormatCheckFailurePrompt(wt, baseLabel, mergeResult.CheckCommand, mergeResult.CheckOutput, mergeResult.Error)
+				nextResult, runErr := m.runMergeResolution(ctx, job, prompt, events)
+				if runErr != nil {
+					return "", false, runErr
+				}
+				if strings.TrimSpace(nextResult) != "" {
+					result = nextResult
+				}
+				checkMarkers = false
+				continue
+			}
+			saveMergeState(store.MergeFailed, "", mergeResult.Error)
+			_ = events(openrouter_request.AgentEvent{
+				Type: "merge",
+				Data: fmt.Sprintf("Post-rebase check failed after %d attempts; branch %s preserved", maxMergeResolutionAttempts, wt.Branch),
+			})
+			return "", false, fmt.Errorf("post-rebase check %q failed after %d attempts (branch %s preserved): %s",
+				mergeResult.CheckCommand, maxMergeResolutionAttempts, wt.Branch, mergeResult.Error)
+
+		default:
+			saveMergeState(store.MergeFailed, "", mergeResult.Error)
+			_ = events(openrouter_request.AgentEvent{
+				Type: "merge",
+				Data: fmt.Sprintf("%s (branch %s preserved)", mergeResult.Error, wt.Branch),
+			})
+			return "", false, errors.New(mergeResult.Error)
+		}
+	}
+	return "", false, errors.New("merge resolution retries exhausted")
+}
+
+func (m *Manager) runMergeResolution(
+	ctx context.Context,
+	job *store.Job,
+	prompt string,
+	events openrouter_request.EventSink,
+) (string, error) {
+	followUpID := fmt.Sprintf("%smerge-%d", store.FollowUpIDPrefix, time.Now().UnixNano())
+	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := m.store.SetJobFollowUp(writeCtx, job.ID, followUpID, prompt)
+	cancel()
+	if err != nil {
+		return "", fmt.Errorf("save merge resolution prompt: %w", err)
+	}
+	job.InputToolCallID = followUpID
+	job.InputResponse = prompt
+	if err := resource.Check(ctx); err != nil {
+		return "", err
+	}
+	result, err := m.runner.Run(ctx, *job, events, m.store)
+	if err == nil {
+		err = resource.Check(ctx)
+	}
+	return result, err
+}
+
+func (m *Manager) runMergeCheck(
+	ctx context.Context,
+	job store.Job,
+	execDir string,
+	rebased bool,
+	events openrouter_request.EventSink,
+) (command, output string, err error) {
+	if m.MergeCheck != nil {
+		return m.MergeCheck(ctx, job, execDir, rebased, events)
+	}
+	configured, cfgErr := openrouter_request.ConfiguredMergeCheckCommand()
+	if cfgErr == nil && len(configured) > 0 {
+		display := strings.Join(configured, " ")
+		output, err = openrouter_request.RunMergeCheck(ctx, execDir, configured[0], configured[1:], events)
+		return display, output, err
+	}
+	if !rebased {
+		return "", "", nil
+	}
+	readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	latest, loadErr := m.store.GetJob(readCtx, job.ID)
+	cancel()
+	if loadErr != nil || strings.TrimSpace(latest.VerificationCommand) == "" {
+		return "", "", nil
+	}
+	program, args, ok := verification.ParseCommand(latest.VerificationCommand)
+	if !ok {
+		return "", "", nil
+	}
+	output, err = openrouter_request.RunMergeCheck(ctx, execDir, program, args, events)
+	if errors.Is(err, openrouter_request.ErrNoSandbox) {
+		// Automatic post-rebase re-verification shouldn't break merges on hosts
+		// without a command sandbox unless merge_check_command was explicitly set.
+		return latest.VerificationCommand, "", nil
+	}
+	return latest.VerificationCommand, output, err
+}
+
+func (m *Manager) waitForMainWorkspace(ctx context.Context, repoRoot string) error {
+	for {
+		busy, err := m.store.HasNonWorktreeRunningJob(ctx, repoRoot)
+		if err != nil || !busy {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func worktreeCommitMessage(job store.Job) string {
+	line := strings.TrimSpace(strings.SplitN(job.Prompt, "\n", 2)[0])
+	if len(line) > 72 {
+		line = strings.TrimSpace(line[:72])
+	}
+	if line == "" {
+		return "pearl: " + job.ID
+	}
+	return fmt.Sprintf("pearl(%s): %s", job.ID, line)
 }

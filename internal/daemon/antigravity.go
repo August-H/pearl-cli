@@ -37,7 +37,7 @@ const (
 )
 
 // ErrAntigravitySignIn means the job can't run until the user signs in.
-var ErrAntigravitySignIn = errors.New("Antigravity needs you to sign in; run `pearl antigravity login`")
+var ErrAntigravitySignIn = errors.New("Antigravity needs you to sign in; run `pearl auth login antigravity`")
 
 // AntigravityInstall is an ACP server already on this machine, with the agent
 // harness that ships beside it.
@@ -280,8 +280,9 @@ func (r AntigravityRunner) Run(
 	// The server runs its own commands, so the sandbox has to go around all of
 	// it. It needs the network to reach the model, and its commands inherit that.
 	// It runs them in a pseudo-terminal, so they need to be able to open one.
+	execRoot := job.ExecutionRoot()
 	program, arguments, err := openrouter_request.SandboxedTerminalProcess(
-		job.WorkspaceRoot, []string{profile}, true, install.Server, antigravityServerArguments(), job.WorkspaceRoot,
+		execRoot, []string{profile}, true, install.Server, antigravityServerArguments(), execRoot,
 	)
 	if err != nil {
 		if !errors.Is(err, openrouter_request.ErrNoSandbox) || !permissions.AllowUnsandboxed {
@@ -290,7 +291,7 @@ func (r AntigravityRunner) Run(
 		program, arguments = install.Server, antigravityServerArguments()
 	}
 	command := exec.CommandContext(run.ctx, program, arguments...)
-	command.Dir = job.WorkspaceRoot
+	command.Dir = execRoot
 	command.Env = antigravityEnvironment(install, profile, false)
 
 	session := &antigravitySession{parser: run.parser, tools: map[string]*acpToolCall{}, recorded: map[string]bool{}}
@@ -425,7 +426,7 @@ func (s *antigravitySession) run(ctx context.Context, run *externalRun) error {
 	if err := s.client.call(ctx, "authenticate", map[string]any{"methodId": antigravityAuthMethod}, nil); err != nil {
 		return fmt.Errorf("authenticate: %w", err)
 	}
-	workspace := s.parser.job.WorkspaceRoot
+	workspace := s.parser.job.ExecutionRoot()
 	prompt := run.prompt
 	var setup acpSessionSetup
 	resumed := false
@@ -688,7 +689,7 @@ func (t *acpToolCall) output() string {
 }
 
 func (s *antigravitySession) toolStarted(tool *acpToolCall) error {
-	workspace := s.parser.job.WorkspaceRoot
+	workspace := s.parser.job.ExecutionRoot()
 	switch tool.Kind {
 	case "execute":
 		if verification.Shell(tool.command()) {
@@ -725,7 +726,7 @@ func (s *antigravitySession) toolFinished(tool *acpToolCall) error {
 	}
 	// When a step is denied, the server marks every open tool call as failed,
 	// including writes Pearl already made for it.
-	if tool.Kind == "edit" && s.written[workspacepath.CanonicalPath(agentPath(s.parser.job.WorkspaceRoot, tool.path()))] {
+	if tool.Kind == "edit" && s.written[workspacepath.CanonicalPath(agentPath(s.parser.job.ExecutionRoot(), tool.path()))] {
 		success = true
 	}
 	failure := ""
@@ -736,7 +737,7 @@ func (s *antigravitySession) toolFinished(tool *acpToolCall) error {
 		}
 	}
 	name, arguments := tool.Kind, "{}"
-	relative, _ := json.Marshal(map[string]string{"relative_path": codexRelativePath(s.parser.job.WorkspaceRoot, tool.path())})
+	relative, _ := json.Marshal(map[string]string{"relative_path": codexRelativePath(s.parser.job.ExecutionRoot(), tool.path())})
 	switch tool.Kind {
 	case "execute":
 		command := tool.command()
@@ -767,7 +768,7 @@ func (s *antigravitySession) toolFinished(tool *acpToolCall) error {
 func (s *antigravitySession) request(method string, params json.RawMessage) (any, *acpError) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	workspace := s.parser.job.WorkspaceRoot
+	workspace := s.parser.job.ExecutionRoot()
 	switch method {
 	case "session/request_permission":
 		return s.permission(params), nil
@@ -874,7 +875,7 @@ func (s *antigravitySession) permission(params json.RawMessage) any {
 		return cancelled
 	}
 	kind := "allow_once"
-	if antigravityPermissionDenied(request.ToolCall, s.parser.job.WorkspaceRoot) != nil {
+	if antigravityPermissionDenied(request.ToolCall, s.parser.job.ExecutionRoot()) != nil {
 		kind = "reject_once"
 	}
 	for _, option := range request.Options {

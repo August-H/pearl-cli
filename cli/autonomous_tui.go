@@ -915,6 +915,20 @@ func renderAutonomousJob(job store.Job, activity string, width int, color bool, 
 	if job.Verification == "passed" || job.Verification == "failed" {
 		details = append(details, "tests "+job.Verification)
 	}
+	switch job.MergeStatus {
+	case store.MergeQueued:
+		details = append(details, "merge queued")
+	case store.MergeMerging:
+		details = append(details, "merging")
+	case store.MergeResolving:
+		details = append(details, "resolving conflict")
+	case store.MergeMerged:
+		details = append(details, "merged")
+	case store.MergeConflict:
+		details = append(details, "merge conflict")
+	case store.MergeFailed:
+		details = append(details, "merge failed")
+	}
 	// While it runs, what it's doing says more than what it was asked.
 	if job.Status == store.JobRunning && strings.TrimSpace(activity) != "" {
 		details = append(details, strings.TrimSpace(activity))

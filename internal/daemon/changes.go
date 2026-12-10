@@ -10,10 +10,11 @@ import (
 )
 
 func (m *Manager) beginChanges(ctx context.Context, job store.Job) (store.OpenChangeRun, error) {
+	execRoot := job.ExecutionRoot()
 	capture, cancel := context.WithTimeout(ctx, 20*time.Second)
-	before, err := workspacechanges.Capture(capture, job.WorkspaceRoot, nil)
+	before, err := workspacechanges.Capture(capture, execRoot, nil)
 	cancel()
-	run := store.OpenChangeRun{WorkspaceRoot: job.WorkspaceRoot, Report: workspacechanges.Report{Changes: []workspacechanges.Change{}}}
+	run := store.OpenChangeRun{WorkspaceRoot: execRoot, Report: workspacechanges.Report{Changes: []workspacechanges.Change{}}}
 	if err != nil {
 		run.Report.Notes = append(run.Report.Notes, "Could not capture starting files: "+err.Error())
 	} else {

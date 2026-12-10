@@ -98,7 +98,9 @@ type OpenChangeRun struct {
 func (s *Store) NextOpenChangeRun(ctx context.Context) (OpenChangeRun, bool, error) {
 	var run OpenChangeRun
 	var baseline, report []byte
-	err := s.db.QueryRowContext(ctx, `SELECT capture.id, jobs.workspace_root, capture.baseline, capture.report
+	err := s.db.QueryRowContext(ctx, `SELECT capture.id,
+CASE WHEN jobs.worktree_path <> '' THEN jobs.worktree_path ELSE jobs.workspace_root END,
+capture.baseline, capture.report
 FROM job_change_runs AS capture JOIN jobs ON jobs.id = capture.job_id
 WHERE capture.finished_at IS NULL ORDER BY capture.id LIMIT 1`).Scan(&run.ID, &run.WorkspaceRoot, &baseline, &report)
 	if err == sql.ErrNoRows {

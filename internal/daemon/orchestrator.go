@@ -592,17 +592,20 @@ func (r OrchestratorRunner) askOnce(ctx context.Context, session store.Autonomou
 
 // orchestratorJobReport is one job as the orchestrator sees it.
 type orchestratorJobReport struct {
-	ID       string               `json:"id"`
-	Model    string               `json:"model,omitempty"`
-	Status   string               `json:"status"`
-	New      bool                 `json:"new_report,omitempty"`
-	Tests    string               `json:"tests,omitempty"`
-	Command  string               `json:"test_command,omitempty"`
-	Prompt   string               `json:"prompt"`
-	Result   string               `json:"result,omitempty"`
-	Error    string               `json:"error,omitempty"`
-	Question string               `json:"waiting_for_user,omitempty"`
-	Requests []subagentJobRequest `json:"job_requests,omitempty"`
+	ID          string               `json:"id"`
+	Model       string               `json:"model,omitempty"`
+	Status      string               `json:"status"`
+	New         bool                 `json:"new_report,omitempty"`
+	Branch      string               `json:"branch,omitempty"`
+	MergeStatus string               `json:"merge_status,omitempty"`
+	MergeError  string               `json:"merge_error,omitempty"`
+	Tests       string               `json:"tests,omitempty"`
+	Command     string               `json:"test_command,omitempty"`
+	Prompt      string               `json:"prompt"`
+	Result      string               `json:"result,omitempty"`
+	Error       string               `json:"error,omitempty"`
+	Question    string               `json:"waiting_for_user,omitempty"`
+	Requests    []subagentJobRequest `json:"job_requests,omitempty"`
 }
 
 // shortenMiddle keeps both ends, since a report's conclusion is usually at the end.
@@ -644,11 +647,14 @@ func orchestratorPrompt(
 		}
 		report := orchestratorJobReport{
 			ID: job.ID, Status: job.Status, New: isNew,
-			Prompt:   shortenMiddle(job.Prompt, promptLimit),
-			Result:   shortenMiddle(job.Result, resultLimit),
-			Error:    shortenMiddle(job.Error, resultLimit),
-			Question: job.Question, Command: job.VerificationCommand,
-			Requests: readSubagentJobRequests(job.Result, resultLimit),
+			Branch:      job.WorktreeBranch,
+			MergeStatus: job.MergeStatus,
+			MergeError:  shortenMiddle(job.MergeError, resultLimit),
+			Prompt:      shortenMiddle(job.Prompt, promptLimit),
+			Result:      shortenMiddle(job.Result, resultLimit),
+			Error:       shortenMiddle(job.Error, resultLimit),
+			Question:    job.Question, Command: job.VerificationCommand,
+			Requests:    readSubagentJobRequests(job.Result, resultLimit),
 		}
 		if job.AssignedProvider != "" {
 			report.Model = job.AssignedProvider + "/" + job.AssignedModel
@@ -678,8 +684,13 @@ func orchestratorPrompt(
 		}
 		fmt.Fprintf(&prompt, "- %s (%s)\n", orchestratorModelKey(model), name)
 	}
-	fmt.Fprintf(&prompt, "\nThe session concurrency ceiling is %d, subject to the daemon-wide ceiling. %d jobs are running or queued. Jobs sharing this folder run one at a time under a workspace lock; additional jobs wait in the queue.\n",
-		session.MaxSubagents, running)
+	if session.WorktreesEnabled {
+		fmt.Fprintf(&prompt, "\nThe session concurrency ceiling is %d, subject to the daemon-wide ceiling. %d jobs are running or queued. Each job runs on its own branch inside an isolated Git worktree so up to %d independent jobs can execute in parallel; finished branches integrate through a serialized rebase-and-test merge queue.\n",
+			session.MaxSubagents, running, session.MaxSubagents)
+	} else {
+		fmt.Fprintf(&prompt, "\nThe session concurrency ceiling is %d, subject to the daemon-wide ceiling. %d jobs are running or queued. Jobs sharing this folder run one at a time under a workspace lock; additional jobs wait in the queue.\n",
+			session.MaxSubagents, running)
+	}
 	fmt.Fprintf(&prompt, "This session may create %d jobs total; %d have been created.\n", sessionJobLimit(session), len(jobs))
 	if plan != "" {
 		fmt.Fprintf(&prompt, "\nYour plan and notes so far:\n%s\n", plan)
@@ -701,11 +712,11 @@ The user is watching. First think out loud for them in a few short sentences: wh
 Leave out "jobs", "responses" or "finish" when you have none. To keep waiting for running jobs or leave a question for the user, answer with just "plan".
 
 How to run the team:
-- Start work right away. Jobs sharing this folder run one at a time; queue independent assignments, and wait for prerequisite reports before assigning dependent work.
+- Start work right away. Fan out independent assignments up to the session concurrency ceiling when isolated Git worktrees are enabled, and partition parallel tasks across disjoint files or modules to minimize merge conflicts; wait for prerequisite reports before assigning dependent work.
 - Choose the model for each job yourself. Give the strongest models hard design and debugging, and use faster or cheaper ones for simple or mechanical work. If a model fails because of its sign-in or usage limits, use another one.
 - Within the chosen model family and class, always prioritize the newest available version on the allowed list. For example, choose GPT 6.1 Sol over GPT 5.6 Sol when both are listed. Use an older version only if the user explicitly requests it or newer versions are unavailable. The allowed list is the source of truth for model IDs; never invent an ID or choose an older version from habit.
 - Jobs can't see this conversation or each other. Each prompt has to stand on its own: the relevant goal, the files involved, what earlier jobs found, and the expected deliverable.
-- Jobs share one folder. Pearl locks overlapping workspaces and runs these jobs one at a time so they cannot overwrite each other's edits.
+- In Git repositories, each job runs in its own isolated Git worktree branch and Pearl merges finished branches one at a time (rebase onto base, verify, then fast-forward). In non-Git folders, Pearl locks overlapping workspaces and runs jobs one at a time.
 - Tell jobs that change code to run the relevant tests and report the results. Each job's "tests" field shows what Pearl saw happen.
 - When a job reports, read its result, error and tests. Never trust its status alone. If something failed or is missing, start a new job with the details needed to fix it. If its work reveals more to do, start jobs for that too.
 - A report's "job_requests" contains requests from that subagent, each with an "issue" and a "task". Review requests on new reports against the user's goal and existing jobs. You may accept, revise, or decline each request; explain your decision in your visible response and retain it in your plan. For accepted work, choose the model yourself from the allowed list and put a self-contained assignment in your "jobs" array. Requests never create jobs automatically or override your model choice. Do not duplicate work already assigned or reconsider a handled request just because an old report is still listed.

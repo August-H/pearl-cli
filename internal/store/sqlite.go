@@ -192,6 +192,13 @@ CREATE TABLE IF NOT EXISTS folders (
 		{name: "verification_command", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "assigned_provider", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "assigned_model", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "use_worktree", definition: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "worktree_root", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "worktree_path", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "worktree_branch", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "merge_status", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "merge_commit", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "merge_error", definition: "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
@@ -206,6 +213,7 @@ CREATE TABLE IF NOT EXISTS folders (
 		{name: "max_jobs", definition: "INTEGER NOT NULL DEFAULT 100"},
 		{name: "max_tokens", definition: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "max_cost_usd", definition: "REAL NOT NULL DEFAULT 0"},
+		{name: "worktrees_enabled", definition: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "plan", definition: "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
@@ -301,7 +309,7 @@ func scanJob(scanner interface{ Scan(...any) error }) (Job, error) {
 	var job Job
 	var created string
 	var started, finished, archived sql.NullString
-	var cancelRequested int
+	var cancelRequested, useWorktree int
 	err := scanner.Scan(
 		&job.ID, &job.Prompt, &job.WorkspaceRoot, &job.Status, &job.Result,
 		&job.Error, &cancelRequested, &job.Question, &job.InputToolCallID,
@@ -309,11 +317,14 @@ func scanJob(scanner interface{ Scan(...any) error }) (Job, error) {
 		&job.Folder,
 		&job.Provider, &job.Model, &job.Verification, &job.VerificationCommand,
 		&job.AssignedProvider, &job.AssignedModel,
+		&useWorktree, &job.WorktreeRoot, &job.WorktreePath, &job.WorktreeBranch,
+		&job.MergeStatus, &job.MergeCommit, &job.MergeError,
 	)
 	if err != nil {
 		return Job{}, err
 	}
 	job.CancelRequested = cancelRequested != 0
+	job.UseWorktree = useWorktree != 0
 	job.CreatedAt, err = parseTime(created)
 	if err != nil {
 		return Job{}, err
@@ -333,6 +344,7 @@ func scanJob(scanner interface{ Scan(...any) error }) (Job, error) {
 const jobColumns = `id, prompt, workspace_root, status, result, error,
 cancel_requested, input_question, input_tool_call_id, input_response,
 created_at, started_at, finished_at, archived_at, harness, folder, provider, model, verification, verification_command,
-assigned_provider, assigned_model`
+assigned_provider, assigned_model,
+use_worktree, worktree_root, worktree_path, worktree_branch, merge_status, merge_commit, merge_error`
 
 func isNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }

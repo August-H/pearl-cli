@@ -54,7 +54,7 @@ func startExternalRun(
 	if err := openrouter_request.ValidateApprovedWorkspace(job.WorkspaceRoot, settings.Approved_workspace_roots); err != nil {
 		return nil, nil, err
 	}
-	if err := workspacepath.CheckJobDirectory(job.WorkspaceRoot); err != nil {
+	if err := workspacepath.CheckJobDirectory(job.ExecutionRoot()); err != nil {
 		return nil, nil, err
 	}
 	maxDuration := time.Duration(settings.Max_job_seconds) * time.Second

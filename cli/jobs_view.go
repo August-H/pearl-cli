@@ -171,6 +171,23 @@ func buildJobViewSections(details jobDetails) ([]jobViewSection, error) {
 	if job.VerificationCommand != "" {
 		overview = append(overview, "Test command: "+job.VerificationCommand)
 	}
+	if job.WorktreeBranch != "" {
+		overview = append(overview, "Branch: "+job.WorktreeBranch)
+	}
+	if job.MergeStatus != "" {
+		mergeLine := job.MergeStatus
+		if job.MergeCommit != "" {
+			short := job.MergeCommit
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			mergeLine += " (" + short + ")"
+		}
+		overview = append(overview, "Merge: "+mergeLine)
+	}
+	if job.MergeError != "" {
+		overview = append(overview, "Merge error: "+jobViewOneLine(job.MergeError))
+	}
 	sections := []jobViewSection{{
 		Title:    "Overview",
 		Summary:  job.Status,

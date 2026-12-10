@@ -25,6 +25,16 @@ const (
 	HarnessAntigravity = "antigravity"
 )
 
+const (
+	MergeQueued    = "queued"
+	MergeMerging   = "merging"
+	MergeResolving = "resolving"
+	MergeMerged    = "merged"
+	MergeNoChanges = "no_changes"
+	MergeConflict  = "conflict"
+	MergeFailed    = "failed"
+)
+
 // NormalizeHarness returns the canonical harness name. An empty name means the
 // job uses the default harness from Pearl's settings when it starts.
 func NormalizeHarness(name string) (string, error) {
@@ -49,6 +59,13 @@ type Job struct {
 	AssignedModel       string     `json:"assigned_model,omitempty"`
 	Verification        string     `json:"verification,omitempty"`
 	VerificationCommand string     `json:"verification_command,omitempty"`
+	UseWorktree         bool       `json:"use_worktree,omitempty"`
+	WorktreeRoot        string     `json:"worktree_root,omitempty"`
+	WorktreePath        string     `json:"worktree_path,omitempty"`
+	WorktreeBranch      string     `json:"worktree_branch,omitempty"`
+	MergeStatus         string     `json:"merge_status,omitempty"`
+	MergeCommit         string     `json:"merge_commit,omitempty"`
+	MergeError          string     `json:"merge_error,omitempty"`
 	Folder              string     `json:"folder,omitempty"`
 	Status              string     `json:"status"`
 	Result              string     `json:"result,omitempty"`
@@ -70,6 +87,15 @@ func (j Job) Terminal() bool {
 	default:
 		return false
 	}
+}
+
+// ExecutionRoot returns the directory the agent runs in: the isolated Git
+// worktree directory when one is assigned, or WorkspaceRoot otherwise.
+func (j Job) ExecutionRoot() string {
+	if strings.TrimSpace(j.WorktreePath) != "" {
+		return j.WorktreePath
+	}
+	return j.WorkspaceRoot
 }
 
 type Event struct {
@@ -148,10 +174,11 @@ type AutonomousSession struct {
 	AllowedModels []AutonomousModel `json:"allowed_models,omitempty"`
 	AllModels     bool              `json:"all_models,omitempty"`
 	MaxSubagents  int               `json:"max_subagents"`
-	MaxJobs       int               `json:"max_jobs"`
-	MaxTokens     int64             `json:"max_tokens"`
-	MaxCostUSD    float64           `json:"max_cost_usd"`
-	Plan          string            `json:"plan,omitempty"`
+	MaxJobs          int        `json:"max_jobs"`
+	MaxTokens        int64      `json:"max_tokens"`
+	MaxCostUSD       float64    `json:"max_cost_usd"`
+	WorktreesEnabled bool       `json:"worktrees_enabled,omitempty"`
+	Plan             string     `json:"plan,omitempty"`
 	CreatedAt     time.Time         `json:"created_at"`
 	UpdatedAt     time.Time         `json:"updated_at"`
 	FinishedAt    *time.Time        `json:"finished_at,omitempty"`

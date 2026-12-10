@@ -69,7 +69,7 @@ func (r ClaudeRunner) Run(
 		return "", err
 	}
 	command := exec.CommandContext(run.ctx, executable, arguments...)
-	command.Dir = job.WorkspaceRoot
+	command.Dir = job.ExecutionRoot()
 	command.Env = ClaudeEnvironment()
 	command.WaitDelay = 5 * time.Second
 	var stderr codexTailBuffer
@@ -371,7 +371,7 @@ func (s *claudeSession) answerControlRequest(event claudeEvent) error {
 		input = map[string]any{}
 	}
 	decision := map[string]any{"behavior": "allow", "updatedInput": input}
-	if err := claudeToolDecision(event.Request.ToolName, input, s.parser.job.WorkspaceRoot, s.permissions); err != nil {
+	if err := claudeToolDecision(event.Request.ToolName, input, s.parser.job.ExecutionRoot(), s.permissions); err != nil {
 		decision = map[string]any{"behavior": "deny", "message": err.Error()}
 	}
 	return s.write(map[string]any{"type": "control_response", "response": map[string]any{
@@ -429,7 +429,7 @@ func (s *claudeSession) toolStarted(block claudeBlock) error {
 				return err
 			}
 		}
-		return s.parser.emit("tool", "edit: "+codexRelativePath(s.parser.job.WorkspaceRoot, path))
+		return s.parser.emit("tool", "edit: "+codexRelativePath(s.parser.job.ExecutionRoot(), path))
 	}
 	return s.parser.emit("tool", block.Name)
 }
@@ -460,7 +460,7 @@ func (s *claudeSession) recordTool(block claudeBlock, tool claudePendingTool) er
 			failure = "tool failed"
 		}
 	}
-	name, arguments := claudeToolRecord(tool, s.parser.job.WorkspaceRoot)
+	name, arguments := claudeToolRecord(tool, s.parser.job.ExecutionRoot())
 	if tool.name == "Bash" {
 		command, _ := tool.input["command"].(string)
 		if verification.Shell(command) {

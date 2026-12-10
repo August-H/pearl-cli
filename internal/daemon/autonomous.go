@@ -10,6 +10,7 @@ import (
 
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/store"
+	"github.com/August-H/pearl-cli/internal/worktree"
 	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
@@ -197,6 +198,13 @@ func (manager *AutonomousManager) startSession(
 			delete(manager.running, session.ID)
 			manager.mu.Unlock()
 		}()
+		if !session.WorktreesEnabled {
+			if _, isGitRepo, inspectErr := worktree.InspectRepo(ctx, session.WorkspaceRoot); inspectErr == nil && isGitRepo {
+				if enableErr := manager.store.SetAutonomousWorktreesEnabled(ctx, session.ID, true); enableErr == nil {
+					session.WorktreesEnabled = true
+				}
+			}
+		}
 		outcome, err := manager.runner.Run(ctx, session, AutonomousTools{
 			CreateJob: func(ctx context.Context, prompt string, model store.AutonomousModel) (store.Job, error) {
 				job, err := manager.store.CreateAutonomousJob(ctx, session.ID, prompt, model.Provider, model.ID)
@@ -312,10 +320,15 @@ func (manager *AutonomousManager) Stop(ctx context.Context, sessionID string) er
 		if job.Terminal() {
 			continue
 		}
-		if _, err := manager.store.RequestCancel(ctx, job.ID); err != nil {
+		updated, err := manager.store.RequestCancel(ctx, job.ID)
+		if err != nil {
 			return err
 		}
-		manager.jobs.Cancel(job.ID)
+		if updated.Status == store.JobRunning {
+			manager.jobs.Cancel(job.ID)
+		} else {
+			manager.jobs.CleanupWorktree(ctx, updated)
+		}
 	}
 	return nil
 }

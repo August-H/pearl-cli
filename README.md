@@ -648,14 +648,21 @@ dashboard, and fill in the box:
 | **Repository** | The folder the jobs work in. It starts on the current directory. Type a path (`~` works), or press Ctrl+F to choose one in Finder, File Explorer on Windows, or zenity or kdialog on Linux. `--workspace <path>` fills this in. |
 | **Orchestrator Model** | The model that runs the session. It starts on your selected model. |
 | **Subagent Models Allowed** | Which models the orchestrator may assign. All your signed-in models by default. Open it to check only some. |
-| **Max Subagents** | A concurrency ceiling from 1 to 16. It starts at 3. Jobs sharing the session's folder run one at a time under a workspace lock. |
+| **Max Subagents** | A concurrency ceiling from 1 to 16. It starts at 3. In Git repositories, each subagent runs in its own isolated Git worktree so up to this many jobs run in parallel; non-Git folders fall back to a workspace lock. |
 
 Use Tab or the arrow keys to move, Enter to open a list or go to the next field,
 and Ctrl+S to start from anywhere. In a list, type to search. Space checks a model
 for the subagents, and unchecking **All models** starts from an empty list.
 
 Once it starts, the orchestrator plans the work and queues jobs, choosing a model
-for each job. Jobs sharing its workspace run one at a time. Each time a job reports back, the
+for each job. In Git repositories with at least one commit, each subagent job gets
+its own branch (`pearl/<job-id>`) in an isolated Git worktree, so multiple subagents
+can build, lint, and run tests in parallel without interfering with each other. When
+a job finishes, its branch enters a serialized merge queue that rebases onto the base
+branch, runs post-rebase checks, and fast-forward merges into the base checkout. If a
+rebase conflict or post-rebase test failure occurs, Pearl updates the worktree with
+the conflict markers or failure output and asks the agent to resolve it on its branch
+and re-queue (up to three attempts). Each time a job reports back, the
 orchestrator reads its result and what happened with its tests, then starts whatever
 that calls for: a fix for a failure, the next step, or a check of the work. It
 finishes after every job has settled and it judges the goal met.
@@ -701,14 +708,20 @@ pearl respond <job-id> "answer"
 
 Some things to know:
 
-- **Jobs share one folder.** Pearl enforces exclusive workspace access across
-  ordinary jobs and autonomous sessions. Jobs in the same folder, nested folders,
-  or symlink aliases wait for each other. The lock lasts through final change
-  capture and is released when the run stops, including a pause for input.
-- **Ordinary jobs still run one at a time.** An ordinary job can run alongside a
-  session in a separate workspace. Jobs in a shared checkout are serialized;
-  Pearl does not create isolated worktrees automatically. Workspace locks apply
-  to jobs managed by the same Pearl daemon.
+- **Git worktrees and serialized merge queue.** In Git repositories with commits,
+  autonomous subagent jobs run concurrently in isolated Git worktrees (under your
+  user cache directory or `PEARL_WORKTREES_DIR`) and integrate through a serialized
+  merge queue (rebase onto base, run `merge_check_command` from user `settings.json`
+  or re-run the job's recorded test command after rebase, then fast-forward merge).
+  Set `"merge_check_command": ["go", "test", "./..."]` in Pearl's user `settings.json`
+  to gate every worktree merge on a specific check. Cleanly merged worktrees and
+  temporary `pearl/<job-id>` branches are removed automatically; unresolved conflicts
+  or dirty-checkout blocks preserve the branch so no work is lost.
+- **Non-Git fallback and ordinary jobs.** In non-Git folders or repositories without
+  commits, Pearl enforces exclusive workspace access across overlapping paths and
+  runs jobs one at a time. Ordinary jobs still run one at a time directly in your
+  checkout, and the merge queue waits for any running ordinary job in that repository
+  before fast-forwarding.
 - **Usage adds up.** Every job and orchestrator turn counts against that model's plan
   or API billing. See it with `pearl accounts`.
 - **Limits.** A session can create up to 100 jobs and runs for up to 6 hours, based on

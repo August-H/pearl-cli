@@ -29,3 +29,21 @@ func TestRecognizesExecutedTestCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCommand(t *testing.T) {
+	prog, args, ok := ParseCommand(`go test -run "Test Foo" ./...`)
+	if !ok || prog != "go" || len(args) != 4 || args[2] != "Test Foo" {
+		t.Fatalf("ParseCommand = %q, %v, %v", prog, args, ok)
+	}
+	for _, rejected := range []string{
+		"cd app && go test ./...",
+		"FOO=1 go test ./...",
+		"pytest; echo done",
+		"echo pytest",
+		"",
+	} {
+		if _, _, ok := ParseCommand(rejected); ok {
+			t.Errorf("ParseCommand(%q) unexpectedly succeeded", rejected)
+		}
+	}
+}

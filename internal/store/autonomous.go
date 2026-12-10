@@ -14,7 +14,7 @@ import (
 
 const autonomousSessionColumns = `id, goal, workspace_root, status, summary, error,
 orchestrator_provider, orchestrator_model, orchestrator_name, allowed_models, all_models,
-max_subagents, max_jobs, max_tokens, max_cost_usd, plan, created_at, updated_at, finished_at`
+max_subagents, max_jobs, max_tokens, max_cost_usd, worktrees_enabled, plan, created_at, updated_at, finished_at`
 
 func (s *Store) CreateAutonomousSession(
 	ctx context.Context,
@@ -80,6 +80,19 @@ func (s *Store) SetAutonomousPlan(ctx context.Context, id, plan string) error {
 	_, err := s.db.ExecContext(ctx, `
 UPDATE autonomous_sessions SET plan = ?, updated_at = ? WHERE id = ?`,
 		strings.TrimSpace(plan), nowText(), id)
+	return err
+}
+
+// SetAutonomousWorktreesEnabled records whether a session isolates subagent jobs
+// in per-job Git worktrees.
+func (s *Store) SetAutonomousWorktreesEnabled(ctx context.Context, id string, enabled bool) error {
+	flag := 0
+	if enabled {
+		flag = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE autonomous_sessions SET worktrees_enabled = ?, updated_at = ? WHERE id = ?`,
+		flag, nowText(), id)
 	return err
 }
 
@@ -247,7 +260,7 @@ SELECT latest.job_id, events.type, substr(events.data, 1, 400) FROM (
     SELECT events.job_id, MAX(events.sequence) AS sequence FROM events
     JOIN autonomous_jobs ON autonomous_jobs.job_id = events.job_id
     WHERE autonomous_jobs.session_id = ?
-      AND (events.type = 'tool' OR (events.type IN ('reasoning', 'answer') AND length(events.data) >= 24))
+      AND (events.type IN ('tool', 'merge', 'worktree') OR (events.type IN ('reasoning', 'answer') AND length(events.data) >= 24))
     GROUP BY events.job_id
 ) AS latest
 JOIN events ON events.sequence = latest.sequence`, sessionID)
@@ -284,9 +297,10 @@ func (s *Store) CreateAutonomousJob(
 	defer transaction.Rollback()
 
 	var workspaceRoot, sessionStatus string
+	var worktreesEnabled int
 	if err := transaction.QueryRowContext(ctx, `
-SELECT workspace_root, status FROM autonomous_sessions WHERE id = ?`,
-		sessionID).Scan(&workspaceRoot, &sessionStatus); errors.Is(err, sql.ErrNoRows) {
+SELECT workspace_root, status, worktrees_enabled FROM autonomous_sessions WHERE id = ?`,
+		sessionID).Scan(&workspaceRoot, &sessionStatus, &worktreesEnabled); errors.Is(err, sql.ErrNoRows) {
 		return Job{}, fmt.Errorf("autonomous session %q not found", sessionID)
 	} else if err != nil {
 		return Job{}, err
@@ -312,15 +326,16 @@ SELECT workspace_root, status FROM autonomous_sessions WHERE id = ?`,
 		Prompt: prompt, WorkspaceRoot: workspaceRoot,
 		Status: JobQueued, CreatedAt: created,
 		AssignedProvider: provider, AssignedModel: model,
+		UseWorktree: worktreesEnabled != 0,
 	}
 	job.ID, err = availableJobID(ctx, transaction)
 	if err != nil {
 		return Job{}, err
 	}
 	if _, err := transaction.ExecContext(ctx, `
-INSERT INTO jobs(id, prompt, workspace_root, status, created_at, assigned_provider, assigned_model)
-VALUES (?, ?, ?, ?, ?, ?, ?)`, job.ID, job.Prompt, job.WorkspaceRoot, job.Status,
-		created.Format(time.RFC3339Nano), provider, model); err != nil {
+INSERT INTO jobs(id, prompt, workspace_root, status, created_at, assigned_provider, assigned_model, use_worktree)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.Prompt, job.WorkspaceRoot, job.Status,
+		created.Format(time.RFC3339Nano), provider, model, worktreesEnabled); err != nil {
 		return Job{}, err
 	}
 	if _, err := appendEventTx(ctx, transaction, job.ID, "status", job.Status); err != nil {
@@ -426,16 +441,19 @@ func scanAutonomousSession(
 	var session AutonomousSession
 	var created, updated, allowed string
 	var finished sql.NullString
+	var worktreesEnabled int
 	err := scanner.Scan(
 		&session.ID, &session.Goal, &session.WorkspaceRoot, &session.Status,
 		&session.Summary, &session.Error,
 		&session.Orchestrator.Provider, &session.Orchestrator.ID, &session.Orchestrator.Name,
-		&allowed, &session.AllModels, &session.MaxSubagents, &session.MaxJobs, &session.MaxTokens, &session.MaxCostUSD, &session.Plan,
+		&allowed, &session.AllModels, &session.MaxSubagents, &session.MaxJobs, &session.MaxTokens, &session.MaxCostUSD,
+		&worktreesEnabled, &session.Plan,
 		&created, &updated, &finished,
 	)
 	if err != nil {
 		return AutonomousSession{}, err
 	}
+	session.WorktreesEnabled = worktreesEnabled != 0
 	if allowed != "" {
 		if err := json.Unmarshal([]byte(allowed), &session.AllowedModels); err != nil {
 			return AutonomousSession{}, fmt.Errorf("read allowed models: %w", err)
