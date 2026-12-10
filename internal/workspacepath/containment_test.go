@@ -56,6 +56,20 @@ func TestDeniedCoversCredentialsAndPearlConfig(t *testing.T) {
 			t.Errorf("Denied(%q) = true", path)
 		}
 	}
+	// User PATH binary directories are write-denied but remain readable/executable.
+	for _, path := range []string{
+		filepath.Join(home, ".local", "bin", "pearl"),
+		filepath.Join(home, "bin", "pearl"),
+		filepath.Join(home, "go", "bin", "gopls"),
+		filepath.Join(home, ".cargo", "bin", "cargo"),
+	} {
+		if !WriteDenied(path) {
+			t.Errorf("WriteDenied(%q) = false", path)
+		}
+		if Denied(path) {
+			t.Errorf("Denied(%q) = true; executables should stay readable", path)
+		}
+	}
 }
 
 func TestLinkCountSeesHardLinks(t *testing.T) {

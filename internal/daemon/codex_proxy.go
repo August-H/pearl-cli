@@ -3,14 +3,18 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
-	"github.com/August-H/pearl-cli/internal/resource"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"time"
+
+	"github.com/August-H/pearl-cli/internal/resource"
 )
 
 const (
@@ -22,21 +26,30 @@ const (
 
 // codexModelProxy forwards Codex's OpenRouter requests and reports the model
 // named in each response. Codex does not say which model OpenRouter routed a
-// request to, so this is how Codex jobs record the exact model used.
+// request to, so this is how Codex jobs record the exact model used. It issues
+// an ephemeral loopback key so Codex never receives the real OpenRouter key.
 type codexModelProxy struct {
 	server   *http.Server
 	listener net.Listener
+	key      string
 }
 
-func startCodexModelProxy(upstream string, report func(model string)) (*codexModelProxy, error) {
-	return startCodexModelProxyWithBudget(context.Background(), upstream, report)
+func startCodexModelProxy(upstream, upstreamKey string, report func(model string)) (*codexModelProxy, error) {
+	return startCodexModelProxyWithBudget(context.Background(), upstream, upstreamKey, report)
 }
 
-func startCodexModelProxyWithBudget(ctx context.Context, upstream string, report func(string)) (*codexModelProxy, error) {
+func startCodexModelProxyWithBudget(ctx context.Context, upstream, upstreamKey string, report func(string)) (*codexModelProxy, error) {
 	target, err := url.Parse(upstream)
 	if err != nil {
 		return nil, err
 	}
+	rawKey := make([]byte, 32)
+	if _, err := rand.Read(rawKey); err != nil {
+		return nil, err
+	}
+	key := hex.EncodeToString(rawKey)
+	expectedAuth := []byte("Bearer " + key)
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -46,6 +59,11 @@ func startCodexModelProxyWithBudget(ctx context.Context, upstream string, report
 			request.SetURL(target)
 			// Without this, responses could arrive compressed and unreadable.
 			request.Out.Header.Del("Accept-Encoding")
+			if upstreamKey != "" {
+				request.Out.Header.Set("Authorization", "Bearer "+upstreamKey)
+			} else {
+				request.Out.Header.Del("Authorization")
+			}
 		},
 		FlushInterval: -1,
 		ModifyResponse: func(response *http.Response) error {
@@ -55,6 +73,18 @@ func startCodexModelProxyWithBudget(ctx context.Context, upstream string, report
 		},
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expectedAuth) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path != "/api/v1/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		if err := resource.Check(ctx); err != nil {
 			http.Error(w, err.Error(), http.StatusTooManyRequests)
 			return
@@ -63,7 +93,7 @@ func startCodexModelProxyWithBudget(ctx context.Context, upstream string, report
 	})
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second}
 	go func() { _ = server.Serve(listener) }()
-	return &codexModelProxy{server: server, listener: listener}, nil
+	return &codexModelProxy{server: server, listener: listener, key: key}, nil
 }
 
 func (p *codexModelProxy) baseURL() string {

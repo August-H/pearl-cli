@@ -238,19 +238,18 @@ func ensureColumns(ctx context.Context, transaction *sql.Tx, table string, colum
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	found := make(map[string]bool)
 	for rows.Next() {
 		var id, notNull, primaryKey int
 		var name, dataType string
 		var defaultValue any
 		if err := rows.Scan(&id, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
-			_ = rows.Close()
 			return err
 		}
 		found[name] = true
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return err
 	}
 	if err := rows.Close(); err != nil {

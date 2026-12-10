@@ -58,6 +58,46 @@ func TestParseSHA256File(t *testing.T) {
 	if _, err := parseSHA256File("not a checksum"); err == nil {
 		t.Fatal("parseSHA256File accepted invalid hex")
 	}
+	for _, bad := range []string{"", "   \n", "abcd", strings.Repeat("a", 66)} {
+		if _, err := parseSHA256File(bad); err == nil {
+			t.Fatalf("parseSHA256File(%q) accepted invalid digest length", bad)
+		}
+	}
+}
+
+func TestUpdateRejectsInsecureURLsAndDowngradeRedirects(t *testing.T) {
+	previousAllow := updateAllowLoopbackHTTP
+	updateAllowLoopbackHTTP = false
+	defer func() { updateAllowLoopbackHTTP = previousAllow }()
+
+	if err := validateUpdateURL("http://example.com/pearl"); err == nil {
+		t.Fatal("validateUpdateURL accepted http:// URL")
+	}
+	if err := validateUpdateURL("http://127.0.0.1:8080/pearl"); err == nil {
+		t.Fatal("validateUpdateURL accepted loopback http:// URL outside tests")
+	}
+	if err := validateUpdateURL("https://github.com/August-H/pearl-cli/releases/latest"); err != nil {
+		t.Fatalf("validateUpdateURL rejected valid https URL: %v", err)
+	}
+	downgrade, _ := http.NewRequest(http.MethodGet, "http://example.com/binary", nil)
+	if err := checkUpdateRedirect(downgrade, []*http.Request{downgrade}); err == nil {
+		t.Fatal("checkUpdateRedirect allowed HTTPS->HTTP downgrade")
+	}
+	if _, err := downloadExpectedChecksum(t.Context(), ""); err == nil {
+		t.Fatal("downloadExpectedChecksum accepted empty checksum URL")
+	}
+}
+
+func TestDownloadBinaryEnforcesSizeLimit(t *testing.T) {
+	reader := &limitedUpdateReadCloser{
+		body:      io.NopCloser(strings.NewReader("0123456789abcdef")),
+		remaining: 8,
+		limit:     8,
+	}
+	defer reader.Close()
+	if _, err := io.ReadAll(reader); err == nil || !strings.Contains(err.Error(), "maximum allowed size") {
+		t.Fatalf("limitedUpdateReadCloser allowed oversized body: %v", err)
+	}
 }
 
 func TestSelectReleaseAssets(t *testing.T) {
@@ -229,10 +269,10 @@ func TestOldExecutablePathKeepsRollbackCopyNextToBinary(t *testing.T) {
 // restoreUpdateEndpoints points release discovery at a test server.
 func restoreUpdateEndpoints(t *testing.T, url string, client *http.Client) {
 	t.Helper()
-	previousURL, previousClient := updateReleaseURL, updateHTTPClient
-	updateReleaseURL, updateHTTPClient = url, client
+	previousURL, previousClient, previousAllow := updateReleaseURL, updateHTTPClient, updateAllowLoopbackHTTP
+	updateReleaseURL, updateHTTPClient, updateAllowLoopbackHTTP = url, client, true
 	t.Cleanup(func() {
-		updateReleaseURL, updateHTTPClient = previousURL, previousClient
+		updateReleaseURL, updateHTTPClient, updateAllowLoopbackHTTP = previousURL, previousClient, previousAllow
 	})
 }
 

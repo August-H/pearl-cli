@@ -158,12 +158,14 @@ func TestCodexProxyRecordsReportedCostAndBlocksAnotherRequest(t *testing.T) {
 		_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"usage":{"input_tokens":8,"output_tokens":2,"cost":0.25}}}`+"\n\n")
 	}))
 	defer upstream.Close()
-	proxy, err := startCodexModelProxyWithBudget(ctx, upstream.URL, func(string) {})
+	proxy, err := startCodexModelProxyWithBudget(ctx, upstream.URL, "test-key", func(string) {})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer proxy.close()
-	response, err := http.Post(proxy.baseURL()+"/responses", "application/json", strings.NewReader(`{}`))
+	req, _ := http.NewRequest(http.MethodPost, proxy.baseURL()+"/responses", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+proxy.key)
+	response, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +179,9 @@ func TestCodexProxyRecordsReportedCostAndBlocksAnotherRequest(t *testing.T) {
 	if got.Tokens != 10 || got.CostUSD != 0.25 {
 		t.Fatalf("usage %+v", got)
 	}
-	response, err = http.Post(proxy.baseURL()+"/responses", "application/json", strings.NewReader(`{}`))
+	req, _ = http.NewRequest(http.MethodPost, proxy.baseURL()+"/responses", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+proxy.key)
+	response, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

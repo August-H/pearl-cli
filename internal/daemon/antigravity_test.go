@@ -265,6 +265,50 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 	if _, failure := request("fs/read_text_file", map[string]any{"path": filepath.Join(config, ".env")}); failure == nil {
 		t.Fatal("read Pearl's API key file")
 	}
+	// Protected paths (.git, .env*) are blocked even inside the workspace.
+	if _, failure := request("fs/write_text_file", map[string]any{"path": filepath.Join(workspace, ".git", "hooks", "post-checkout"), "content": "#!/bin/sh\n"}); failure == nil {
+		t.Fatal("wrote into .git/hooks")
+	}
+	if _, failure := request("fs/write_text_file", map[string]any{"path": filepath.Join(workspace, ".env"), "content": "SECRET=1"}); failure == nil {
+		t.Fatal("wrote workspace .env")
+	}
+	if err := os.WriteFile(filepath.Join(workspace, ".env.local"), []byte("SECRET=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, failure := request("fs/read_text_file", map[string]any{"path": filepath.Join(workspace, ".env.local")}); failure == nil {
+		t.Fatal("read workspace .env.local")
+	}
+	// Symlinks inside the workspace cannot escape for reads or writes.
+	outsideSecret := filepath.Join(other, "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("outside-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		symPath := filepath.Join(workspace, "sym.txt")
+		if err := os.Symlink(outsideSecret, symPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, failure := request("fs/write_text_file", map[string]any{"path": symPath, "content": "clobbered"}); failure == nil {
+			t.Fatal("wrote through workspace symlink")
+		}
+		if _, failure := request("fs/read_text_file", map[string]any{"path": symPath}); failure == nil {
+			t.Fatal("read through workspace symlink")
+		}
+		// Hard link inside workspace cannot read or clobber outside file.
+		hardPath := filepath.Join(workspace, "hard.txt")
+		if err := os.Link(outsideSecret, hardPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, failure := request("fs/read_text_file", map[string]any{"path": hardPath}); failure == nil {
+			t.Fatal("read hard-linked outside file")
+		}
+		if _, failure := request("fs/write_text_file", map[string]any{"path": hardPath, "content": "replaced"}); failure != nil {
+			t.Fatalf("atomic replace over hard link failed: %v", failure)
+		}
+		if data, _ := os.ReadFile(outsideSecret); string(data) != "outside-secret" {
+			t.Fatalf("hard-linked outside file was clobbered: %q", string(data))
+		}
+	}
 	if _, failure := request("terminal/create", map[string]any{}); failure == nil {
 		t.Fatal("accepted an unsupported request")
 	}

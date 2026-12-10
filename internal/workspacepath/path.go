@@ -13,6 +13,21 @@ func Protected(name string) bool {
 	return strings.EqualFold(name, ".git") || strings.HasPrefix(strings.ToLower(name), ".env")
 }
 
+// HasProtectedSegment reports whether any path component of path is protected
+// (such as .git or .env*).
+func HasProtectedSegment(path string) bool {
+	clean := filepath.Clean(path)
+	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		if Protected(part) {
+			return true
+		}
+	}
+	return false
+}
+
 // Resolve rejects links below the workspace, including Windows junctions. Missing
 // suffixes are allowed for directory creation; every existing ancestor is checked.
 func Resolve(root, relative string) (string, error) {

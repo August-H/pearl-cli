@@ -206,12 +206,12 @@ func claudeToolDecision(tool string, input map[string]any, workspace string, per
 			return nil
 		}
 		return errors.New("this command can't run in a sandbox here. Set allow_unsandboxed_commands in Pearl's settings to allow it")
-	case "SandboxNetworkAccess", "WebFetch":
+	case "SandboxNetworkAccess", "WebFetch", "WebSearch":
 		if permissions.AllowNetwork {
 			return nil
 		}
 		return errors.New("network access is off for Pearl jobs. Set allow_command_network in Pearl's settings to allow it")
-	case "WebSearch", "TodoWrite", "Task", "Agent", "TaskOutput", "TaskStop", "BashOutput", "KillShell", "ToolSearch", "Skill":
+	case "TodoWrite", "Task", "Agent", "TaskOutput", "TaskStop", "BashOutput", "KillShell", "ToolSearch", "Skill":
 		return nil
 	case "AskUserQuestion":
 		return errors.New("nobody can answer during this turn. End your turn with a final message that starts with " + codexQuestionMarker + " and your question")

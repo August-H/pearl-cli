@@ -96,6 +96,15 @@ func realCodexPath(path string) string {
 	return path
 }
 
+// codexEnvironment restricts Codex's environment to Pearl's safe allowlist
+// plus the ephemeral loopback proxy key, so daemon secrets (such as
+// OPENROUTER_API_KEY, AWS_SECRET_ACCESS_KEY, or GH_TOKEN) never leak into
+// Codex or its subprocesses.
+func codexEnvironment(apiKey string) []string {
+	env := openrouter_request.SafeCommandEnvironment(os.Environ())
+	return append(env, codexAPIKeyEnvironment+"="+apiKey)
+}
+
 func (r CodexRunner) Run(
 	ctx context.Context,
 	job store.Job,
@@ -188,7 +197,7 @@ func (r CodexRunner) Run(
 	if upstream == "" {
 		upstream = codexOpenRouterURL
 	}
-	baseURL := upstream + "/api/v1"
+	var baseURL string
 	var modelLock sync.Mutex
 	lastModel := ""
 	reportModel := func(model string) {
@@ -214,11 +223,13 @@ func (r CodexRunner) Run(
 		apiKey = proxy.Key
 		reportModel(settings.Model)
 	} else {
-		proxy, err := startCodexModelProxyWithBudget(proxyContext, upstream, reportModel)
-		if err == nil {
-			defer proxy.close()
-			baseURL = proxy.baseURL()
+		proxy, err := startCodexModelProxyWithBudget(proxyContext, upstream, apiKey, reportModel)
+		if err != nil {
+			return "", fmt.Errorf("start OpenRouter transport: %w", err)
 		}
+		defer proxy.close()
+		baseURL = proxy.baseURL()
+		apiKey = proxy.key
 	}
 
 	contextWindow := int64(0)
@@ -228,7 +239,7 @@ func (r CodexRunner) Run(
 	arguments := codexArgumentsForProvider(strings.TrimSpace(settings.Model), contextWindow, threadID, baseURL, provider)
 	command := exec.CommandContext(ctx, executable, arguments...)
 	command.Dir = job.ExecutionRoot()
-	command.Env = append(os.Environ(), codexAPIKeyEnvironment+"="+apiKey)
+	command.Env = codexEnvironment(apiKey)
 	command.Stdin = strings.NewReader(prompt + codexQuestionReminder)
 	command.Cancel = func() error { return command.Process.Signal(os.Interrupt) }
 	command.WaitDelay = 5 * time.Second

@@ -1,6 +1,6 @@
 module github.com/August-H/pearl-cli
 
-go 1.26.4
+go 1.26.12
 
 require (
 	github.com/fynelabs/selfupdate v0.2.1

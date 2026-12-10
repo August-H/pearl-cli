@@ -2,13 +2,16 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,11 +22,21 @@ import (
 	"github.com/fynelabs/selfupdate"
 )
 
-const updateRepository = "August-H/pearl-cli"
+const (
+	updateRepository     = "August-H/pearl-cli"
+	maxUpdateBinaryBytes = 256 << 20
+)
 
 var updateReleaseURL = "https://api.github.com/repos/" + updateRepository + "/releases/latest"
 
-var updateHTTPClient = &http.Client{Timeout: 60 * time.Second}
+// updateAllowLoopbackHTTP is set only by tests that serve fake releases over
+// httptest.NewServer on loopback.
+var updateAllowLoopbackHTTP = false
+
+var updateHTTPClient = &http.Client{
+	Timeout:       60 * time.Second,
+	CheckRedirect: checkUpdateRedirect,
+}
 
 // applyUpdate is a package-level variable so tests can intercept the final
 // executable swap.
@@ -169,7 +182,37 @@ func restartDaemonAfterUpdate() int {
 	return restartDaemon()
 }
 
+func validateUpdateURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("invalid update URL %q", raw)
+	}
+	if parsed.Scheme == "https" {
+		return nil
+	}
+	if updateAllowLoopbackHTTP && parsed.Scheme == "http" {
+		host := parsed.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("update URL must use https: %q", raw)
+}
+
+func checkUpdateRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	return validateUpdateURL(req.URL.String())
+}
+
 func fetchLatestRelease(ctx context.Context) (*updateRelease, error) {
+	if err := validateUpdateURL(updateReleaseURL); err != nil {
+		return nil, err
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, updateReleaseURL, nil)
 	if err != nil {
 		return nil, err
@@ -214,11 +257,14 @@ func selectReleaseAssets(release *updateRelease, executableName string) (*update
 	return binary, checksumURL
 }
 
-func downloadExpectedChecksum(ctx context.Context, url string) ([]byte, error) {
-	if url == "" {
-		return nil, nil
+func downloadExpectedChecksum(ctx context.Context, rawURL string) ([]byte, error) {
+	if strings.TrimSpace(rawURL) == "" {
+		return nil, errors.New("missing checksum URL")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err := validateUpdateURL(rawURL); err != nil {
+		return nil, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -241,8 +287,41 @@ func downloadExpectedChecksum(ctx context.Context, url string) ([]byte, error) {
 	return checksum, nil
 }
 
-func downloadBinary(ctx context.Context, url string) (io.ReadCloser, int64, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+type limitedUpdateReadCloser struct {
+	body      io.ReadCloser
+	remaining int64
+	limit     int64
+}
+
+func (r *limitedUpdateReadCloser) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		var probe [1]byte
+		n, err := r.body.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("release binary exceeds maximum allowed size of %d bytes", r.limit)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.body.Read(p)
+	r.remaining -= int64(n)
+	return n, err
+}
+
+func (r *limitedUpdateReadCloser) Close() error {
+	return r.body.Close()
+}
+
+func downloadBinary(ctx context.Context, rawURL string) (io.ReadCloser, int64, error) {
+	if err := validateUpdateURL(rawURL); err != nil {
+		return nil, 0, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -254,7 +333,15 @@ func downloadBinary(ctx context.Context, url string) (io.ReadCloser, int64, erro
 		response.Body.Close()
 		return nil, 0, fmt.Errorf("download release: returned %s", response.Status)
 	}
-	return response.Body, response.ContentLength, nil
+	if response.ContentLength > maxUpdateBinaryBytes {
+		response.Body.Close()
+		return nil, 0, fmt.Errorf("release binary exceeds maximum allowed size of %d bytes", maxUpdateBinaryBytes)
+	}
+	return &limitedUpdateReadCloser{
+		body:      response.Body,
+		remaining: maxUpdateBinaryBytes,
+		limit:     maxUpdateBinaryBytes,
+	}, response.ContentLength, nil
 }
 
 func oldExecutablePath() (string, error) {
@@ -279,12 +366,18 @@ func exeSuffix() string {
 // parseSHA256File reads the "<checksum>  <filename>" format written by
 // sha256sum as well as a bare hex digest.
 func parseSHA256File(content string) ([]byte, error) {
-	field := strings.Fields(content)
-	digest := content
-	if len(field) > 0 {
-		digest = field[0]
+	fields := strings.Fields(content)
+	if len(fields) == 0 {
+		return nil, errors.New("checksum file is empty")
 	}
-	return hex.DecodeString(strings.ToLower(digest))
+	checksum, err := hex.DecodeString(strings.ToLower(fields[0]))
+	if err != nil {
+		return nil, err
+	}
+	if len(checksum) != sha256.Size {
+		return nil, fmt.Errorf("expected %d-byte SHA-256 digest, got %d bytes", sha256.Size, len(checksum))
+	}
+	return checksum, nil
 }
 
 // normalizeVersion strips a leading v and returns "dev" unchanged.

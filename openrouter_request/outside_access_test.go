@@ -123,6 +123,9 @@ func TestOutsideAccessNeedsAReviewedGrant(t *testing.T) {
 		if result := request("ssh", filepath.Join(home, ".ssh"), "read"); result.Success {
 			t.Fatalf("credentials granted: %+v", result)
 		}
+		if result := request("local-bin", filepath.Join(home, ".local", "bin", "pearl"), "write"); result.Success {
+			t.Fatalf("user binary directory write granted: %+v", result)
+		}
 		if len(reviewed) != before {
 			t.Fatal("a denied path reached the reviewer")
 		}

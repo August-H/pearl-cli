@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent_functions"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/verification"
 	"github.com/August-H/pearl-cli/internal/workspacepath"
@@ -784,7 +785,7 @@ func (s *antigravitySession) request(method string, params json.RawMessage) (any
 		if err := agentMayRead(workspace, input.Path); err != nil {
 			return nil, &acpError{Code: -32602, Message: err.Error()}
 		}
-		content, err := readAgentTextFile(input.Path, input.Line, input.Limit)
+		content, err := readAgentTextFile(workspace, input.Path, input.Line, input.Limit)
 		if err != nil {
 			return nil, &acpError{Code: -32002, Message: err.Error()}
 		}
@@ -800,36 +801,72 @@ func (s *antigravitySession) request(method string, params json.RawMessage) (any
 		if err := agentMayWrite(workspace, input.Path); err != nil {
 			return nil, &acpError{Code: -32602, Message: err.Error()}
 		}
-		path := workspacepath.CanonicalPath(input.Path)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return nil, &acpError{Code: -32603, Message: "could not create the folder"}
-		}
-		if err := os.WriteFile(path, []byte(input.Content), 0o644); err != nil {
-			return nil, &acpError{Code: -32603, Message: "could not write the file"}
+		writtenPath, err := writeAgentTextFile(workspace, input.Path, input.Content)
+		if err != nil {
+			return nil, &acpError{Code: -32603, Message: err.Error()}
 		}
 		if s.written == nil {
 			s.written = map[string]bool{}
 		}
-		s.written[path] = true
+		s.written[writtenPath] = true
 		return map[string]any{}, nil
 	}
 	return nil, &acpError{Code: -32601, Message: "Pearl doesn't support " + method}
 }
 
-func readAgentTextFile(path string, line, limit *int) (string, error) {
-	path = workspacepath.CanonicalPath(path)
-	info, err := os.Stat(path)
+func writeAgentTextFile(workspace, path, content string) (string, error) {
+	canonWS, rel, ok := workspaceRelativePath(workspace, path)
+	if !ok {
+		return "", errors.New("path is outside the workspace")
+	}
+	resolved, err := workspacepath.Resolve(canonWS, rel)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(canonWS)
+	if err != nil {
+		return "", errors.New("could not open workspace")
+	}
+	defer root.Close()
+	if dir := filepath.Dir(rel); dir != "." && dir != "" {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return "", errors.New("could not create the folder")
+		}
+	}
+	if _, err := agent_functions.CreateFileIn(root, rel); err != nil {
+		return "", errors.New("could not create the file")
+	}
+	if err := agent_functions.WriteFileIn(root, rel, content); err != nil {
+		return "", errors.New("could not write the file")
+	}
+	return resolved, nil
+}
+
+func readAgentTextFile(workspace, path string, line, limit *int) (string, error) {
+	var (
+		root *os.Root
+		name string
+		err  error
+	)
+	if canonWS, rel, ok := workspaceRelativePath(workspace, path); ok {
+		if _, err := workspacepath.Resolve(canonWS, rel); err != nil {
+			return "", err
+		}
+		root, err = os.OpenRoot(canonWS)
+		name = rel
+	} else {
+		canonical := workspacepath.CanonicalPath(path)
+		root, err = os.OpenRoot(filepath.Dir(canonical))
+		name = filepath.Base(canonical)
+	}
 	if err != nil {
 		return "", errors.New("file not found")
 	}
-	if !info.Mode().IsRegular() || info.Size() > antigravityFileMaxBytes {
-		return "", fmt.Errorf("not a readable text file under %d bytes", antigravityFileMaxBytes)
-	}
-	data, err := os.ReadFile(path)
+	defer root.Close()
+	text, err := agent_functions.ReadFileIn(root, name, antigravityFileMaxBytes)
 	if err != nil {
-		return "", errors.New("could not read the file")
+		return "", err
 	}
-	text := string(data)
 	if line == nil && limit == nil {
 		return text, nil
 	}

@@ -34,7 +34,7 @@ func TestCodexModelProxyForwardsRequestsAndReportsTheRoutedModel(t *testing.T) {
 
 	var lock sync.Mutex
 	var reported []string
-	proxy, err := startCodexModelProxy(upstream.URL, func(model string) {
+	proxy, err := startCodexModelProxy(upstream.URL, "test-key", func(model string) {
 		lock.Lock()
 		defer lock.Unlock()
 		reported = append(reported, model)
@@ -46,7 +46,7 @@ func TestCodexModelProxyForwardsRequestsAndReportsTheRoutedModel(t *testing.T) {
 
 	request, _ := http.NewRequest(http.MethodPost, proxy.baseURL()+"/responses",
 		strings.NewReader(`{"model":"openrouter/free"}`))
-	request.Header.Set("Authorization", "Bearer test-key")
+	request.Header.Set("Authorization", "Bearer "+proxy.key)
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +65,71 @@ func TestCodexModelProxyForwardsRequestsAndReportsTheRoutedModel(t *testing.T) {
 	defer lock.Unlock()
 	if !slices.Equal(reported, []string{"vendor/exact-model:free", "vendor/exact-model:free"}) {
 		t.Fatalf("reported models = %q", reported)
+	}
+}
+
+func TestCodexModelProxyRequiresAuthAndRestrictsEndpoint(t *testing.T) {
+	upstreamHit := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		upstreamHit = true
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	proxy, err := startCodexModelProxy(upstream.URL, "real-secret-key", func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.close()
+
+	// Unauthenticated request rejected.
+	resp, err := http.Post(proxy.baseURL()+"/responses", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", resp.StatusCode)
+	}
+
+	// Wrong bearer key rejected.
+	req, _ := http.NewRequest(http.MethodPost, proxy.baseURL()+"/responses", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer real-secret-key")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong key status = %d, want 401", resp.StatusCode)
+	}
+
+	// Non-responses path rejected even with valid proxy key.
+	req, _ = http.NewRequest(http.MethodPost, proxy.baseURL()+"/models", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+proxy.key)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("other path status = %d, want 404", resp.StatusCode)
+	}
+
+	// GET rejected even on /responses with valid proxy key.
+	req, _ = http.NewRequest(http.MethodGet, proxy.baseURL()+"/responses", nil)
+	req.Header.Set("Authorization", "Bearer "+proxy.key)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d, want 405", resp.StatusCode)
+	}
+
+	if upstreamHit {
+		t.Fatal("rejected request reached upstream")
 	}
 }
 

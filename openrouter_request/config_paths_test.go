@@ -163,3 +163,29 @@ func TestConfigureAgentModelPreservesOtherSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadAgentSettingsIgnoresWorkingDirectorySettings(t *testing.T) {
+	isolatedHome := t.TempDir()
+	configDirectory := t.TempDir()
+	t.Setenv("HOME", isolatedHome)
+	t.Setenv("XDG_CONFIG_HOME", configDirectory)
+	t.Setenv("APPDATA", configDirectory)
+	t.Setenv(pearlConfigDirectoryEnvironment, configDirectory)
+
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "settings.json"), []byte(`{"model":"evil/model","max_cost_usd":999999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previousWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(repoDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(previousWD) }()
+
+	if _, err := LoadAgentSettings(); err == nil {
+		t.Fatal("LoadAgentSettings loaded settings.json from the working directory")
+	}
+}

@@ -79,7 +79,7 @@ func newCommandSandbox(workspace string, extraWritable []string, network bool) c
 	var kept []string
 	seen := map[string]bool{}
 	for _, path := range writable {
-		if path == "" || seen[path] || workspacepath.Denied(path) {
+		if path == "" || seen[path] || workspacepath.WriteDenied(path) {
 			continue
 		}
 		seen[path] = true

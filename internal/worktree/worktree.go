@@ -345,7 +345,18 @@ func gitEnv() []string {
 func gitOutput(parent context.Context, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, gitCommandTimeout)
 	defer cancel()
-	fullArgs := append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false"}, args...)
+	fullArgs := append([]string{
+		"--no-optional-locks",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "protocol.ext.allow=never",
+		"-c", "core.sshCommand=false",
+		"-c", "diff.external=",
+		"-c", "core.pager=cat",
+		"-c", "filter.lfs.smudge=",
+		"-c", "filter.lfs.clean=",
+		"-c", "filter.lfs.process=",
+	}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
 	cmd.Env = gitEnv()

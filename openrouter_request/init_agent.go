@@ -647,7 +647,7 @@ func LoadAgentSettings() (Settings, error) {
 }
 
 func loadAgentSettings() (Settings, error) {
-	settingsFiles := pearlConfigFiles("settings.json", true)
+	settingsFiles := pearlConfigFiles("settings.json", false)
 	for _, settingsPath := range settingsFiles {
 		settingsFile, err := os.Open(settingsPath)
 		if errors.Is(err, os.ErrNotExist) {

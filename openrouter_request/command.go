@@ -173,6 +173,13 @@ func commandEnvironment(environment, extra []string) []string {
 	return kept
 }
 
+// SafeCommandEnvironment filters environment down to Pearl's allowlisted
+// build/system variables plus any names opted in via allowed_command_env.
+func SafeCommandEnvironment(environment []string) []string {
+	policy, _ := loadCommandPolicy()
+	return commandEnvironment(environment, policy.AllowedEnv)
+}
+
 func executeWorkspaceCommand(ctx context.Context, executable string, args []string, directory string, extraEnvironment []string) (commandResult, error) {
 	command := exec.CommandContext(ctx, executable, args...)
 	command.Dir = directory

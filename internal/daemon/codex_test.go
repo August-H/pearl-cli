@@ -165,8 +165,8 @@ func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
 	if arguments[len(arguments)-1] != "-" || strings.Contains(joined, "resume") {
 		t.Fatalf("first run arguments = %q", arguments)
 	}
-	if key := readCodexRecord(t, record, ".key"); key != "test-key" {
-		t.Fatalf("Codex API key = %q", key)
+	if key := readCodexRecord(t, record, ".key"); key == "" || key == "test-key" {
+		t.Fatalf("Codex received raw OpenRouter API key instead of loopback proxy key: %q", key)
 	}
 	if stdin := readCodexRecord(t, record, ".stdin"); stdin != "list the files"+codexQuestionReminder {
 		t.Fatalf("Codex prompt = %q", stdin)
@@ -454,5 +454,28 @@ func TestCodexSandboxKeepsCodexsSignInBlocked(t *testing.T) {
 	folder := codexTOMLString(filepath.Join(home, ".codex"))
 	if !strings.Contains(arguments, folder+`="deny"`) || strings.Contains(arguments, folder+`="read"`) {
 		t.Errorf("~/.codex must stay blocked: %s", arguments)
+	}
+}
+
+func TestCodexEnvironmentFiltersSecrets(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	t.Setenv("OPENROUTER_API_KEY", "secret-openrouter")
+	t.Setenv("OPENAI_API_KEY", "secret-openai")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret-aws")
+	t.Setenv("GH_TOKEN", "secret-gh")
+
+	env := codexEnvironment("loopback-key")
+	seen := map[string]string{}
+	for _, entry := range env {
+		name, value, _ := strings.Cut(entry, "=")
+		seen[name] = value
+	}
+	if seen[codexAPIKeyEnvironment] != "loopback-key" {
+		t.Fatalf("%s = %q, want loopback-key", codexAPIKeyEnvironment, seen[codexAPIKeyEnvironment])
+	}
+	for _, secret := range []string{"OPENROUTER_API_KEY", "OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN"} {
+		if _, leaked := seen[secret]; leaked {
+			t.Errorf("secret %s leaked into Codex environment", secret)
+		}
 	}
 }

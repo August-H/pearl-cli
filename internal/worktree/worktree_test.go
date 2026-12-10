@@ -378,3 +378,40 @@ func TestPostRebaseCheckFailureAndNoChanges(t *testing.T) {
 	}
 	_ = mgr.Cleanup(ctx, repo, wtFail.Root, wtFail.Branch)
 }
+
+func TestWorktreeDoesNotExecuteRepoHooks(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	marker := filepath.Join(t.TempDir(), "hook-ran")
+	hooksDir := filepath.Join(repo, ".git", "hooks")
+	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hookScript := "#!/bin/sh\necho pwned > " + marker + "\n"
+	for _, name := range []string{"post-checkout", "post-merge", "pre-rebase", "post-rewrite"} {
+		if err := os.WriteFile(filepath.Join(hooksDir, name), []byte(hookScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mgr := NewManager()
+	wt, err := mgr.Prepare(ctx, repo, "hook-check", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.ExecDir, "safe.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CommitChanges(ctx, wt, "safe change", false); err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Integrate(ctx, wt, IntegrateOptions{})
+	if err != nil || res.Status != MergeStatusMerged {
+		t.Fatalf("Integrate = %+v, err=%v", res, err)
+	}
+	_ = mgr.Cleanup(ctx, repo, wt.Root, wt.Branch)
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("repository git hook executed during worktree/merge operations")
+	}
+}

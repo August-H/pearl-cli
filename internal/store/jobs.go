@@ -915,14 +915,17 @@ func (s *Store) RecoverRunningJobs(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer rows.Close()
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
 			return 0, err
 		}
 		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
 	if err := rows.Close(); err != nil {
 		return 0, err

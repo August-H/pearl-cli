@@ -26,6 +26,13 @@ var deniedHomePaths = []string{
 	"AppData/Roaming/Microsoft/Credentials", "AppData/Local/Google/Chrome",
 }
 
+// deniedWriteHomePaths hold user-installed executables on PATH (including Pearl
+// itself). Agents may still read and execute tools from these folders, but may
+// never write to them or receive an outside write grant covering them.
+var deniedWriteHomePaths = []string{
+	".local/bin", "bin", "go/bin", ".cargo/bin",
+}
+
 // DeniedRoots returns every path no agent may touch: the list above plus
 // Pearl's own config folder, which holds its API key, settings, and database.
 func DeniedRoots() []string {
@@ -45,10 +52,33 @@ func DeniedRoots() []string {
 	return roots
 }
 
+// DeniedWriteRoots returns every path no agent may write to: DeniedRoots plus
+// user executable directories on PATH.
+func DeniedWriteRoots() []string {
+	roots := DeniedRoots()
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, relative := range deniedWriteHomePaths {
+			roots = append(roots, canonicalOrClean(filepath.Join(home, filepath.FromSlash(relative))))
+		}
+	}
+	return roots
+}
+
 // Denied reports whether path is, or is inside, a denied root.
 func Denied(path string) bool {
 	path = canonicalOrClean(path)
 	for _, root := range DeniedRoots() {
+		if containsFold(root, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// WriteDenied reports whether path is, or is inside, a write-denied root.
+func WriteDenied(path string) bool {
+	path = canonicalOrClean(path)
+	for _, root := range DeniedWriteRoots() {
 		if containsFold(root, path) {
 			return true
 		}
@@ -70,12 +100,12 @@ func CheckJobDirectory(path string) error {
 			return errors.New("Pearl won't run jobs in your home folder or above it; choose a project folder")
 		}
 	}
-	for _, root := range DeniedRoots() {
+	for _, root := range DeniedWriteRoots() {
 		if containsFold(root, path) {
-			return fmt.Errorf("Pearl won't run jobs in %s because it is inside %s, which holds credentials or Pearl's own settings; choose a project folder", path, root)
+			return fmt.Errorf("Pearl won't run jobs in %s because it is inside %s, which holds credentials, executables, or Pearl's own settings; choose a project folder", path, root)
 		}
 		if containsFold(path, root) {
-			return fmt.Errorf("Pearl won't run jobs in %s because it contains %s, which holds credentials or Pearl's own settings; choose a project folder", path, root)
+			return fmt.Errorf("Pearl won't run jobs in %s because it contains %s, which holds credentials, executables, or Pearl's own settings; choose a project folder", path, root)
 		}
 	}
 	return nil
