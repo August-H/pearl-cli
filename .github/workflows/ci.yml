@@ -129,7 +129,7 @@ jobs:
           CGO_ENABLED: "1"
         run: |
           New-Item -ItemType Directory -Force -Path test-results | Out-Null
-          go test -race -count=1 -timeout 5m -coverprofile=test-results/coverage.out -json ./... > test-results/test-events.jsonl
+          go test -race -count 1 -timeout 5m -coverprofile test-results/coverage.out -json ./... > test-results/test-events.jsonl
           $status = $LASTEXITCODE
           go run ./testenv/ci_summary.go -events test-results/test-events.jsonl -cover test-results/coverage.out -title "Tests (${{ matrix.os }})"
           exit $status

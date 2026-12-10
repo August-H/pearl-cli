@@ -239,6 +239,7 @@ SELECT id, name FROM jobs WHERE TRIM(name) != '' ORDER BY created_at`)
 	if err != nil {
 		return fmt.Errorf("list stored job names: %w", err)
 	}
+	defer rows.Close()
 	type namedJob struct {
 		id   string
 		name string
@@ -247,13 +248,11 @@ SELECT id, name FROM jobs WHERE TRIM(name) != '' ORDER BY created_at`)
 	for rows.Next() {
 		var job namedJob
 		if err := rows.Scan(&job.id, &job.name); err != nil {
-			_ = rows.Close()
 			return fmt.Errorf("scan stored job name: %w", err)
 		}
 		jobs = append(jobs, job)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return fmt.Errorf("read stored job names: %w", err)
 	}
 	if err := rows.Close(); err != nil {
@@ -315,11 +314,11 @@ func (s *Store) migrateLegacyJobIDs(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list job IDs for migration: %w", err)
 	}
+	defer rows.Close()
 	var legacyIDs []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
 			return fmt.Errorf("scan job ID for migration: %w", err)
 		}
 		if isLegacyJobID(id) {
@@ -327,7 +326,6 @@ func (s *Store) migrateLegacyJobIDs(ctx context.Context) error {
 		}
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return fmt.Errorf("read job IDs for migration: %w", err)
 	}
 	if err := rows.Close(); err != nil {

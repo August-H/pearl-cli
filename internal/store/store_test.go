@@ -875,13 +875,11 @@ func TestClaimRunsSeparateWorkspacesSideBySideUpToSessionLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var jobs []Job
 	for range 3 {
 		job, err := state.CreateAutonomousJob(ctx, session.ID, "work", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		jobs = append(jobs, job)
 		// Isolated checkouts still obey the per-session concurrency ceiling.
 		if _, err := state.db.ExecContext(ctx, "UPDATE jobs SET workspace_root = ? WHERE id = ?", t.TempDir(), job.ID); err != nil {
 			t.Fatal(err)

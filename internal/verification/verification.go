@@ -137,8 +137,7 @@ func ParseCommand(command string) (program string, args []string, ok bool) {
 			word.Reset()
 		}
 	}
-	runes := []rune(strings.TrimSpace(command))
-	for _, r := range runes {
+	for _, r := range strings.TrimSpace(command) {
 		if escaped {
 			word.WriteRune(r)
 			escaped = false

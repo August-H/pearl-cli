@@ -53,8 +53,7 @@ func TestWorkerCapturesActualChangesOnEveryOutcome(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			job, err := state.CreateJob(context.Background(), "edit files", workspace)
-			if err != nil {
+			if _, err := state.CreateJob(context.Background(), "edit files", workspace); err != nil {
 				t.Fatal(err)
 			}
 			job, found, err := state.ClaimNextJob(context.Background())

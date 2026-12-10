@@ -33,7 +33,7 @@ func (c *Client) StartProxy(ctx context.Context) (*Proxy, error) {
 	p := &Proxy{listener: listener, Key: key}
 	p.server = &http.Server{ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) != 1 {
-			http.Error(w, "unauthorized", 401)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		if r.Method != "POST" || r.URL.Path != "/v1/responses" {
@@ -46,26 +46,26 @@ func (c *Client) StartProxy(ctx context.Context) (*Proxy, error) {
 		}
 		var payload map[string]any
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&payload); err != nil {
-			http.Error(w, "invalid Responses request", 400)
+			http.Error(w, "invalid Responses request", http.StatusBadRequest)
 			return
 		}
 		if err := PrepareRequest(payload); err != nil {
-			http.Error(w, err.Error(), 400)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		token, err := c.AccessToken(r.Context())
 		if err != nil {
-			http.Error(w, err.Error(), 401)
+			http.Error(w, err.Error(), http.StatusUnauthorized)
 			return
 		}
 		body, err := json.Marshal(payload)
 		if err != nil {
-			http.Error(w, "invalid request", 400)
+			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
 		req, err := http.NewRequestWithContext(r.Context(), "POST", c.BaseURL()+"/responses", bytes.NewReader(body))
 		if err != nil {
-			http.Error(w, "invalid upstream request", 500)
+			http.Error(w, "invalid upstream request", http.StatusInternalServerError)
 			return
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -76,7 +76,7 @@ func (c *Client) StartProxy(ctx context.Context) (*Proxy, error) {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		resp, err := client.Do(req)
 		if err != nil {
-			http.Error(w, "ChatGPT request failed", 502)
+			http.Error(w, "ChatGPT request failed", http.StatusBadGateway)
 			return
 		}
 		defer resp.Body.Close()

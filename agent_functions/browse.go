@@ -29,7 +29,7 @@ type SearchPage struct {
 	Truncated  bool          `json:"truncated"`
 }
 
-var browseDone = errors.New("page complete")
+var errBrowseDone = errors.New("page complete")
 
 // ignoredPath reports whether a walked entry is skipped. rel is the slash
 // path relative to the directory being listed.
@@ -108,7 +108,7 @@ func walkProject(ctx context.Context, root *os.Root, start string, visit func(st
 		}
 		return visit(name, rel, entry)
 	})
-	if errors.Is(err, browseDone) {
+	if errors.Is(err, errBrowseDone) {
 		return nil
 	}
 	return err
@@ -156,7 +156,7 @@ func ListFilesIn(ctx context.Context, root *os.Root, start string, offset, limit
 		}
 		if len(page.Files) == limit {
 			page.Truncated, page.NextOffset = true, offset+limit
-			return browseDone
+			return errBrowseDone
 		}
 		page.Files = append(page.Files, rel)
 		return nil
@@ -218,7 +218,7 @@ func SearchFilesIn(ctx context.Context, root *os.Root, start, query string, offs
 			}
 			if len(page.Matches) == limit {
 				page.Truncated, page.NextOffset = true, offset+limit
-				return browseDone
+				return errBrowseDone
 			}
 			if len(text) > 500 {
 				text = text[:500] + "…"

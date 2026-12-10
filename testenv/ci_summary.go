@@ -14,11 +14,12 @@ import (
 )
 
 type testEvent struct {
-	Action  string  `json:"Action"`
-	Package string  `json:"Package"`
-	Test    string  `json:"Test"`
-	Elapsed float64 `json:"Elapsed"`
-	Output  string  `json:"Output"`
+	Action     string  `json:"Action"`
+	Package    string  `json:"Package"`
+	ImportPath string  `json:"ImportPath"`
+	Test       string  `json:"Test"`
+	Elapsed    float64 `json:"Elapsed"`
+	Output     string  `json:"Output"`
 }
 
 type pkgStats struct {
@@ -55,6 +56,7 @@ func main() {
 
 	pkgs := map[string]*pkgStats{}
 	testOutput := map[string]*strings.Builder{}
+	buildOutput := map[string]*strings.Builder{}
 	var failures []testFailure
 
 	scanner := bufio.NewScanner(eventsFile)
@@ -63,6 +65,30 @@ func main() {
 		line := strings.TrimPrefix(scanner.Text(), "\uFEFF")
 		var ev testEvent
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if ev.Action == "build-output" && ev.ImportPath != "" {
+			buf, exists := buildOutput[ev.ImportPath]
+			if !exists {
+				buf = &strings.Builder{}
+				buildOutput[ev.ImportPath] = buf
+			}
+			if buf.Len() < 8192 {
+				buf.WriteString(ev.Output)
+			}
+			continue
+		}
+		if ev.Action == "build-fail" && ev.ImportPath != "" {
+			var out string
+			if buf, exists := buildOutput[ev.ImportPath]; exists {
+				out = strings.TrimSpace(buf.String())
+				delete(buildOutput, ev.ImportPath)
+			}
+			failures = append(failures, testFailure{
+				Package: ev.ImportPath,
+				Test:    "[build failed]",
+				Output:  out,
+			})
 			continue
 		}
 		if ev.Package == "" {
@@ -76,15 +102,13 @@ func main() {
 		key := ev.Package + "::" + ev.Test
 		switch ev.Action {
 		case "output":
-			if ev.Test != "" {
-				buf, exists := testOutput[key]
-				if !exists {
-					buf = &strings.Builder{}
-					testOutput[key] = buf
-				}
-				if buf.Len() < 8192 {
-					buf.WriteString(ev.Output)
-				}
+			buf, exists := testOutput[key]
+			if !exists {
+				buf = &strings.Builder{}
+				testOutput[key] = buf
+			}
+			if buf.Len() < 8192 {
+				buf.WriteString(ev.Output)
 			}
 		case "pass":
 			if ev.Test != "" {
@@ -93,6 +117,7 @@ func main() {
 			} else {
 				stat.Status = "pass"
 				stat.Elapsed = ev.Elapsed
+				delete(testOutput, key)
 			}
 		case "fail":
 			if ev.Test != "" {
@@ -110,6 +135,20 @@ func main() {
 			} else {
 				stat.Status = "fail"
 				stat.Elapsed = ev.Elapsed
+				if stat.Failed == 0 {
+					var out string
+					if buf, exists := testOutput[key]; exists {
+						out = strings.TrimSpace(buf.String())
+					}
+					if out != "" {
+						failures = append(failures, testFailure{
+							Package: ev.Package,
+							Test:    "[package failed]",
+							Output:  out,
+						})
+					}
+				}
+				delete(testOutput, key)
 			}
 		case "skip":
 			if ev.Test != "" {

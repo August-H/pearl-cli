@@ -387,36 +387,35 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 	// Check every eligible candidate: a blocked workspace must not hold up jobs
 	// in other checkouts. Jobs with isolated Git worktrees run in their own
 	// directories and do not contend for the shared workspace lock.
-	rows, err := transaction.QueryContext(ctx, "SELECT workspace_root FROM jobs WHERE status = ? AND use_worktree = 0", JobRunning)
+	occupiedRows, err := transaction.QueryContext(ctx, "SELECT workspace_root FROM jobs WHERE status = ? AND use_worktree = 0", JobRunning)
 	if err != nil {
 		return Job{}, false, err
 	}
+	defer occupiedRows.Close()
 	var occupied []string
-	for rows.Next() {
+	for occupiedRows.Next() {
 		var root string
-		if err := rows.Scan(&root); err != nil {
-			rows.Close()
+		if err := occupiedRows.Scan(&root); err != nil {
 			return Job{}, false, err
 		}
 		occupied = append(occupied, workspacepath.CanonicalPath(root))
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	if err := occupiedRows.Err(); err != nil {
 		return Job{}, false, err
 	}
-	rows.Close()
-	rows, err = transaction.QueryContext(ctx,
+	occupiedRows.Close()
+	candidateRows, err := transaction.QueryContext(ctx,
 		"SELECT "+jobColumns+" FROM jobs WHERE archived_at IS NULL AND status = ? AND "+jobHasARunSlot+" ORDER BY created_at, id",
 		JobQueued, JobRunning, JobRunning)
 	if err != nil {
 		return Job{}, false, err
 	}
+	defer candidateRows.Close()
 	var job Job
 	found := false
-	for rows.Next() {
-		candidate, err := scanJob(rows)
+	for candidateRows.Next() {
+		candidate, err := scanJob(candidateRows)
 		if err != nil {
-			rows.Close()
 			return Job{}, false, err
 		}
 		blocked := false
@@ -433,11 +432,10 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 			break
 		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	if err := candidateRows.Err(); err != nil {
 		return Job{}, false, err
 	}
-	rows.Close()
+	candidateRows.Close()
 	if !found {
 		return Job{}, false, nil
 	}
