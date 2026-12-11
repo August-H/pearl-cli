@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-type openRouterErrorPayload struct {
+type agentErrorPayload struct {
 	Error struct {
 		Message  string `json:"message"`
 		Code     any    `json:"code"`
@@ -20,7 +20,7 @@ type openRouterErrorPayload struct {
 }
 
 func formatAgentError(data string) string {
-	var payload openRouterErrorPayload
+	var payload agentErrorPayload
 	if err := json.Unmarshal([]byte(data), &payload); err != nil ||
 		strings.TrimSpace(payload.Error.Message) == "" {
 		return data

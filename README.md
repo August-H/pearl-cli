@@ -1,6 +1,6 @@
 # Pearl CLI
 
-Pearl is a background agent task manager for the terminal. Queue coding jobs, close your terminal, and come back to saved transcripts, file diffs, and test results. Supports ChatGPT (Codex), Claude Code, Antigravity (Gemini), and OpenRouter.
+Pearl is a background agent task manager for the terminal. Queue coding jobs, close your terminal, and come back to saved transcripts, file diffs, and test results. Supports ChatGPT (Codex), Claude Code, and Antigravity (Gemini).
 
 ## Install
 
@@ -24,11 +24,10 @@ make install
 
 ## Quick start
 
-Sign in to a provider (or configure OpenRouter) and pick a model:
+Sign in to a provider and pick a model:
 
 ```bash
 pearl auth login chatgpt       # or: claude, antigravity
-pearl configure                # OpenRouter API key
 pearl model                    # pick a model across signed-in accounts
 ```
 
@@ -62,7 +61,6 @@ The model you pick in `pearl model` selects both the provider and its harness:
 | Claude | `pearl auth login claude` | Installed `claude` CLI (`PEARL_CLAUDE_PATH`) |
 | GPT | `pearl auth login chatgpt` | Installed `codex` CLI (`PEARL_CODEX_PATH`) |
 | Gemini | `pearl auth login antigravity` | Installed `agy_acp_server` (`PEARL_ANTIGRAVITY_PATH`) |
-| OpenRouter | `pearl configure` | Pearl's built-in agent loop |
 
 Pearl does not bundle external CLIs—install Codex, Claude Code, or Antigravity yourself if you use those models. Check live plan limits with `pearl usage` or `pearl accounts`.
 
@@ -98,7 +96,7 @@ pearl skills [list|path]               # manage reusable Markdown skill files
 # Auth, models, and usage
 pearl auth login|logout|status [chatgpt|claude|antigravity]
 pearl auth accounts | pearl auth use <n>
-pearl model [--list | --set <id> | --free]
+pearl model [--list | --set <id>]
 pearl usage [chatgpt|claude|antigravity]
 pearl accounts
 

@@ -342,7 +342,7 @@ func TestAPIRejectsInvalidRequestsWithoutMutatingJobs(t *testing.T) {
 
 func TestCommandExecutionTracksTestsAndInvalidatesAfterCodeEdits(t *testing.T) {
 	f := newFixture(t)
-	f.writeSettings(`{"provider":"openrouter","model":"fixture/model","harness":"pearl","max_depth":16,"max_job_seconds":60,"allowed_commands":["go"],"allow_unsandboxed_commands":true}`)
+	f.writeSettings(`{"provider":"chatgpt","chatgpt_model":"fixture/model","harness":"pearl","max_depth":16,"max_job_seconds":60,"allowed_commands":["go"],"allow_unsandboxed_commands":true}`)
 	t.Setenv("AWS_ACCESS_KEY_ID", "credential-canary")
 	for path, content := range map[string]string{
 		"go.mod":      "module example.test/fixture\n\ngo 1.26\n",
@@ -401,8 +401,8 @@ func TestAutonomousSessionCreatesJobReviewsReportAndFinishes(t *testing.T) {
 	f.start()
 	body, _ := json.Marshal(map[string]any{
 		"goal": "inspect the fixture", "workspace_root": f.workspace,
-		"orchestrator":   map[string]string{"provider": "openrouter", "id": "fixture/model"},
-		"allowed_models": []any{map[string]string{"provider": "openrouter", "id": "fixture/model"}},
+		"orchestrator":   map[string]string{"provider": "chatgpt", "id": "fixture/model"},
+		"allowed_models": []any{map[string]string{"provider": "chatgpt", "id": "fixture/model"}},
 		"max_subagents":  1, "max_jobs": 2,
 	})
 	status, response := f.api("POST", "/v1/autonomous", string(body))
@@ -442,7 +442,7 @@ func TestUsageCapsStopDispatchAndSurviveRestart(t *testing.T) {
 	} {
 		t.Run(limit.name, func(t *testing.T) {
 			f := newFixture(t)
-			f.writeSettings(`{"provider":"openrouter","model":"fixture/model","harness":"pearl",` + limit.settings + `}`)
+			f.writeSettings(`{"provider":"chatgpt","chatgpt_model":"fixture/model","harness":"pearl",` + limit.settings + `}`)
 			f.script(func(completionRequest) completion { return completion{text: "budget spent", tokens: 10, cost: 0.5} })
 			f.start()
 			f.ok("job", "spend the budget", "-n", "budget")

@@ -87,7 +87,7 @@ func (c *Client) CheckConnection(ctx context.Context, accountID string) error {
 func ResponseError(status int, code string) error {
 	switch code {
 	case "subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable":
-		return errors.New("ChatGPT plan usage is unavailable or its limit was reached. Manage usage at " + UsageURL + " or switch with `pearl provider openrouter`")
+		return errors.New("ChatGPT plan usage is unavailable or its limit was reached. Manage usage at " + UsageURL + " or switch models with `pearl model`")
 	}
 	switch status {
 	case 401:

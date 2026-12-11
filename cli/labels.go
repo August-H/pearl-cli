@@ -7,21 +7,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 // billingLabel names how a run is paid for. Jobs store the plain value.
 func billingLabel(provider string) string {
 	switch provider {
-	case openrouter_request.ProviderChatGPT:
+	case agent.ProviderChatGPT:
 		return "ChatGPT subscription"
-	case openrouter_request.ProviderClaude:
+	case agent.ProviderClaude:
 		return "Claude subscription"
-	case openrouter_request.ProviderAntigravity:
+	case agent.ProviderAntigravity:
 		return "Gemini subscription"
-	case openrouter_request.ProviderOpenRouter, daemon.BillingAPI:
+	case daemon.BillingAPI:
 		return "API"
 	}
 	return provider
@@ -60,8 +60,8 @@ var (
 )
 
 // readableModelID covers full IDs that aren't in the saved list, such as the
-// version a job reports it ran on. Anything else, like an OpenRouter ID or an alias
-// with no known version, stays as it is.
+// version a job reports it ran on. Anything else, like an alias with no known
+// version, stays as it is.
 func readableModelID(id string) string {
 	if match := claudeModelID.FindStringSubmatch(id); match != nil {
 		version := match[2]

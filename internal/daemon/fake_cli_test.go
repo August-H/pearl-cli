@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,10 +32,9 @@ type fakeCLISpec struct {
 	StderrLines []string `json:"stderr_lines,omitempty"`
 
 	// codex / codex_app_server
-	EventsFile         string              `json:"events_file,omitempty"`
-	PostProxyResponses bool                `json:"post_proxy_responses,omitempty"`
-	RequireArg1        string              `json:"require_arg1,omitempty"`
-	MethodResponses    map[string][]string `json:"method_responses,omitempty"`
+	EventsFile      string              `json:"events_file,omitempty"`
+	RequireArg1     string              `json:"require_arg1,omitempty"`
+	MethodResponses map[string][]string `json:"method_responses,omitempty"`
 
 	// acp (antigravity)
 	ACPAuthMethods      bool              `json:"acp_auth_methods,omitempty"`
@@ -218,38 +216,6 @@ func runFakeCodex(spec fakeCLISpec) {
 		_ = os.WriteFile(spec.RecordPrefix+".stdin", stdinData, 0o600)
 	} else {
 		_, _ = io.Copy(io.Discard, os.Stdin)
-	}
-
-	if spec.PostProxyResponses {
-		var baseURL string
-		const prefix = `model_providers.openrouter.base_url="`
-		for _, arg := range os.Args[1:] {
-			if rest, ok := strings.CutPrefix(arg, prefix); ok && strings.HasSuffix(rest, `"`) {
-				baseURL = strings.TrimSuffix(rest, `"`)
-				break
-			}
-		}
-		if baseURL == "" {
-			fmt.Fprintln(os.Stderr, "missing openrouter base_url argument")
-			os.Exit(3)
-		}
-		req, err := http.NewRequest(http.MethodPost, baseURL+"/responses", strings.NewReader(`{}`))
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(3)
-		}
-		req.Header.Set("Authorization", "Bearer "+os.Getenv(codexAPIKeyEnvironment))
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(3)
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			fmt.Fprintf(os.Stderr, "proxy returned %s\n", resp.Status)
-			os.Exit(3)
-		}
 	}
 
 	if spec.EventsFile != "" {

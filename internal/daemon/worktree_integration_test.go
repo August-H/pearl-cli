@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/worktree"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 func initDaemonGitRepo(t *testing.T) string {
@@ -44,10 +44,10 @@ func startAutonomousInDir(
 	maxSubagents int,
 	script *scriptedOrchestrator,
 	child *childRunner,
-	mergeCheck func(ctx context.Context, job store.Job, execDir string, rebased bool, events openrouter_request.EventSink) (string, string, error),
+	mergeCheck func(ctx context.Context, job store.Job, execDir string, rebased bool, events agent.EventSink) (string, string, error),
 ) autonomousFixture {
 	t.Helper()
-	writeCodexTestConfig(t, `{"provider":"openrouter","model":"m","max_concurrency":4}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m","max_concurrency":4}`)
 	state, err := store.Open(filepath.Join(t.TempDir(), "pearl.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +254,7 @@ func TestDaemonWorktreePostRebaseCheckFailureAutoFixAndRequeue(t *testing.T) {
 	}
 
 	checkCalls := 0
-	mergeCheck := func(_ context.Context, _ store.Job, execDir string, _ bool, _ openrouter_request.EventSink) (string, string, error) {
+	mergeCheck := func(_ context.Context, _ store.Job, execDir string, _ bool, _ agent.EventSink) (string, string, error) {
 		checkCalls++
 		data, _ := os.ReadFile(filepath.Join(execDir, "feature.txt"))
 		if strings.TrimSpace(string(data)) != "fixed" {

@@ -51,15 +51,6 @@ type dashboardCommandSuggestion struct {
 	description string
 }
 
-type dashboardConfigureStep string
-
-const (
-	dashboardConfigureInactive    dashboardConfigureStep = ""
-	dashboardConfigureAPIKey      dashboardConfigureStep = "api_key"
-	dashboardConfigureModel       dashboardConfigureStep = "model"
-	dashboardConfigureCustomModel dashboardConfigureStep = "custom_model"
-)
-
 type dashboardCommandView struct {
 	inputCursor   *int
 	mouseScroll   bool
@@ -67,7 +58,6 @@ type dashboardCommandView struct {
 	output        string
 	running       bool
 	exitCode      int
-	configureStep dashboardConfigureStep
 	recalling     bool
 	model         string
 	harness       string
@@ -171,10 +161,8 @@ func (writer dashboardCommandWriter) Write(value []byte) (int, error) {
 var dashboardCommandOptions = []dashboardCommandSuggestion{
 	{usage: "run <job-id>", completion: "run ", description: "Run or retry a job"},
 	{usage: "run --detach <job-id>", completion: "run --detach ", description: "Run without attaching"},
-	{usage: "configure", completion: "configure", description: "Set the API key and model"},
 	{usage: "model", completion: "model", description: "Browse and set the model"},
 	{usage: "model --list", completion: "model --list", description: "List available models"},
-	{usage: "model --free", completion: "model --free", description: "Use the Free Tier"},
 	{usage: "jobs", completion: "jobs", description: "List the job board"},
 	{usage: "jobs view <job-id>", completion: "jobs view ", description: "Show job details and transcript"},
 	{usage: "archive", completion: "archive", description: "List archived jobs"},
@@ -219,22 +207,13 @@ var dashboardCommandOptions = []dashboardCommandSuggestion{
 	{usage: "auth logout", completion: "auth logout", description: "Sign out of ChatGPT"},
 	{usage: "auth logout claude", completion: "auth logout claude", description: "Sign out of Claude Code"},
 	{usage: "auth logout antigravity", completion: "auth logout antigravity", description: "Remove Pearl's Antigravity sign-in"},
-	{usage: "provider chatgpt", completion: "provider chatgpt", description: "Use your ChatGPT plan"},
-	{usage: "provider openrouter", completion: "provider openrouter", description: "Use OpenRouter"},
 	{usage: "help", completion: "help", description: "Show command help"},
 	{usage: "exit", completion: "exit", description: "Close the dashboard"},
 }
 
-var dashboardConfigureModelOptions = []dashboardCommandSuggestion{
-	{usage: "free", completion: "free", description: "Use openrouter/free"},
-	{usage: "custom", completion: "custom", description: "Enter a model ID"},
-}
-
 var dashboardCommandDescriptions = map[string]string{
 	"auth":       "Sign in and manage your accounts",
-	"provider":   "Choose ChatGPT or OpenRouter",
 	"run":        "Run or retry a job",
-	"configure":  "Set the API key and model",
 	"model":      "Browse and set the model",
 	"usage":      "Show your plan's usage limits",
 	"accounts":   "Show every signed-in account and its limits",
@@ -330,7 +309,6 @@ func dashboardLoop(
 	currentHarness := daemon.DefaultHarness()
 	currentBillingProvider := currentProvider()
 	commandView := dashboardCommandView{}
-	configureAPIKey := ""
 	var commandCancel context.CancelFunc
 	var commandWait sync.WaitGroup
 	jobsView := dashboardJobsView{}
@@ -587,29 +565,6 @@ func dashboardLoop(
 		inputLock.Unlock()
 		fmt.Fprint(output, frameRenderer.render(frame, width, height))
 	}
-	finishDashboardConfigure := func(apiKey, model string) {
-		inputLock.Lock()
-		configureAPIKey = ""
-		commandInput.set("")
-		selectedSuggestion = 0
-		commandView = dashboardCommandView{command: "configure", running: true}
-		inputLock.Unlock()
-		draw(false)
-
-		_, configureErr := saveOpenRouterConfiguration(apiKey, model)
-		commandOutput := "Configuration saved.\nModel: " + strings.TrimSpace(model) + "\n"
-		exitCode := 0
-		if configureErr != nil {
-			commandOutput = "Configure: " + configureErr.Error() + "\n"
-			exitCode = 1
-		}
-		inputLock.Lock()
-		commandView.running = false
-		commandView.exitCode = exitCode
-		commandView.output = commandOutput
-		inputLock.Unlock()
-		draw(true)
-	}
 	draw(true)
 	subscriptions := newSubscriptionMonitor(sessionContext, checkSubscriptions)
 	defer subscriptions.close()
@@ -794,7 +749,6 @@ func dashboardLoop(
 			case commandInput.move(action, max(1, readWidth()-7)):
 			case bodyScroll.apply(action):
 			case (action == "previous" || action == "next") &&
-				commandView.configureStep == dashboardConfigureInactive &&
 				(history.browsing || commandInput.text == ""):
 				recall := history.next
 				if action == "previous" {
@@ -809,9 +763,8 @@ func dashboardLoop(
 				if action == "previous" {
 					direction = -1
 				}
-				selectedSuggestion = dashboardMoveSuggestionForStepWithJobs(
-					commandInput.text, commandView.configureStep,
-					selectedSuggestion, direction, suggestionJobs,
+				selectedSuggestion = dashboardMoveSuggestionWithJobs(
+					commandInput.text, selectedSuggestion, direction, suggestionJobs,
 				)
 			}
 			inputLock.Unlock()
@@ -825,7 +778,7 @@ func dashboardLoop(
 		if character == '\r' {
 			inputLock.Lock()
 			composing := responseView == nil && autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
-				!jobsView.open && commandView.configureStep == dashboardConfigureInactive
+				!jobsView.open
 			continued := false
 			if composing {
 				if prefix, ok := composerContinueLine(commandInput.text[:commandInput.cursor]); ok {
@@ -858,7 +811,7 @@ func dashboardLoop(
 				continue
 			}
 			composing := responseView == nil && autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
-				!jobsView.open && commandView.configureStep == dashboardConfigureInactive
+				!jobsView.open
 			if composing && len(commandInput.text) < dashboardDraftLimit {
 				commandInput.insert("\n")
 				selectedSuggestion = 0
@@ -1232,10 +1185,6 @@ func dashboardLoop(
 		history.browsing = false
 		switch character {
 		case 5:
-			if commandView.configureStep != dashboardConfigureInactive {
-				inputLock.Unlock()
-				continue
-			}
 			original := commandInput.text
 			editorOpen = true
 			inputLock.Unlock()
@@ -1267,24 +1216,7 @@ func dashboardLoop(
 			draw(false)
 			continue
 		case escapeKey:
-			if commandView.configureStep != dashboardConfigureInactive {
-				configureAPIKey = ""
-				commandInput.set("")
-				selectedSuggestion = 0
-				commandView = dashboardCommandView{}
-				notice = "Configuration canceled."
-			}
 		case 3:
-			if commandView.configureStep != dashboardConfigureInactive {
-				configureAPIKey = ""
-				commandInput.set("")
-				selectedSuggestion = 0
-				commandView = dashboardCommandView{}
-				notice = "Configuration canceled."
-				inputLock.Unlock()
-				draw(false)
-				continue
-			}
 			if commandView.running {
 				cancel := commandCancel
 				if cancel != nil {
@@ -1318,80 +1250,14 @@ func dashboardLoop(
 			commandInput.backspace()
 			selectedSuggestion = 0
 		case '\t':
-			commandInput.set(dashboardFillSuggestionForStepWithJobs(
-				commandInput.text, commandView.configureStep, selectedSuggestion, suggestionJobs,
+			commandInput.set(dashboardFillSuggestionWithJobs(
+				commandInput.text, selectedSuggestion, suggestionJobs,
 			))
 			selectedSuggestion = 0
 		case 21:
 			commandInput.set("")
 			selectedSuggestion = 0
 		case '\r', '\n':
-			if commandView.configureStep != dashboardConfigureInactive {
-				switch commandView.configureStep {
-				case dashboardConfigureAPIKey:
-					apiKey := strings.TrimSpace(commandInput.text)
-					if apiKey == "" {
-						notice = "API key cannot be empty."
-						inputLock.Unlock()
-						draw(false)
-						continue
-					}
-					configureAPIKey = apiKey
-					commandInput.set("")
-					selectedSuggestion = 0
-					commandView.configureStep = dashboardConfigureModel
-					inputLock.Unlock()
-					draw(false)
-					continue
-				case dashboardConfigureModel:
-					choice := strings.ToLower(strings.TrimSpace(commandInput.text))
-					if choice == "" {
-						options := dashboardComposerSuggestions(
-							commandInput.text, commandView.configureStep,
-						)
-						if len(options) > 0 {
-							selectedSuggestion %= len(options)
-							if selectedSuggestion < 0 {
-								selectedSuggestion += len(options)
-							}
-							choice = options[selectedSuggestion].completion
-						}
-					}
-					switch choice {
-					case "1", "free":
-						apiKey := configureAPIKey
-						inputLock.Unlock()
-						finishDashboardConfigure(apiKey, "openrouter/free")
-						continue
-					case "2", "custom":
-						commandInput.set("")
-						selectedSuggestion = 0
-						commandView.configureStep = dashboardConfigureCustomModel
-						inputLock.Unlock()
-						draw(false)
-						continue
-					default:
-						notice = "Choose free or custom."
-						commandInput.set("")
-						selectedSuggestion = 0
-						inputLock.Unlock()
-						draw(false)
-						continue
-					}
-				case dashboardConfigureCustomModel:
-					model := strings.TrimSpace(commandInput.text)
-					if model == "" {
-						notice = "Model ID cannot be empty."
-						inputLock.Unlock()
-						draw(false)
-						continue
-					}
-					apiKey := configureAPIKey
-					inputLock.Unlock()
-					finishDashboardConfigure(apiKey, model)
-					continue
-				}
-			}
 			history.add(commandInput.text)
 			if commandView.running {
 				notice = "Wait for the running command or press Ctrl-C to cancel it."
@@ -1566,20 +1432,6 @@ func dashboardLoop(
 					commandInput.set("")
 					selectedSuggestion = 0
 				}
-			case "configure":
-				if len(parsed) != 1 {
-					notice = "Usage: configure"
-					break
-				}
-				commandInput.set("")
-				configureAPIKey = ""
-				selectedSuggestion = 0
-				commandView = dashboardCommandView{
-					configureStep: dashboardConfigureAPIKey,
-				}
-				inputLock.Unlock()
-				draw(true)
-				continue
 			case "model":
 				if interactive, refresh := dashboardModelPickerCommand(parsed[1:]); interactive {
 					commandContext, cancel := context.WithCancel(sessionContext)
@@ -2279,28 +2131,15 @@ func dashboardCommandItemSuggestions(
 }
 
 func dashboardMoveSuggestion(value string, selected, direction int) int {
-	return dashboardMoveSuggestionForStep(
-		value, dashboardConfigureInactive, selected, direction,
-	)
+	return dashboardMoveSuggestionWithJobs(value, selected, direction, nil)
 }
 
-func dashboardMoveSuggestionForStep(
+func dashboardMoveSuggestionWithJobs(
 	value string,
-	configureStep dashboardConfigureStep,
-	selected, direction int,
-) int {
-	return dashboardMoveSuggestionForStepWithJobs(
-		value, configureStep, selected, direction, nil,
-	)
-}
-
-func dashboardMoveSuggestionForStepWithJobs(
-	value string,
-	configureStep dashboardConfigureStep,
 	selected, direction int,
 	jobs []store.Job,
 ) int {
-	count := len(dashboardComposerSuggestionsWithJobs(value, configureStep, jobs))
+	count := len(dashboardCommandSuggestionsWithJobs(value, jobs))
 	if count == 0 {
 		return 0
 	}
@@ -2312,24 +2151,15 @@ func dashboardMoveSuggestionForStepWithJobs(
 }
 
 func dashboardFillSuggestion(value string, selected int) string {
-	return dashboardFillSuggestionForStep(value, dashboardConfigureInactive, selected)
+	return dashboardFillSuggestionWithJobs(value, selected, nil)
 }
 
-func dashboardFillSuggestionForStep(
+func dashboardFillSuggestionWithJobs(
 	value string,
-	configureStep dashboardConfigureStep,
-	selected int,
-) string {
-	return dashboardFillSuggestionForStepWithJobs(value, configureStep, selected, nil)
-}
-
-func dashboardFillSuggestionForStepWithJobs(
-	value string,
-	configureStep dashboardConfigureStep,
 	selected int,
 	jobs []store.Job,
 ) string {
-	suggestions := dashboardComposerSuggestionsWithJobs(value, configureStep, jobs)
+	suggestions := dashboardCommandSuggestionsWithJobs(value, jobs)
 	if len(suggestions) == 0 {
 		return value
 	}
@@ -2338,16 +2168,14 @@ func dashboardFillSuggestionForStepWithJobs(
 		selected += len(suggestions)
 	}
 	completion := suggestions[selected].completion
-	if configureStep == dashboardConfigureInactive {
-		if prefix, rest, stripped := dashboardPearlPrefix(value); stripped {
-			if strings.TrimSpace(rest) == "" {
-				return prefix + completion
-			}
-			if !strings.HasPrefix(strings.ToLower(completion), strings.ToLower(rest)) {
-				return value
-			}
+	if prefix, rest, stripped := dashboardPearlPrefix(value); stripped {
+		if strings.TrimSpace(rest) == "" {
 			return prefix + completion
 		}
+		if !strings.HasPrefix(strings.ToLower(completion), strings.ToLower(rest)) {
+			return value
+		}
+		return prefix + completion
 	}
 	if strings.TrimSpace(value) == "" {
 		return completion
@@ -2384,40 +2212,6 @@ func dashboardPearlPrefix(value string) (prefix, rest string, stripped bool) {
 	}
 	rest = strings.TrimLeftFunc(afterPearl, unicode.IsSpace)
 	return value[:len(value)-len(rest)], rest, true
-}
-
-func dashboardComposerSuggestions(
-	value string,
-	configureStep dashboardConfigureStep,
-) []dashboardCommandSuggestion {
-	if configureStep == dashboardConfigureInactive {
-		return dashboardCommandSuggestions(value)
-	}
-	return dashboardComposerSuggestionsWithJobs(value, configureStep, nil)
-}
-
-func dashboardComposerSuggestionsWithJobs(
-	value string,
-	configureStep dashboardConfigureStep,
-	jobs []store.Job,
-) []dashboardCommandSuggestion {
-	if configureStep != dashboardConfigureModel {
-		if configureStep != dashboardConfigureInactive {
-			return nil
-		}
-		return dashboardCommandSuggestionsWithJobs(value, jobs)
-	}
-	query := strings.ToLower(strings.TrimSpace(value))
-	var matches []dashboardCommandSuggestion
-	for _, option := range dashboardConfigureModelOptions {
-		if query == "" || strings.HasPrefix(option.usage, query) {
-			matches = append(matches, option)
-		}
-	}
-	if len(matches) == 0 {
-		return dashboardConfigureModelOptions
-	}
-	return matches
 }
 
 func parseDashboardCommand(value string) ([]string, error) {
@@ -2681,7 +2475,7 @@ func renderDashboardParts(
 	fmt.Fprintln(&frame)
 	return frame.String(), subscriptionWarningLines(commandView.subscriptions, width, color) + renderDashboardComposerAtCursor(
 		commandView.inputCursor, commandView.mouseScroll, jobs, commandText, notice, width, color, selectedSuggestion, commandView.running,
-		commandView.configureStep, commandView.recalling, commandView.model, commandView.harness,
+		commandView.recalling, commandView.model, commandView.harness,
 		running, queued, waiting, loadErr == nil, commandView.provider,
 	)
 }
@@ -2887,7 +2681,6 @@ func renderDashboardComposer(
 	color bool,
 	selectedSuggestion int,
 	commandRunning bool,
-	configureStep dashboardConfigureStep,
 	recalling bool,
 	model, harness string,
 	running, queued, waiting int,
@@ -2895,7 +2688,7 @@ func renderDashboardComposer(
 	providers ...string,
 ) string {
 	return renderDashboardComposerAtCursor(nil, false, jobs, commandText, notice, width, color,
-		selectedSuggestion, commandRunning, configureStep, recalling, model, harness,
+		selectedSuggestion, commandRunning, recalling, model, harness,
 		running, queued, waiting, daemonActive, providers...)
 }
 
@@ -2908,7 +2701,6 @@ func renderDashboardComposerAtCursor(
 	color bool,
 	selectedSuggestion int,
 	commandRunning bool,
-	configureStep dashboardConfigureStep,
 	recalling bool,
 	model, harness string,
 	running, queued, waiting int,
@@ -2917,9 +2709,6 @@ func renderDashboardComposerAtCursor(
 ) string {
 	var composer bytes.Buffer
 	displayText := commandText
-	if configureStep == dashboardConfigureAPIKey && displayText != "" {
-		displayText = strings.Repeat("•", len([]rune(displayText)))
-	}
 	if notice != "" {
 		fmt.Fprintln(&composer, dashboardPaint(
 			color, ansiRed, dashboardTruncate(notice, width),
@@ -2944,25 +2733,13 @@ func renderDashboardComposerAtCursor(
 	plainContent := indicator
 	styledContent := dashboardPaint(color, ansiCyan, indicator)
 	if commandText == "" {
-		placeholder := "Type a Pearl command"
-		switch configureStep {
-		case dashboardConfigureAPIKey:
-			placeholder = "OpenRouter API key"
-		case dashboardConfigureModel:
-			placeholder = "Choose free or custom"
-		case dashboardConfigureCustomModel:
-			placeholder = "OpenRouter model ID"
-		}
-		placeholder = dashboardTruncate(placeholder, max(0, innerWidth-2))
+		placeholder := dashboardTruncate("Type a Pearl command", max(0, innerWidth-2))
 		plainContent += placeholder
 		styledContent += dashboardPaint(color, ansiDim, placeholder)
 	} else {
 		cursor := len(displayText)
 		if inputCursor != nil {
 			cursor = *inputCursor
-			if configureStep == dashboardConfigureAPIKey {
-				cursor = len(strings.Repeat("•", len([]rune(commandText[:cursor]))))
-			}
 		}
 		rows := composerRowsAtCursor(displayText, cursor, max(1, innerWidth-3), 6)
 		for index, row := range rows {
@@ -2981,7 +2758,7 @@ func renderDashboardComposerAtCursor(
 	}
 	var suggestions []dashboardCommandSuggestion
 	if !recalling {
-		suggestions = dashboardComposerSuggestionsWithJobs(commandText, configureStep, jobs)
+		suggestions = dashboardCommandSuggestionsWithJobs(commandText, jobs)
 	}
 	if len(suggestions) == 0 {
 		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, "╰"+border+"╯"))
@@ -3033,16 +2810,7 @@ func renderDashboardComposerAtCursor(
 	}
 
 	leftHint := ""
-	if configureStep != dashboardConfigureInactive {
-		leftHint = "  Enter to continue · Ctrl-C to cancel"
-		if configureStep == dashboardConfigureModel && len(suggestions) > 0 {
-			leftHint = fmt.Sprintf(
-				"  ↑/↓ choose %d/%d · Tab to fill · Enter to choose · Ctrl-C cancel",
-				selectedSuggestion+1,
-				len(suggestions),
-			)
-		}
-	} else if commandRunning {
+	if commandRunning {
 		leftHint = "  Ctrl-C to cancel the running command"
 	} else if recalling {
 		leftHint = "  ↑/↓ history · Enter to run · type to edit"
@@ -3053,21 +2821,7 @@ func renderDashboardComposerAtCursor(
 			len(suggestions),
 		)
 	}
-	rightHint := ""
-	if configureStep != dashboardConfigureInactive {
-		rightHint = "configure  "
-	}
-	if leftHint == "" && rightHint == "" {
-		// The idle composer shows no key hints.
-	} else if len([]rune(leftHint))+len([]rune(rightHint))+1 <= width {
-		fmt.Fprintln(&composer, dashboardPaint(
-			color,
-			ansiDim,
-			leftHint+strings.Repeat(
-				" ", width-len([]rune(leftHint))-len([]rune(rightHint)),
-			)+rightHint,
-		))
-	} else {
+	if leftHint != "" {
 		fmt.Fprintln(&composer, dashboardPaint(
 			color, ansiDim, dashboardTruncate(leftHint, width),
 		))

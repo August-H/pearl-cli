@@ -251,7 +251,7 @@ func TestAutonomousFormFitsSmallScreensAndManyModels(t *testing.T) {
 	form := newAutonomousForm("goal", testRepository)
 	var models []store.AutonomousModel
 	for range 200 {
-		models = append(models, store.AutonomousModel{Provider: "openrouter", ID: "x/model", Name: "A very long model name that goes on and on and on and on and on and on"})
+		models = append(models, store.AutonomousModel{Provider: "chatgpt", ID: "gpt-model", Name: "A very long model name that goes on and on and on and on and on and on"})
 	}
 	form.setModels(models, 0, "", nil)
 	form.openPicker(true)

@@ -9,9 +9,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/chatgpt"
 	"github.com/August-H/pearl-cli/internal/daemon"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const subscriptionCheckTimeout = 25 * time.Second
@@ -51,8 +51,8 @@ func subscriptionFailure(account, command string, err error) []subscriptionWarni
 func checkSubscriptions(parent context.Context) []subscriptionWarning {
 	ctx, cancel := context.WithTimeout(parent, subscriptionCheckTimeout)
 	defer cancel()
-	settings, _ := openrouter_request.LoadAgentSettings()
-	selected := openrouter_request.AgentProvider(settings)
+	settings, _ := agent.LoadAgentSettings()
+	selected := agent.AgentProvider(settings)
 	configured := map[string]bool{
 		"claude":      selected == "claude" || settings.ClaudeModel != "",
 		"antigravity": selected == "antigravity" || settings.AntigravityModel != "",

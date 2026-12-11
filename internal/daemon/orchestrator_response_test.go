@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 func waitingReport(t *testing.T, prompt string) orchestratorJobReport {
@@ -39,9 +39,9 @@ func TestOrchestratorAnswersSuccessiveQuestionsInTheSameJob(t *testing.T) {
 	child := &childRunner{answer: func(job store.Job) (string, error) {
 		switch job.InputResponse {
 		case "":
-			return "", &openrouter_request.UserInputRequiredError{ToolCallID: "q1", Question: "Which API?"}
+			return "", &agent.UserInputRequiredError{ToolCallID: "q1", Question: "Which API?"}
 		case "use the existing API":
-			return "", &openrouter_request.UserInputRequiredError{ToolCallID: "q2", Question: "Which tests?"}
+			return "", &agent.UserInputRequiredError{ToolCallID: "q2", Question: "Which tests?"}
 		case "add parser tests":
 			return "implemented and tested", nil
 		default:
@@ -100,7 +100,7 @@ func TestOrchestratorCanCorrectARejectedResponse(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			child := &childRunner{answer: func(job store.Job) (string, error) {
 				if job.InputResponse == "" {
-					return "", &openrouter_request.UserInputRequiredError{ToolCallID: "q", Question: "Which API?"}
+					return "", &agent.UserInputRequiredError{ToolCallID: "q", Question: "Which API?"}
 				}
 				if job.InputResponse != "existing API" {
 					t.Errorf("unexpected answer = %q", job.InputResponse)

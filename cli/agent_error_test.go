@@ -9,7 +9,7 @@ import (
 )
 
 func TestFormatAgentErrorHumanizesRateLimitJSON(t *testing.T) {
-	payload := `{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day","code":429,"metadata":{"headers":{"X-RateLimit-Limit":"50","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"1786320000000"},"limit_source":"openrouter_free_tier_daily"}}}`
+	payload := `{"error":{"message":"Rate limit exceeded: daily limit reached","code":429,"metadata":{"headers":{"X-RateLimit-Limit":"50","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"1786320000000"}}}}`
 	message := formatAgentError(payload)
 	if strings.Contains(message, "{") || !strings.Contains(message, "Rate limit exceeded") {
 		t.Fatalf("formatAgentError() = %q", message)

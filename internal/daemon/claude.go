@@ -13,11 +13,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/verification"
 	"github.com/August-H/pearl-cli/internal/workspacepath"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const (
@@ -43,8 +43,8 @@ func FindClaude() (string, error) {
 func (r ClaudeRunner) Run(
 	ctx context.Context,
 	job store.Job,
-	events openrouter_request.EventSink,
-	state openrouter_request.CheckpointStore,
+	events agent.EventSink,
+	state agent.CheckpointStore,
 ) (string, error) {
 	executable := strings.TrimSpace(r.Executable)
 	if executable == "" {
@@ -60,7 +60,7 @@ func (r ClaudeRunner) Run(
 		return "", err
 	}
 	defer cancel()
-	permissions, err := openrouter_request.LoadCommandPermissions()
+	permissions, err := agent.LoadCommandPermissions()
 	if err != nil {
 		return "", err
 	}
@@ -82,7 +82,7 @@ func (r ClaudeRunner) Run(
 	if err != nil {
 		return "", fmt.Errorf("connect to Claude Code: %w", err)
 	}
-	stop, err := openrouter_request.StartProcessGroup(command)
+	stop, err := agent.StartProcessGroup(command)
 	if err != nil {
 		return "", fmt.Errorf("start Claude Code: %w", err)
 	}
@@ -138,7 +138,7 @@ func (r ClaudeRunner) Run(
 func ClaudeEnvironment() []string {
 	var kept []string
 	for _, value := range environmentWithout(
-		"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "OPENROUTER_API_KEY",
+		"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
 		"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
 		"ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
 	) {
@@ -163,7 +163,7 @@ func claudeArguments(model, sessionID string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	skills, _ := openrouter_request.LoadSkills()
+	skills, _ := agent.LoadSkills()
 	arguments := []string{
 		"-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
 		"--permission-prompt-tool", "stdio", "--permission-mode", "default",
@@ -181,7 +181,7 @@ func claudeArguments(model, sessionID string) ([]string, error) {
 
 // claudeToolDecision answers one permission request. Anything Pearl doesn't
 // recognize is refused, and the reason goes back to the model.
-func claudeToolDecision(tool string, input map[string]any, workspace string, permissions openrouter_request.CommandPermissions) error {
+func claudeToolDecision(tool string, input map[string]any, workspace string, permissions agent.CommandPermissions) error {
 	switch tool {
 	case "Read", "Glob", "Grep", "LS", "NotebookRead":
 		for _, key := range []string{"file_path", "path", "notebook_path"} {
@@ -260,7 +260,7 @@ type claudeBlock struct {
 
 type claudeSession struct {
 	parser      *codexEventParser
-	permissions openrouter_request.CommandPermissions
+	permissions agent.CommandPermissions
 	stdin       io.WriteCloser
 	writeLock   sync.Mutex
 	closeOnce   sync.Once

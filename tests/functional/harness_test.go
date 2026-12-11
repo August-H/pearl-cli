@@ -39,7 +39,7 @@ func TestMain(m *testing.M) {
 			var paths pearlpaths.Paths
 			paths, err = pearlpaths.Resolve()
 			if err == nil {
-				err = daemon.Run(context.Background(), paths, daemon.OpenRouterRunner{})
+				err = daemon.Run(context.Background(), paths, daemon.PearlRunner{})
 			}
 		}
 		if err != nil {
@@ -185,8 +185,20 @@ func newFixture(t *testing.T) *fixture {
 	socket := filepath.Join(root, "p.sock")
 	t.Setenv("PEARL_CONFIG_DIR", f.config)
 	t.Setenv("PEARL_SOCKET", socket)
-	t.Setenv("OPENROUTER_API_KEY", "functional-dummy-key")
-	f.writeSettings(`{"provider":"openrouter","model":"fixture/model","harness":"pearl","max_depth":16,"max_job_seconds":20}`)
+	f.writeSettings(`{"provider":"chatgpt","chatgpt_model":"fixture/model","harness":"pearl","max_depth":16,"max_job_seconds":20}`)
+	credentials, _ := json.Marshal(map[string]any{
+		"active_client_id": "oaiapp_test",
+		"accounts": []any{map[string]any{
+			"client_id":    "oaiapp_test",
+			"email":        "fixture@example.com",
+			"access_token": "functional-dummy-token",
+			"scopes":       "resource.invoke chatgpt.tokens.use.direct",
+			"expires_at":   time.Now().Add(time.Hour),
+		}},
+	})
+	if err := os.WriteFile(filepath.Join(f.config, "chatgpt.json"), credentials, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// Child CLIs never inherit provider credentials or the user's home/config.
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
@@ -198,7 +210,7 @@ func newFixture(t *testing.T) *fixture {
 	f.env = append(f.env, "PEARL_CONFIG_DIR="+f.config, "PEARL_SOCKET="+socket,
 		"HOME="+filepath.Join(root, "home"), "USERPROFILE="+filepath.Join(root, "home"),
 		"XDG_CONFIG_HOME="+filepath.Join(root, "home"), "APPDATA="+filepath.Join(root, "home"),
-		"OPENROUTER_API_KEY=functional-dummy-key", "NO_COLOR=1", "TERM=dumb",
+		"NO_COLOR=1", "TERM=dumb",
 		"GORACE=atexit_sleep_ms=0")
 
 	dialer := &net.Dialer{Timeout: time.Second}
@@ -211,11 +223,49 @@ func newFixture(t *testing.T) *fixture {
 		sendCompletion(w, completion{text: "fixture finished"})
 	}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var request completionRequest
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		var payload struct {
+			Model string            `json:"model"`
+			Input []json.RawMessage `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("decode provider request: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		request := completionRequest{Model: payload.Model}
+		for _, raw := range payload.Input {
+			var item struct {
+				Type    string          `json:"type"`
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+				CallID  string          `json:"call_id"`
+				Output  string          `json:"output"`
+			}
+			if json.Unmarshal(raw, &item) != nil {
+				continue
+			}
+			if item.Type == "function_call_output" {
+				request.Messages = append(request.Messages, message{Role: "tool", ToolCallID: item.CallID, Content: item.Output})
+				continue
+			}
+			if item.Role != "" {
+				role := item.Role
+				if role == "developer" {
+					role = "system"
+				}
+				var text string
+				if json.Unmarshal(item.Content, &text) != nil {
+					var parts []struct {
+						Text string `json:"text"`
+					}
+					if json.Unmarshal(item.Content, &parts) == nil {
+						for _, part := range parts {
+							text += part.Text
+						}
+					}
+				}
+				request.Messages = append(request.Messages, message{Role: role, Content: text})
+			}
 		}
 		f.mu.Lock()
 		f.requests = append(f.requests, request)
@@ -241,7 +291,7 @@ func redirectProvider(endpointURL string) (func(), error) {
 	localTransport := &http.Transport{Proxy: nil}
 	previous := http.DefaultTransport
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "openrouter.ai" || r.URL.Path != "/api/v1/chat/completions" {
+		if r.URL.Host != "api.openai.com" || r.URL.Path != "/v1/responses" {
 			return nil, fmt.Errorf("functional test blocked unexpected outbound request to %s", r.URL.Redacted())
 		}
 		local := r.Clone(r.Context())
@@ -257,20 +307,45 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func sendCompletion(w http.ResponseWriter, c completion) {
 	w.Header().Set("Content-Type", "text/event-stream")
-	for i := range c.calls {
-		c.calls[i].Index = i
+	outputIndex := 0
+	for _, tc := range c.calls {
+		item, _ := json.Marshal(map[string]any{
+			"type":      "function_call",
+			"id":        "fc_" + tc.ID,
+			"call_id":   tc.ID,
+			"namespace": "pearl",
+			"name":      tc.Function.Name,
+			"arguments": tc.Function.Arguments,
+		})
+		fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"output_index\":%d,\"item\":%s}\n\n", outputIndex, item)
+		outputIndex++
 	}
-	delta := map[string]any{"content": c.text}
-	finish := "stop"
-	if len(c.calls) > 0 {
-		delta["tool_calls"] = c.calls
-		finish = "tool_calls"
+	if c.text != "" {
+		deltaEvent, _ := json.Marshal(map[string]any{"type": "response.output_text.delta", "delta": c.text})
+		fmt.Fprintf(w, "data: %s\n\n", deltaEvent)
+		item, _ := json.Marshal(map[string]any{
+			"type":    "message",
+			"role":    "assistant",
+			"content": []any{map[string]any{"type": "output_text", "text": c.text}},
+		})
+		fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"output_index\":%d,\"item\":%s}\n\n", outputIndex, item)
 	}
+	eventType := "response.completed"
+	status := "completed"
 	if c.incomplete {
-		finish = "length"
+		eventType = "response.incomplete"
+		status = "incomplete"
 	}
-	body, _ := json.Marshal(map[string]any{"model": "fixture/model", "choices": []any{map[string]any{"delta": delta, "finish_reason": finish}}, "usage": map[string]any{"total_tokens": c.tokens, "cost": c.cost}})
-	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", body)
+	responseBody := map[string]any{
+		"status": status,
+		"model":  "fixture/model",
+		"output": []any{},
+	}
+	if c.tokens > 0 || c.cost > 0 {
+		responseBody["usage"] = map[string]any{"total_tokens": c.tokens, "cost": c.cost}
+	}
+	event, _ := json.Marshal(map[string]any{"type": eventType, "response": responseBody})
+	fmt.Fprintf(w, "data: %s\n\n", event)
 }
 
 func (f *fixture) script(steps ...func(completionRequest) completion) {
@@ -356,7 +431,7 @@ func (f *fixture) start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	f.stopDaemon, f.daemonDone = cancel, make(chan error, 1)
-	go func() { f.daemonDone <- daemon.Run(ctx, paths, daemon.OpenRouterRunner{}) }()
+	go func() { f.daemonDone <- daemon.Run(ctx, paths, daemon.PearlRunner{}) }()
 	f.eventually(func() bool {
 		r, err := f.client.Get("http://pearl/v1/status")
 		if err != nil {

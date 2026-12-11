@@ -15,12 +15,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/filelock"
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/workspacepath"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 type Server struct {
@@ -103,7 +103,7 @@ func Run(ctx context.Context, paths pearlpaths.Paths, runner AgentRunner) error 
 
 	// Missing settings retain stored limits. Malformed settings must not
 	// silently disable configured limits.
-	if settings, err := openrouter_request.LoadAgentSettings(); err == nil {
+	if settings, err := agent.LoadAgentSettings(); err == nil {
 		if err := state.SetResourceLimits(ctx, store.ResourceLimits{
 			MaxConcurrency: settings.Max_concurrency, MaxSessionJobs: settings.MaxSessionJobs,
 			MaxTokens: settings.MaxTokens, MaxCostUSD: settings.MaxCostUSD,
@@ -742,14 +742,14 @@ func validateWorkspace(path string) (string, error) {
 	}
 	// Enforce approved_workspace_roots early so invalid submissions fail
 	// fast instead of sitting in the queue and failing when the worker runs.
-	settings, err := openrouter_request.LoadAgentSettings()
+	settings, err := agent.LoadAgentSettings()
 	if err != nil {
 		if strings.Contains(err.Error(), "settings.json not found") {
 			return absolute, nil
 		}
 		return "", err
 	}
-	if err := openrouter_request.ValidateApprovedWorkspace(
+	if err := agent.ValidateApprovedWorkspace(
 		absolute, settings.Approved_workspace_roots,
 	); err != nil {
 		return "", err

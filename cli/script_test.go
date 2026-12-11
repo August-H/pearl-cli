@@ -45,7 +45,7 @@ func TestJSONQueriesAndWorkspaceSelection(t *testing.T) {
 }
 
 func TestAllCommandHelpIsReadOnly(t *testing.T) {
-	for _, command := range []string{"configure", "job", "run", "model", "jobs", "archive", "dashboard", "autonomous", "status", "version", "attach", "cancel", "retry", "respond", "jobs view", "daemon", "daemon start", "daemon stop", "update"} {
+	for _, command := range []string{"job", "run", "model", "jobs", "archive", "dashboard", "autonomous", "status", "version", "attach", "cancel", "retry", "respond", "jobs view", "daemon", "daemon start", "daemon stop", "update"} {
 		t.Run(command, func(t *testing.T) {
 			args := append(strings.Fields(command), "--help")
 			stdout, stderr, code := captureUpdateOutput(t, func() int { return Run(args) })

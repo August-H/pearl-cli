@@ -17,12 +17,12 @@ func TestProviderFailuresReleaseQueueAndRemainRetryable(t *testing.T) {
 		name, body, diagnostic string
 		status                 int
 	}{
-		{"authentication", `{"error":{"message":"fixture account denied"}}`, "fixture account denied", http.StatusUnauthorized},
-		{"rate limit", `{"error":{"message":"fixture rate limit"}}`, "fixture rate limit", http.StatusTooManyRequests},
-		{"outage", `{"error":{"message":"fixture unavailable"}}`, "fixture unavailable", http.StatusServiceUnavailable},
-		{"stream error", "data: {\"error\":{\"message\":\"fixture stream failure\",\"code\":502}}\n\n", "fixture stream failure", http.StatusOK},
-		{"truncated stream", "data: {\"choices\":[{\"delta\":{\"content\":\"unfinished answer\"}}]}\n\n", "completion", http.StatusOK},
-		{"malformed stream", "data: {broken JSON}\n\n", "decode", http.StatusOK},
+		{"authentication", `{"error":{"code":"invalid_token"}}`, "ChatGPT session was rejected", http.StatusUnauthorized},
+		{"rate limit", `{"error":{"code":"rate_limit_exceeded"}}`, "ChatGPT usage limit reached", http.StatusTooManyRequests},
+		{"outage", `{"error":{"code":"fixture_unavailable"}}`, "HTTP 500", http.StatusInternalServerError},
+		{"stream error", "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"fixture_stream_failure\"}}}\n\n", "fixture_stream_failure", http.StatusOK},
+		{"truncated stream", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"unfinished answer\"}\n\n", "ended before response.completed", http.StatusOK},
+		{"malformed stream", "data: {broken JSON}\n\n", "invalid ChatGPT response stream", http.StatusOK},
 	} {
 		t.Run(failure.name, func(t *testing.T) {
 			f := newFixture(t)

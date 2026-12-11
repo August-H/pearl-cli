@@ -27,7 +27,6 @@ function Invoke-Pearl {
     return $output
 }
 try {
-    'OPENROUTER_API_KEY=dummy-smoke-key' | Set-Content -LiteralPath (Join-Path $configRoot '.env')
     Invoke-Pearl version
     $versionInfo = Invoke-Pearl version --json | ConvertFrom-Json
     if (-not $versionInfo.version -or -not $versionInfo.commit -or -not $versionInfo.date) {

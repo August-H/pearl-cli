@@ -106,13 +106,13 @@ func TestComposerKeepsCursorVisible(t *testing.T) {
 	}
 }
 
-func TestDashboardComposerMasksKeyAndShowsSelectionMode(t *testing.T) {
+func TestDashboardComposerShowsCursorAndSelectionMode(t *testing.T) {
 	cursor := len("sé")
 	for _, mouse := range []bool{false, true} {
 		output := renderDashboardComposerAtCursor(&cursor, mouse, nil, "sécret", "", 80, false,
-			0, false, dashboardConfigureAPIKey, false, "", "", 0, 0, 0, true)
-		if !strings.Contains(output, "••█••••") || strings.Contains(output, "sécret") {
-			t.Fatalf("key masking or cursor position is wrong: %s", output)
+			0, false, false, "", "", 0, 0, 0, true)
+		if !strings.Contains(output, "sé█cret") {
+			t.Fatalf("cursor position is wrong: %s", output)
 		}
 		if mouse && !strings.Contains(output, "Shift+drag") {
 			t.Fatalf("missing mouse selection hint: %s", output)

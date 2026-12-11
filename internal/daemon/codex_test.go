@@ -11,21 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
-func TestCodexRunnerUsesLinkedChatGPTWithoutOpenRouter(t *testing.T) {
-	writeCodexTestConfig(t, `{"provider":"chatgpt","model":"openrouter/saved","chatgpt_model":"account-model","max_job_seconds":60}`)
-	t.Setenv("OPENROUTER_API_KEY", "")
-	directory := os.Getenv("PEARL_CONFIG_DIR")
-	if err := os.Remove(filepath.Join(directory, ".env")); err != nil {
-		t.Fatal(err)
-	}
-	credentials, _ := json.Marshal(map[string]any{"active_client_id": "oaiapp_test", "accounts": []any{map[string]any{"client_id": "oaiapp_test", "access_token": "oauth-secret", "scopes": "resource.invoke chatgpt.tokens.use.direct", "expires_at": time.Now().Add(time.Hour)}}})
-	if err := os.WriteFile(filepath.Join(directory, "chatgpt.json"), credentials, 0600); err != nil {
-		t.Fatal(err)
-	}
+func TestCodexRunnerUsesLinkedChatGPT(t *testing.T) {
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"account-model","max_job_seconds":60}`)
 	script, record := writeFakeCodex(t, []string{`{"type":"thread.started","thread_id":"thread-plan"}`, `{"type":"item.completed","item":{"id":"answer","type":"agent_message","text":"done"}}`, `{"type":"turn.completed"}`}, 0)
 	state, err := store.Open(filepath.Join(t.TempDir(), "pearl.db"))
 	if err != nil {
@@ -45,7 +36,7 @@ func TestCodexRunnerUsesLinkedChatGPTWithoutOpenRouter(t *testing.T) {
 		t.Fatalf("result=%q err=%v", answer, err)
 	}
 	args := readCodexRecord(t, record, ".args")
-	if !strings.Contains(args, `model_provider="chatgpt"`) || !strings.Contains(args, `model_providers.chatgpt.base_url="http://127.0.0.1:`) || !strings.Contains(args, "account-model") || strings.Contains(args, "openrouter/saved") {
+	if !strings.Contains(args, `model_provider="chatgpt"`) || !strings.Contains(args, `model_providers.chatgpt.base_url="http://127.0.0.1:`) || !strings.Contains(args, "account-model") {
 		t.Fatalf("wrong ChatGPT arguments: %s", args)
 	}
 	if key := readCodexRecord(t, record, ".key"); key == "" || key == "oauth-secret" {
@@ -60,7 +51,16 @@ func writeCodexTestConfig(t *testing.T, settings string) {
 	if err := os.WriteFile(filepath.Join(configDirectory, "settings.json"), []byte(settings), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(configDirectory, ".env"), []byte("OPENROUTER_API_KEY=test-key\n"), 0o600); err != nil {
+	credentials, _ := json.Marshal(map[string]any{
+		"active_client_id": "oaiapp_test",
+		"accounts": []any{map[string]any{
+			"client_id":    "oaiapp_test",
+			"access_token": "oauth-secret",
+			"scopes":       "resource.invoke chatgpt.tokens.use.direct",
+			"expires_at":   time.Now().Add(time.Hour),
+		}},
+	})
+	if err := os.WriteFile(filepath.Join(configDirectory, "chatgpt.json"), credentials, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -99,8 +99,8 @@ func readCodexRecord(t *testing.T, record, suffix string) string {
 	return string(contents)
 }
 
-func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
-	writeCodexTestConfig(t, `{"model":"openrouter/free","max_job_seconds":60}`)
+func TestCodexRunnerRunsAndRecordsTheRun(t *testing.T) {
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"gpt-test","max_job_seconds":60}`)
 	workspace, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
 	notes := filepath.Join(workspace, "notes.md")
 	script, record := writeFakeCodex(t, []string{
 		`{"type":"thread.started","thread_id":"thread-1"}`,
-		`{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for ` + "`openrouter/free`" + ` not found."}}`,
+		`{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for ` + "`gpt-test`" + ` not found."}}`,
 		`{"type":"turn.started"}`,
 		`{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"Checking files"}}`,
 		`{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc 'ls -a'","status":"in_progress"}}`,
@@ -130,7 +130,7 @@ func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	var emitted []string
-	events := func(event openrouter_request.AgentEvent) error {
+	events := func(event agent.AgentEvent) error {
 		emitted = append(emitted, event.Type+"="+event.Data)
 		_, err := state.AppendEvent(ctx, job.ID, event.Type, event.Data)
 		return err
@@ -142,7 +142,7 @@ func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
 		t.Fatalf("Run() = %q, %v", result, err)
 	}
 	want := []string{
-		"codex_thread=thread-1", "reasoning=Checking files", "tool=shell: ls -a",
+		"model=gpt-test", "codex_thread=thread-1", "reasoning=Checking files", "tool=shell: ls -a",
 		"tool=edit: notes.md", "answer=done",
 	}
 	if strings.Join(emitted, "|") != strings.Join(want, "|") {
@@ -152,11 +152,11 @@ func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
 	arguments := strings.Split(strings.TrimSpace(readCodexRecord(t, record, ".args")), "\n")
 	joined := strings.Join(arguments, " ")
 	for _, expected := range []string{
-		"exec --json", `model_provider="openrouter"`,
-		`model_providers.openrouter.base_url="http://127.0.0.1:`,
-		`model_providers.openrouter.env_key="` + codexAPIKeyEnvironment + `"`,
+		"exec --json", `model_provider="chatgpt"`,
+		`model_providers.chatgpt.base_url="http://127.0.0.1:`,
+		`model_providers.chatgpt.env_key="` + codexAPIKeyEnvironment + `"`,
 		`approval_policy="on-request"`, `approvals_reviewer="auto_review"`, "auto_review.extra_policy=",
-		"-m openrouter/free",
+		"-m gpt-test",
 	} {
 		if !strings.Contains(joined, expected) {
 			t.Fatalf("Codex arguments %q are missing %q", arguments, expected)
@@ -165,8 +165,8 @@ func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
 	if arguments[len(arguments)-1] != "-" || strings.Contains(joined, "resume") {
 		t.Fatalf("first run arguments = %q", arguments)
 	}
-	if key := readCodexRecord(t, record, ".key"); key == "" || key == "test-key" {
-		t.Fatalf("Codex received raw OpenRouter API key instead of loopback proxy key: %q", key)
+	if key := readCodexRecord(t, record, ".key"); key == "" || key == "oauth-secret" {
+		t.Fatalf("Codex received raw credentials instead of loopback proxy key: %q", key)
 	}
 	if stdin := readCodexRecord(t, record, ".stdin"); stdin != "list the files"+codexQuestionReminder {
 		t.Fatalf("Codex prompt = %q", stdin)
@@ -218,7 +218,7 @@ func TestCodexRunnerUsesOpenRouterAndRecordsTheRun(t *testing.T) {
 }
 
 func TestCodexQuestionsPauseTheJobAndTheAnswerResumesCodex(t *testing.T) {
-	writeCodexTestConfig(t, `{"model":"openrouter/free"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"gpt-test"}`)
 	script, record := writeFakeCodex(t, []string{
 		`{"type":"thread.started","thread_id":"thread-q"}`,
 		`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Looking around."}}`,
@@ -239,7 +239,7 @@ func TestCodexQuestionsPauseTheJobAndTheAnswerResumesCodex(t *testing.T) {
 		t.Fatalf("claim job: found=%v err=%v", found, err)
 	}
 	var emitted []string
-	events := func(event openrouter_request.AgentEvent) error {
+	events := func(event agent.AgentEvent) error {
 		emitted = append(emitted, event.Type+"="+event.Data)
 		_, err := state.AppendEvent(ctx, job.ID, event.Type, event.Data)
 		return err
@@ -247,7 +247,7 @@ func TestCodexQuestionsPauseTheJobAndTheAnswerResumesCodex(t *testing.T) {
 	runner := CodexRunner{Executable: script}
 
 	_, err = runner.Run(ctx, job, events, state)
-	var inputRequired *openrouter_request.UserInputRequiredError
+	var inputRequired *agent.UserInputRequiredError
 	if !errors.As(err, &inputRequired) || inputRequired.Question != "Which file\nshould I fix?" ||
 		!strings.HasPrefix(inputRequired.ToolCallID, codexQuestionIDPrefix) {
 		t.Fatalf("Run() error = %v", err)
@@ -311,7 +311,7 @@ func TestCodexQuestionFindsTheMarker(t *testing.T) {
 }
 
 func TestCodexRunnerReportsAFailedTurn(t *testing.T) {
-	writeCodexTestConfig(t, `{"model":"openrouter/free"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"gpt-test"}`)
 	script, _ := writeFakeCodex(t, []string{
 		`{"type":"thread.started","thread_id":"thread-2"}`,
 		`{"type":"error","message":"stream disconnected"}`,
@@ -354,15 +354,15 @@ type recordingRunner struct {
 func (r recordingRunner) Run(
 	_ context.Context,
 	job store.Job,
-	_ openrouter_request.EventSink,
-	_ openrouter_request.CheckpointStore,
+	_ agent.EventSink,
+	_ agent.CheckpointStore,
 ) (string, error) {
 	*r.harness = job.Harness
 	return "ok", nil
 }
 
 func TestHarnessRunnerUsesTheDefaultHarnessAndRecordsIt(t *testing.T) {
-	writeCodexTestConfig(t, `{"provider":"chatgpt","model":"openrouter/free","chatgpt_model":"gpt-x"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"gpt-x"}`)
 	state, err := store.Open(filepath.Join(t.TempDir(), "pearl.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -459,7 +459,6 @@ func TestCodexSandboxKeepsCodexsSignInBlocked(t *testing.T) {
 
 func TestCodexEnvironmentFiltersSecrets(t *testing.T) {
 	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
-	t.Setenv("OPENROUTER_API_KEY", "secret-openrouter")
 	t.Setenv("OPENAI_API_KEY", "secret-openai")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret-aws")
 	t.Setenv("GH_TOKEN", "secret-gh")
@@ -473,9 +472,24 @@ func TestCodexEnvironmentFiltersSecrets(t *testing.T) {
 	if seen[codexAPIKeyEnvironment] != "loopback-key" {
 		t.Fatalf("%s = %q, want loopback-key", codexAPIKeyEnvironment, seen[codexAPIKeyEnvironment])
 	}
-	for _, secret := range []string{"OPENROUTER_API_KEY", "OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN"} {
+	for _, secret := range []string{"OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN"} {
 		if _, leaked := seen[secret]; leaked {
 			t.Errorf("secret %s leaked into Codex environment", secret)
 		}
+	}
+}
+
+func TestCodexInstructionsListSkillsAsValidTOML(t *testing.T) {
+	if got := codexDeveloperInstructions(nil); got != codexInstructions {
+		t.Fatalf("instructions without skills = %q", got)
+	}
+	instructions := codexDeveloperInstructions([]agent.Skill{
+		{Name: "deploy", Description: `Use "make ship"`, Path: "/skills/deploy.md"},
+	})
+	if !strings.Contains(instructions, `- deploy: Use "make ship" (/skills/deploy.md)`) {
+		t.Fatalf("instructions = %q", instructions)
+	}
+	if got := codexTOMLString("a \"b\" \\ \n\x01é"); got != `"a \"b\" \\ \n\u0001é"` {
+		t.Fatalf("TOML string = %s", got)
 	}
 }

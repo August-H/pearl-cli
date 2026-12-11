@@ -1,6 +1,7 @@
 {
   "username": "daemon-resource-monitor",
-  "model": "openrouter/free",
+  "provider": "chatgpt",
+  "chatgpt_model": "gpt-6.1-sol",
   "max_concurrency": 1,
   "max_depth": 1,
   "max_job_seconds": 30,

@@ -14,7 +14,7 @@ import (
 func TestBillingAndHarnessLabels(t *testing.T) {
 	for provider, want := range map[string]string{
 		"chatgpt": "ChatGPT subscription", "claude": "Claude subscription", "antigravity": "Gemini subscription",
-		"openrouter": "API", daemon.BillingAPI: "API", "": "", "other": "other",
+		daemon.BillingAPI: "API", "": "", "other": "other",
 	} {
 		if got := billingLabel(provider); got != want {
 			t.Errorf("billingLabel(%q) = %q, want %q", provider, got, want)
@@ -34,7 +34,7 @@ func TestJobLinesUseTheLabels(t *testing.T) {
 	if !strings.Contains(details, "Claude subscription · opus · Harness: Claude Code") {
 		t.Errorf("details = %q", details)
 	}
-	details = jobRunDetails(store.Job{Provider: "openrouter", Model: "x/y", Harness: "pearl"})
+	details = jobRunDetails(store.Job{Provider: daemon.BillingAPI, Model: "x/y", Harness: "pearl"})
 	if !strings.Contains(details, "API · x/y · Harness: Pearl") {
 		t.Errorf("details = %q", details)
 	}
@@ -46,13 +46,13 @@ func TestJobLinesUseTheLabels(t *testing.T) {
 func TestDashboardShowsTheBillingLabel(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	output := renderDashboardComposer(nil, "", "", 120, false, 0, false,
-		dashboardConfigureInactive, false, "opus", "claude", 0, 0, 0, true, "claude")
+		false, "opus", "claude", 0, 0, 0, true, "claude")
 	if !strings.Contains(output, "Billing: Claude subscription · Model: opus · Harness: Claude Code") {
 		t.Errorf("output = %q", output)
 	}
 	t.Setenv("ANTHROPIC_API_KEY", "key")
 	output = renderDashboardComposer(nil, "", "", 120, false, 0, false,
-		dashboardConfigureInactive, false, "opus", "claude", 0, 0, 0, true, "claude")
+		false, "opus", "claude", 0, 0, 0, true, "claude")
 	if !strings.Contains(output, "Billing: API") {
 		t.Errorf("with an API key, output = %q", output)
 	}
@@ -121,7 +121,7 @@ func stubUsageReaders(t *testing.T) *[]string {
 
 func TestUsageFollowsTheSelectedModelOrTheNamedProvider(t *testing.T) {
 	asked := stubUsageReaders(t)
-	writeModelTestSettings(t, `{"provider":"claude","model":"openrouter/free","claude_model":"opus"}`)
+	writeModelTestSettings(t, `{"provider":"claude","claude_model":"opus"}`)
 	for _, test := range []struct {
 		args  []string
 		want  string
@@ -143,13 +143,9 @@ func TestUsageFollowsTheSelectedModelOrTheNamedProvider(t *testing.T) {
 
 func TestUsageShowsAPIBillingAndFailures(t *testing.T) {
 	stubUsageReaders(t)
-	writeModelTestSettings(t, `{"provider":"openrouter","model":"openrouter/free"}`)
-	output, exitCode := captureTestStdout(t, func() int { return runUsage(nil) })
-	if exitCode != 0 || !strings.HasPrefix(output, "API\n") {
-		t.Errorf("openrouter: exit=%d output=%q", exitCode, output)
-	}
+	writeModelTestSettings(t, `{"provider":"claude","claude_model":"opus"}`)
 	readClaudeUsage = func(context.Context) (daemon.Usage, error) { return daemon.Usage{}, daemon.ErrNoPlanLimits }
-	output, exitCode = captureTestStdout(t, func() int { return runUsage([]string{"claude"}) })
+	output, exitCode := captureTestStdout(t, func() int { return runUsage([]string{"claude"}) })
 	if exitCode != 0 || !strings.HasPrefix(output, "API\n") {
 		t.Errorf("API key: exit=%d output=%q", exitCode, output)
 	}
@@ -220,7 +216,6 @@ func TestReadableModelID(t *testing.T) {
 		"gemini-4-hydrogen-xhigh":   "Gemini 4 Hydrogen (XHigh)",
 		"gemini-3.8-flash-tiered":   "Gemini 3.8 Flash Tiered",
 		"gemini-2.5-pro":            "Gemini 2.5 Pro",
-		"openrouter/free":           "openrouter/free",
 		"anthropic/claude-opus-5.5": "anthropic/claude-opus-5.5",
 		"opus":                      "opus",
 		"":                          "",
@@ -238,7 +233,7 @@ func TestDashboardAndJobsShowTheModelName(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := renderDashboardComposer(nil, "", "", 120, false, 0, false,
-		dashboardConfigureInactive, false, displayCurrentModel("opus"), "claude", 0, 0, 0, true, "claude")
+		false, displayCurrentModel("opus"), "claude", 0, 0, 0, true, "claude")
 	if !strings.Contains(output, "Billing: Claude subscription · Model: Opus 5.5 · Harness: Claude Code") {
 		t.Errorf("composer = %q", output)
 	}

@@ -21,7 +21,7 @@ func TestComposerPasteKeepsNewlinesInDraft(t *testing.T) {
 	if remaining != "after" {
 		t.Fatalf("consumed input after paste: %q", remaining)
 	}
-	output := renderDashboardComposer(nil, `respond job "first`+"\nsecond\nthird\"", "", 60, false, 0, false, dashboardConfigureInactive, false, "", "", 0, 0, 0, true)
+	output := renderDashboardComposer(nil, `respond job "first`+"\nsecond\nthird\"", "", 60, false, 0, false, false, "", "", 0, 0, 0, true)
 	for _, want := range []string{"first", "second", "third"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("missing %q in multiline composer: %s", want, output)

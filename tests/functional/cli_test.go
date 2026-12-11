@@ -13,7 +13,7 @@ import (
 func TestHelpAndVersionWorkWithoutStartingDaemon(t *testing.T) {
 	f := newFixture(t)
 	for _, command := range []string{
-		"", "configure", "job", "run", "folder", "skills", "auth", "provider", "model",
+		"", "job", "run", "folder", "skills", "auth", "model",
 		"usage", "accounts", "jobs", "jobs view",
 		"archive", "dashboard", "autonomous", "status", "version", "attach", "respond",
 		"cancel", "retry",
@@ -88,36 +88,36 @@ func assertNoDaemonArtifacts(t *testing.T, f *fixture) {
 	}
 }
 
-func TestConfigureAndModelSelectionPreserveUserPolicy(t *testing.T) {
+func TestModelSelectionPreservesUserPolicy(t *testing.T) {
 	f := newFixture(t)
-	f.writeSettings(`{"provider":"openrouter","model":"before/model","max_file_bytes":12345,"outside_access":"deny","allowed_commands":["go"],"approved_workspace_roots":["/example"]}`)
-	r := f.command("functional-key\n1\n", "configure")
-	if r.code != 0 || r.stderr != "" {
-		t.Fatalf("configure: %+v", r)
+	f.writeSettings(`{"provider":"chatgpt","chatgpt_model":"before-model","max_file_bytes":12345,"outside_access":"deny","allowed_commands":["go"],"approved_workspace_roots":["/example"]}`)
+	catalogs := `{"fetched_at":"2099-01-01T00:00:00Z","catalogs":[{"lab":"anthropic","provider":"claude","login":"claude","connected":true,"models":[{"id":"opus","name":"Opus 5.5"}]},{"lab":"openai","provider":"chatgpt","login":"chatgpt","connected":true,"models":[{"id":"gpt-6.1-sol","name":"GPT-6.1 Sol"}]}]}`
+	if err := os.WriteFile(filepath.Join(f.config, "model_catalogs.json"), []byte(catalogs), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	assertSettings := func(wantModel string) {
+	assertSettings := func(wantProvider, wantKey, wantModel string) {
 		t.Helper()
 		data, err := os.ReadFile(filepath.Join(f.config, "settings.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		s := decode[map[string]any](t, string(data))
-		if s["model"] != wantModel || s["provider"] != "openrouter" || s["outside_access"] != "deny" || s["max_file_bytes"] != float64(12345) {
-			t.Fatalf("model/configure changed policy: %s", data)
+		if s["provider"] != wantProvider || s[wantKey] != wantModel || s["outside_access"] != "deny" || s["max_file_bytes"] != float64(12345) {
+			t.Fatalf("model selection changed policy: %s", data)
 		}
 		if !reflect.DeepEqual(s["allowed_commands"], []any{"go"}) || !reflect.DeepEqual(s["approved_workspace_roots"], []any{"/example"}) {
 			t.Fatalf("lost policy: %s", data)
 		}
 	}
-	assertSettings("openrouter/free")
-	key, err := os.ReadFile(filepath.Join(f.config, ".env"))
-	if err != nil || !strings.Contains(string(key), "functional-key") {
-		t.Fatalf("key not saved: %v", err)
+	f.ok("model", "--set", "opus")
+	assertSettings("claude", "claude_model", "opus")
+	f.ok("model", "--set", "gpt-6.1-sol")
+	assertSettings("chatgpt", "chatgpt_model", "gpt-6.1-sol")
+	for _, removed := range []string{"configure", "provider"} {
+		if r := f.command("", removed); r.code != 2 {
+			t.Fatalf("removed command %q returned %+v, want exit 2", removed, r)
+		}
 	}
-	f.ok("model", "--set", "custom/refactor-model")
-	assertSettings("custom/refactor-model")
-	f.ok("model", "--free")
-	assertSettings("openrouter/free")
 	assertNoDaemonArtifacts(t, f)
 }
 

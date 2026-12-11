@@ -110,7 +110,7 @@ func TestSubagentRequestsRejectMalformedOrIncompleteBlocksAndBoundContext(t *tes
 }
 
 func TestOrdinaryJobsDontReceiveOrchestratorInstructions(t *testing.T) {
-	writeCodexTestConfig(t, `{"provider":"openrouter","model":"m"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m"}`)
 	state, job := openClaudeJob(t, store.HarnessPearl)
 	child := &childRunner{answer: func(received store.Job) (string, error) {
 		if received.Prompt != job.Prompt {

@@ -17,10 +17,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 type retryOutputRunner struct {
@@ -33,8 +33,8 @@ type preflightFailureRunner struct{}
 func (preflightFailureRunner) Run(
 	context.Context,
 	store.Job,
-	openrouter_request.EventSink,
-	openrouter_request.CheckpointStore,
+	agent.EventSink,
+	agent.CheckpointStore,
 ) (string, error) {
 	return "", errors.New("agent could not start")
 }
@@ -52,10 +52,10 @@ func (run roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error
 func (answerRunner) Run(
 	_ context.Context,
 	_ store.Job,
-	events openrouter_request.EventSink,
-	_ openrouter_request.CheckpointStore,
+	events agent.EventSink,
+	_ agent.CheckpointStore,
 ) (string, error) {
-	if err := events(openrouter_request.AgentEvent{Type: "answer", Data: "job finished"}); err != nil {
+	if err := events(agent.AgentEvent{Type: "answer", Data: "job finished"}); err != nil {
 		return "", err
 	}
 	return "job finished", nil
@@ -64,8 +64,8 @@ func (answerRunner) Run(
 func (jobDetailsRunner) Run(
 	ctx context.Context,
 	job store.Job,
-	_ openrouter_request.EventSink,
-	state openrouter_request.CheckpointStore,
+	_ agent.EventSink,
+	state agent.CheckpointStore,
 ) (string, error) {
 	if err := os.MkdirAll(filepath.Join(job.WorkspaceRoot, "docs"), 0o755); err != nil {
 		return "", err
@@ -113,15 +113,15 @@ type userInputRunner struct {
 func (r *userInputRunner) Run(
 	ctx context.Context,
 	job store.Job,
-	events openrouter_request.EventSink,
-	state openrouter_request.CheckpointStore,
+	events agent.EventSink,
+	state agent.CheckpointStore,
 ) (string, error) {
 	r.mu.Lock()
 	r.attempts++
 	attempt := r.attempts
 	r.mu.Unlock()
 	if attempt == 1 {
-		return "", &openrouter_request.UserInputRequiredError{
+		return "", &agent.UserInputRequiredError{
 			ToolCallID: "call-input",
 			Question:   "Which color should I use?",
 		}
@@ -134,7 +134,7 @@ func (r *userInputRunner) Run(
 		return "", errors.New("resumed job did not receive the user response")
 	}
 	answer := "continued with " + response
-	if err := events(openrouter_request.AgentEvent{Type: "answer", Data: answer}); err != nil {
+	if err := events(agent.AgentEvent{Type: "answer", Data: answer}); err != nil {
 		return "", err
 	}
 	return answer, nil
@@ -143,8 +143,8 @@ func (r *userInputRunner) Run(
 func (r *retryOutputRunner) Run(
 	_ context.Context,
 	_ store.Job,
-	events openrouter_request.EventSink,
-	_ openrouter_request.CheckpointStore,
+	events agent.EventSink,
+	_ agent.CheckpointStore,
 ) (string, error) {
 	r.mu.Lock()
 	r.attempts++
@@ -152,12 +152,12 @@ func (r *retryOutputRunner) Run(
 	r.mu.Unlock()
 
 	if attempt == 1 {
-		if err := events(openrouter_request.AgentEvent{Type: "answer", Data: "old attempt output"}); err != nil {
+		if err := events(agent.AgentEvent{Type: "answer", Data: "old attempt output"}); err != nil {
 			return "", err
 		}
 		return "", errors.New("first attempt failed")
 	}
-	if err := events(openrouter_request.AgentEvent{Type: "answer", Data: "retried output"}); err != nil {
+	if err := events(agent.AgentEvent{Type: "answer", Data: "retried output"}); err != nil {
 		return "", err
 	}
 	return "retried output", nil
@@ -336,7 +336,7 @@ func TestHelpListsEveryCommandWithoutAdvancedTopic(t *testing.T) {
 		t.Fatalf("help exit code = %d", exitCode)
 	}
 	for _, command := range []string{
-		"pearl run", "<job-id>", "pearl job", "pearl configure", "pearl jobs", "view <job-id>", "pearl archive", "pearl dashboard",
+		"pearl run", "<job-id>", "pearl job", "pearl auth login", "pearl model", "pearl jobs", "view <job-id>", "pearl archive", "pearl dashboard",
 		"pearl attach", "pearl respond", "pearl cancel", "pearl retry",
 		"pearl status", "pearl daemon", "run", "start", "stop", "restart",
 		"status", "install", "uninstall", "pearl help",
@@ -459,66 +459,6 @@ func TestJobsViewShowsTranscriptAndChangedFiles(t *testing.T) {
 		if !strings.Contains(output, expected) {
 			t.Fatalf("jobs view output is missing %q:\n%s", expected, output)
 		}
-	}
-}
-
-func TestInteractiveConfigureSelectsFreeOrCustomModel(t *testing.T) {
-	tests := []struct {
-		name       string
-		input      string
-		wantModel  string
-		wantPrompt string
-	}{
-		{
-			name:       "free",
-			input:      "test-key\ninvalid\nfree\n",
-			wantModel:  "openrouter/free",
-			wantPrompt: "Enter 1 for free or 2 for custom.",
-		},
-		{
-			name:       "custom",
-			input:      "test-key\n2\nanthropic/claude-sonnet-4\n",
-			wantModel:  "anthropic/claude-sonnet-4",
-			wantPrompt: "Model ID:",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			configDirectory := t.TempDir()
-			t.Setenv("PEARL_CONFIG_DIR", configDirectory)
-			var output bytes.Buffer
-			result, err := configureOpenRouterInteractively(
-				strings.NewReader(test.input), &output,
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if result.model != test.wantModel {
-				t.Fatalf("configured model = %q, want %q", result.model, test.wantModel)
-			}
-			if !strings.Contains(output.String(), test.wantPrompt) ||
-				!strings.Contains(output.String(), "Configuration saved.") {
-				t.Fatalf("configure output = %q", output.String())
-			}
-			environment, err := os.ReadFile(result.environmentPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(environment), "test-key") {
-				t.Fatalf("environment file = %q", environment)
-			}
-			settingsContents, err := os.ReadFile(result.settingsPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var settings openrouter_request.Settings
-			if err := json.Unmarshal(settingsContents, &settings); err != nil {
-				t.Fatal(err)
-			}
-			if settings.Model != test.wantModel {
-				t.Fatalf("settings model = %q, want %q", settings.Model, test.wantModel)
-			}
-		})
 	}
 }
 

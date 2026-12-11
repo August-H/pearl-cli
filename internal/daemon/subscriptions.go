@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/August-H/pearl-cli/openrouter_request"
+	"github.com/August-H/pearl-cli/agent"
 )
 
 var ErrSubscriptionInvalid = errors.New("subscription sign-in needs refreshing")
@@ -20,7 +20,7 @@ var ErrSubscriptionInvalid = errors.New("subscription sign-in needs refreshing")
 // CheckClaudeSubscription asks the installed CLI, without a prompt. The bool
 // reports whether it found an account, so unused providers can stay quiet.
 func CheckClaudeSubscription(ctx context.Context) (bool, error) {
-	if BillingFor(openrouter_request.ProviderClaude) == BillingAPI {
+	if BillingFor(agent.ProviderClaude) == BillingAPI {
 		return false, ErrNoPlanLimits
 	}
 	account, err := claudeSignInStatus(ctx)

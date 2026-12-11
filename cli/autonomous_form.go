@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const (
@@ -134,14 +134,12 @@ func autonomousModelName(model store.AutonomousModel) string {
 
 func autonomousProviderName(provider string) string {
 	switch provider {
-	case openrouter_request.ProviderClaude:
+	case agent.ProviderClaude:
 		return "Anthropic"
-	case openrouter_request.ProviderChatGPT:
+	case agent.ProviderChatGPT:
 		return "OpenAI"
-	case openrouter_request.ProviderAntigravity:
+	case agent.ProviderAntigravity:
 		return "Google"
-	case openrouter_request.ProviderOpenRouter:
-		return "OpenRouter"
 	}
 	return provider
 }
@@ -160,9 +158,6 @@ func loadAutonomousModels(ctx context.Context) ([]store.AutonomousModel, int, st
 			continue
 		}
 		provider := row.connection
-		if provider == "" {
-			provider = openrouter_request.ProviderOpenRouter
-		}
 		if row.current {
 			current = len(models)
 		}

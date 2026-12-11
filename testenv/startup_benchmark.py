@@ -94,7 +94,7 @@ def sample(binary):
         # is connected and subscription checks never send a model prompt.
         (config / "model_catalogs.json").write_text(json.dumps({
             "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "catalogs": [{"provider": "openrouter", "models": [{"id": "openrouter/free"}]}],
+            "catalogs": [{"provider": "chatgpt", "models": [{"id": "gpt-6.1-sol"}]}],
         }))
         timings = {}
         try:

@@ -8,10 +8,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/worktree"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const (
@@ -30,7 +30,7 @@ const (
 // alongside it, so it gets a multiple of one job's budget, bounded to avoid runaway
 // cost.
 func autonomousSessionLimit() time.Duration {
-	settings, err := openrouter_request.LoadAgentSettings()
+	settings, err := agent.LoadAgentSettings()
 	if err != nil || settings.Max_job_seconds <= 0 {
 		return autonomousDefaultDuration
 	}
@@ -58,8 +58,8 @@ func validateAutonomousConfig(config *store.AutonomousConfig) error {
 			return errors.New("a model has no ID")
 		}
 		switch model.Provider {
-		case openrouter_request.ProviderOpenRouter, openrouter_request.ProviderChatGPT,
-			openrouter_request.ProviderClaude, openrouter_request.ProviderAntigravity:
+		case agent.ProviderChatGPT,
+			agent.ProviderClaude, agent.ProviderAntigravity:
 		default:
 			return fmt.Errorf("model %q has an unknown provider %q", model.ID, model.Provider)
 		}

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 // fakeACPServer answers Pearl's requests in order. It reads one request at a
@@ -78,7 +78,7 @@ func TestAntigravityRunnerRunsAJob(t *testing.T) {
 	}
 	install, record := fakeACPServer(t, steps, "", 0)
 	seen := map[string]string{}
-	sink := func(event openrouter_request.AgentEvent) error {
+	sink := func(event agent.AgentEvent) error {
 		seen[event.Type] += event.Data + "\n"
 		return nil
 	}
@@ -159,7 +159,7 @@ func TestAntigravityQuestionPausesTheJob(t *testing.T) {
 	}}
 	install, _ := fakeACPServer(t, steps, "", 0)
 	_, err := (AntigravityRunner{Install: &install}).Run(context.Background(), job, nil, state)
-	var inputRequired *openrouter_request.UserInputRequiredError
+	var inputRequired *agent.UserInputRequiredError
 	if !errors.As(err, &inputRequired) {
 		t.Fatalf("err = %v", err)
 	}
@@ -445,7 +445,7 @@ func TestAntigravityHandlesTheRealServersToolUpdates(t *testing.T) {
 	}
 	install, _ := fakeACPServer(t, steps, "", 0)
 	var tools []string
-	sink := func(event openrouter_request.AgentEvent) error {
+	sink := func(event agent.AgentEvent) error {
 		if event.Type == "tool" {
 			tools = append(tools, event.Data)
 		}
@@ -493,7 +493,7 @@ func TestAntigravityRecordsWhatReallyHappened(t *testing.T) {
 	}
 	install, _ := fakeACPServer(t, steps, "", 0)
 	seen := map[string]string{}
-	sink := func(event openrouter_request.AgentEvent) error {
+	sink := func(event agent.AgentEvent) error {
 		seen[event.Type] += event.Data + "\n"
 		return nil
 	}

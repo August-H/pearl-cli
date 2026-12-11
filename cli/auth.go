@@ -8,12 +8,11 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/chatgpt"
 	"github.com/August-H/pearl-cli/internal/daemon"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const authUsage = `Usage:
@@ -206,17 +205,17 @@ func activateChatGPT(ctx context.Context, client *chatgpt.Client) error {
 	if err != nil {
 		return err
 	}
-	settings, _ := openrouter_request.LoadAgentSettings()
+	settings, _ := agent.LoadAgentSettings()
 	chosen := models[0].ID
 	for _, m := range models {
 		if m.ID == settings.ChatGPTModel {
 			chosen = m.ID
 		}
 	}
-	if _, err := openrouter_request.ConfigureChatGPTModel(chosen); err != nil {
+	if _, err := agent.ConfigureChatGPTModel(chosen); err != nil {
 		return err
 	}
-	_, err = openrouter_request.ConfigureProvider(openrouter_request.ProviderChatGPT)
+	_, err = agent.ConfigureProvider(agent.ProviderChatGPT)
 	return err
 }
 
@@ -263,9 +262,9 @@ func printAuthStatus(ctx context.Context, client *chatgpt.Client, all bool) int 
 	}
 	fmt.Println("Claude Code:", connectionStatus(checkClaudeSignIn(ctx), "claude"))
 	fmt.Println("Antigravity:", connectionStatus(daemon.AntigravitySignedIn(), "antigravity"))
-	settings, _ := openrouter_request.LoadAgentSettings()
-	fmt.Println("Billing:", billingLabel(daemon.BillingFor(openrouter_request.AgentProvider(settings))))
-	if model := openrouter_request.AgentModel(settings); model != "" {
+	settings, _ := agent.LoadAgentSettings()
+	fmt.Println("Billing:", billingLabel(daemon.BillingFor(agent.AgentProvider(settings))))
+	if model := agent.AgentModel(settings); model != "" {
 		fmt.Println("Model:", modelLabel(model))
 	}
 	fmt.Println("Manage usage:", chatgpt.UsageURL)
@@ -292,35 +291,4 @@ func connectionStatus(signedIn bool, login string) string {
 		return "signed in"
 	}
 	return "not signed in. Run `pearl auth login " + login + "`."
-}
-
-func runProvider(args []string) int {
-	if len(args) == 0 {
-		settings, _ := openrouter_request.LoadAgentSettings()
-		fmt.Println("Provider:", openrouter_request.AgentProvider(settings))
-		return 0
-	}
-	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
-		fmt.Println("Usage: pearl provider [openrouter|chatgpt]")
-		return 0
-	}
-	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "Usage: pearl provider [openrouter|chatgpt]")
-		return 2
-	}
-	provider := strings.ToLower(strings.TrimSpace(args[0]))
-	if provider == openrouter_request.ProviderClaude || provider == openrouter_request.ProviderAntigravity {
-		return printError("Provider", fmt.Errorf("choose a %s model with `pearl model` instead", provider))
-	}
-	if provider == openrouter_request.ProviderChatGPT {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := activateChatGPT(ctx, newChatGPTClient()); err != nil {
-			return printError("Provider", err)
-		}
-	} else if _, err := openrouter_request.ConfigureProvider(provider); err != nil {
-		return printError("Provider", err)
-	}
-	fmt.Println("Provider:", provider)
-	return 0
 }

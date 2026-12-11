@@ -1,0 +1,151 @@
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const pearlConfigDirectoryEnvironment = "PEARL_CONFIG_DIR"
+
+func pearlConfigFiles(filename string, includeWorkingDirectory bool) []string {
+	var paths []string
+
+	if configDirectory := strings.TrimSpace(
+		os.Getenv(pearlConfigDirectoryEnvironment),
+	); configDirectory != "" {
+		paths = append(paths, filepath.Join(configDirectory, filename))
+	}
+
+	if userConfigDirectory, err := os.UserConfigDir(); err == nil {
+		userPath := filepath.Join(userConfigDirectory, "pearl", filename)
+		if len(paths) == 0 || !strings.EqualFold(paths[0], userPath) {
+			paths = append(paths, userPath)
+		}
+	}
+
+	if includeWorkingDirectory {
+		paths = append(paths, filename)
+	}
+
+	return paths
+}
+
+// EnsureAgentSettings returns Pearl's durable settings file, writing
+// conservative single-agent defaults if there is none. It never reads settings
+// from the working directory: the repository a user happens to be in must not
+// choose their model, limits or sandbox policy.
+func EnsureAgentSettings() (string, error) {
+	targets := pearlConfigFiles("settings.json", false)
+	if len(targets) == 0 {
+		return "", errors.New("could not determine a config directory; set PEARL_CONFIG_DIR")
+	}
+	target := targets[0]
+	if contents, err := os.ReadFile(target); err == nil {
+		if err := validateSettings(contents); err != nil {
+			return "", fmt.Errorf("validate %s: %w", target, err)
+		}
+		return target, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	contents := []byte(`{
+  "username": "",
+  "provider": "` + ProviderChatGPT + `",
+  "max_concurrency": 1,
+  "max_depth": 30,
+  "max_job_seconds": 1800,
+  "max_file_bytes": 4194304,
+  "context_compaction_tokens": 12000,
+  "context_keep_tokens": 4000,
+  "approved_workspace_roots": [],
+  "mode": "default"
+}
+`)
+	if err := validateSettings(contents); err != nil {
+		return "", fmt.Errorf("validate settings: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(target, contents, 0o600); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// ConfigureAgentModel updates the model for the active provider in Pearl's
+// durable settings file and preserves every other setting.
+func ConfigureAgentModel(model string) (string, error) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return "", errors.New("model cannot be empty")
+	}
+	settings, err := LoadAgentSettings()
+	if err == nil {
+		switch AgentProvider(settings) {
+		case ProviderClaude:
+			return configureAgentSetting("claude_model", model)
+		case ProviderAntigravity:
+			return configureAgentSetting("antigravity_model", model)
+		}
+	}
+	return configureAgentSetting("chatgpt_model", model)
+}
+
+func ConfigureChatGPTModel(model string) (string, error) {
+	if strings.TrimSpace(model) == "" {
+		return "", errors.New("ChatGPT model cannot be empty")
+	}
+	return configureAgentSetting("chatgpt_model", strings.TrimSpace(model))
+}
+
+func configureAgentSetting(key, value string) (string, error) {
+	settingsPath, err := EnsureAgentSettings()
+	if err != nil {
+		return "", err
+	}
+	contents, err := os.ReadFile(settingsPath)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", settingsPath, err)
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(contents, &settings); err != nil {
+		return "", fmt.Errorf("decode %s: %w", settingsPath, err)
+	}
+	encodedValue, err := json.Marshal(value)
+	if err != nil {
+		return "", fmt.Errorf("encode %s: %w", key, err)
+	}
+	settings[key] = encodedValue
+	updated, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("encode %s: %w", settingsPath, err)
+	}
+	updated = append(updated, '\n')
+	if err := validateSettings(updated); err != nil {
+		return "", fmt.Errorf("validate %s: %w", settingsPath, err)
+	}
+	if err := os.WriteFile(settingsPath, updated, 0o600); err != nil {
+		return "", fmt.Errorf("write %s: %w", settingsPath, err)
+	}
+	if err := os.Chmod(settingsPath, 0o600); err != nil {
+		return "", fmt.Errorf("secure %s: %w", settingsPath, err)
+	}
+	return settingsPath, nil
+}
+
+func validateSettings(contents []byte) error {
+	var settings Settings
+	if err := json.Unmarshal(contents, &settings); err != nil {
+		return err
+	}
+	if !validProvider(AgentProvider(settings)) {
+		return errors.New("provider must be chatgpt, claude or antigravity")
+	}
+	return nil
+}

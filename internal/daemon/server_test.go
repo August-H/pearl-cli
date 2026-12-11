@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 type serialTestRunner struct {
@@ -31,8 +31,8 @@ type serialTestRunner struct {
 func (r *serialTestRunner) Run(
 	ctx context.Context,
 	job store.Job,
-	events openrouter_request.EventSink,
-	_ openrouter_request.CheckpointStore,
+	events agent.EventSink,
+	_ agent.CheckpointStore,
 ) (string, error) {
 	r.mu.Lock()
 	r.active++
@@ -45,7 +45,7 @@ func (r *serialTestRunner) Run(
 		r.active--
 		r.mu.Unlock()
 	}()
-	if err := events(openrouter_request.AgentEvent{Type: "answer", Data: job.Prompt}); err != nil {
+	if err := events(agent.AgentEvent{Type: "answer", Data: job.Prompt}); err != nil {
 		return "", err
 	}
 	select {

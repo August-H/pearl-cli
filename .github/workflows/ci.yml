@@ -74,8 +74,8 @@ jobs:
         run: go build -trimpath -o /dev/null ./cmd/pearl
       - name: Verify platform fallback build tags
         run: |
-          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build ./agent_functions ./internal/filelock ./internal/goal ./internal/pearlpaths ./internal/resource ./internal/verification ./internal/workspacechanges ./internal/workspacepath ./internal/worktree ./openrouter_request ./cli
-          GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go build ./cli ./openrouter_request ./internal/workspacepath
+          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build ./agent_functions ./internal/filelock ./internal/goal ./internal/pearlpaths ./internal/resource ./internal/verification ./internal/workspacechanges ./internal/workspacepath ./internal/worktree ./agent ./cli
+          GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go build ./cli ./agent ./internal/workspacepath
 
   test:
     strategy:
@@ -136,7 +136,7 @@ jobs:
       - name: Fuzz smoke checks
         if: runner.os == 'Linux'
         run: |
-          go test -run='^$' -fuzz=FuzzOpenRouterStreamParsing -fuzztime=5s ./openrouter_request
+          go test -run='^$' -fuzz=FuzzChatGPTStreamParsing -fuzztime=5s ./agent
           go test -run='^$' -fuzz=FuzzUnifiedDiff -fuzztime=5s ./internal/workspacechanges
           go test -run='^$' -fuzz=FuzzResolveContainment -fuzztime=5s ./internal/workspacepath
       - name: Build CLI (Unix)

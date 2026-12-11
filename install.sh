@@ -84,4 +84,4 @@ case ":$PATH:" in
 esac
 
 echo "Installed $INSTALL_DIR/pearl ${VERSION:+($VERSION)}"
-echo "Next step: run \"pearl configure\" to add your OpenRouter API key."
+echo "Next step: run \"pearl auth login chatgpt\" (or claude / antigravity), then \"pearl model\"."

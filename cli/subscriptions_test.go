@@ -28,7 +28,7 @@ func stubSubscriptionChecks(t *testing.T, settings string) {
 }
 
 func TestSubscriptionsCheckInactiveAccountsAndAllProviders(t *testing.T) {
-	stubSubscriptionChecks(t, `{"provider":"openrouter","model":"openrouter/free"}`)
+	stubSubscriptionChecks(t, `{"provider":"chatgpt","chatgpt_model":"gpt-6.1-sol"}`)
 	credentials := `{"active_client_id":"active","accounts":[
 {"client_id":"active","email":"active@example.com","access_token":"test"},
 {"client_id":"inactive","email":"inactive@example.com","access_token":"test"},
@@ -68,12 +68,16 @@ func TestSubscriptionsCheckInactiveAccountsAndAllProviders(t *testing.T) {
 }
 
 func TestSubscriptionsKeepUnusedProvidersQuietAndWarnOnSelectedSignOut(t *testing.T) {
-	stubSubscriptionChecks(t, `{"provider":"openrouter","model":"openrouter/free"}`)
+	stubSubscriptionChecks(t, `{"provider":"chatgpt","chatgpt_model":"gpt-6.1-sol"}`)
+	credentials := `{"active_client_id":"active","accounts":[{"client_id":"active","email":"active@example.com","access_token":"test"}]}`
+	if err := os.WriteFile(filepath.Join(os.Getenv("PEARL_CONFIG_DIR"), "chatgpt.json"), []byte(credentials), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if warnings := checkSubscriptions(context.Background()); len(warnings) != 0 {
 		t.Fatalf("unused connections = %+v", warnings)
 	}
 	path := filepath.Join(os.Getenv("PEARL_CONFIG_DIR"), "settings.json")
-	if err := os.WriteFile(path, []byte(`{"provider":"claude","model":"openrouter/free"}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"provider":"claude"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	warnings := checkSubscriptions(context.Background())
@@ -92,7 +96,7 @@ func TestSubscriptionsKeepUnusedProvidersQuietAndWarnOnSelectedSignOut(t *testin
 }
 
 func TestSubscriptionProbesRunInParallel(t *testing.T) {
-	stubSubscriptionChecks(t, `{"provider":"openrouter","model":"openrouter/free"}`)
+	stubSubscriptionChecks(t, `{"provider":"claude","claude_model":"opus"}`)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	started := make(chan struct{}, 2)

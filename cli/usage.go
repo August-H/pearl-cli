@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const (
@@ -37,7 +37,7 @@ func runUsage(args []string) int {
 	case len(args) == 1:
 		provider = strings.ToLower(strings.TrimSpace(args[0]))
 		if provider == "gemini" {
-			provider = openrouter_request.ProviderAntigravity
+			provider = agent.ProviderAntigravity
 		}
 	case len(args) > 1:
 		fmt.Fprintln(os.Stderr, usageCommandHelp)
@@ -50,14 +50,12 @@ func runUsage(args []string) int {
 		err   error
 	)
 	switch provider {
-	case openrouter_request.ProviderClaude:
+	case agent.ProviderClaude:
 		usage, err = readClaudeUsage(ctx)
-	case openrouter_request.ProviderChatGPT:
+	case agent.ProviderChatGPT:
 		usage, err = readCodexUsage(ctx)
-	case openrouter_request.ProviderAntigravity:
+	case agent.ProviderAntigravity:
 		usage, err = readAntigravityUsage(ctx)
-	case openrouter_request.ProviderOpenRouter:
-		err = daemon.ErrNoPlanLimits
 	default:
 		fmt.Fprintln(os.Stderr, usageCommandHelp)
 		return 2
@@ -71,7 +69,7 @@ func runUsage(args []string) int {
 		return printError("Usage", err)
 	}
 	printUsage(os.Stdout, provider, usage, time.Now())
-	if provider == openrouter_request.ProviderChatGPT {
+	if provider == agent.ProviderChatGPT {
 		warnIfOtherChatGPTAccount(ctx, usage.Account)
 	}
 	return 0

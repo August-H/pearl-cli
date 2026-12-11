@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/August-H/pearl-cli/openrouter_request"
 	"golang.org/x/term"
 )
 
@@ -31,7 +30,6 @@ type modelRow struct {
 	label    string
 	starred  bool
 	// connection is the provider a signed-in connection serves this model from.
-	// It's empty for OpenRouter's catalog.
 	connection string
 	// Prices are formatted per million tokens; "" means unknown.
 	inputPrice     string
@@ -72,126 +70,6 @@ func modelLabTitle(row modelRow) string {
 		label = "★ " + label
 	}
 	return label
-}
-
-// buildModelRows groups models added within the past calendar year (past six
-// months for starred labs) by provider, newest first. Undated and future-dated
-// models, media models, batch variants, and GPT Pro variants are hidden. The
-// Free Tier router always leads.
-func buildModelRows(
-	models []openrouter_request.OpenRouterModel,
-	currentID string,
-) []modelRow {
-	return buildModelRowsAt(models, currentID, time.Now())
-}
-
-func buildModelRowsAt(
-	models []openrouter_request.OpenRouterModel,
-	currentID string,
-	now time.Time,
-) []modelRow {
-	currentID = strings.TrimSpace(currentID)
-	cutoff := now.AddDate(-1, 0, 0).Unix()
-	starredCutoff := now.AddDate(0, -6, 0).Unix()
-	latest := now.Unix()
-	models = append([]openrouter_request.OpenRouterModel(nil), models...)
-	sort.Slice(models, func(left, right int) bool {
-		lProvider := openrouter_request.ModelProvider(models[left].ID)
-		rProvider := openrouter_request.ModelProvider(models[right].ID)
-		if lProvider != rProvider {
-			return lProvider < rProvider
-		}
-		if models[left].Created != models[right].Created {
-			return models[left].Created > models[right].Created
-		}
-		return models[left].ID < models[right].ID
-	})
-	var rows []modelRow
-	rows = append(rows, modelRow{kind: modelRowHeader, provider: "Pearl"})
-	rows = append(rows, modelRow{
-		kind: modelRowOption, provider: "Pearl",
-		id:          openrouter_request.FreeTierModel,
-		name:        "Free Tier",
-		current:     currentID == openrouter_request.FreeTierModel,
-		inputPrice:  "$0",
-		outputPrice: "$0",
-	})
-	lastProvider := ""
-	seen := map[string]bool{openrouter_request.FreeTierModel: true}
-	for _, model := range models {
-		if model.Created <= 0 || model.Created < cutoff || model.Created > latest {
-			continue
-		}
-		provider := openrouter_request.ModelProvider(model.ID)
-		if modelLabRank(provider) < len(starredModelLabs) && model.Created < starredCutoff {
-			continue
-		}
-		if model.ID == "" || seen[model.ID] || isHiddenCatalogueModel(model) {
-			continue
-		}
-		seen[model.ID] = true
-		if provider != lastProvider {
-			rows = append(rows, modelRow{kind: modelRowHeader, provider: provider})
-			lastProvider = provider
-		}
-		name := strings.TrimSpace(model.Name)
-		rows = append(rows, modelRow{
-			kind: modelRowOption, provider: provider,
-			id:             model.ID,
-			name:           name,
-			context:        openrouter_request.FormatContextLength(model.ContextLength),
-			current:        model.ID == currentID,
-			inputPrice:     openrouter_request.FormatMillionTokenPrice(model.InputPrice),
-			outputPrice:    openrouter_request.FormatMillionTokenPrice(model.OutputPrice),
-			cacheReadPrice: openrouter_request.FormatMillionTokenPrice(model.CacheReadPrice),
-		})
-	}
-	return rows
-}
-
-func isHiddenCatalogueModel(model openrouter_request.OpenRouterModel) bool {
-	for _, output := range model.OutputModalities {
-		if !strings.EqualFold(strings.TrimSpace(output), "text") {
-			return true
-		}
-	}
-	if len(model.InputModalities) > 0 {
-		textInput := false
-		for _, input := range model.InputModalities {
-			textInput = textInput || strings.EqualFold(strings.TrimSpace(input), "text")
-		}
-		if !textInput {
-			return true
-		}
-	}
-	// Older caches lack modality metadata. Hide explicitly named media models
-	// there too, while retaining ordinary chat and custom model IDs.
-	if len(model.OutputModalities) == 0 {
-		for _, token := range strings.FieldsFunc(strings.ToLower(model.ID+" "+model.Name), func(character rune) bool {
-			return !unicode.IsLetter(character) && !unicode.IsDigit(character)
-		}) {
-			switch token {
-			case "image", "video", "audio", "speech", "tts", "transcription", "realtime", "whisper", "lyria":
-				return true
-			}
-		}
-		if strings.Contains(strings.ToLower(model.ID), "nano-banana") {
-			return true
-		}
-	}
-	id := strings.ToLower(strings.TrimSpace(model.ID))
-	if strings.HasSuffix(id, ":batch") {
-		return true
-	}
-	base, _, _ := strings.Cut(id, ":")
-	if strings.HasPrefix(base, "openai/gpt-") {
-		for _, token := range strings.Split(base, "-") {
-			if token == "pro" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // modelSearchText is the model's own name and ID slug, without the lab, so a

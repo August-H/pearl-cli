@@ -15,10 +15,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const serviceLabel = "com.august.pearl"
@@ -30,7 +30,7 @@ func runDaemonCommand(args []string) int {
 	}
 	switch args[0] {
 	case "run":
-		if _, err := openrouter_request.EnsureAgentSettings(); err != nil {
+		if _, err := agent.EnsureAgentSettings(); err != nil {
 			return printError("Settings", err)
 		}
 		paths, err := pearlpaths.Resolve()
@@ -41,7 +41,7 @@ func runDaemonCommand(args []string) int {
 		defer stop()
 		fmt.Println("Pearl daemon listening at", paths.Socket)
 		runner := daemon.HarnessRunner{
-			Pearl: daemon.OpenRouterRunner{}, Codex: daemon.CodexRunner{},
+			Pearl: daemon.PearlRunner{}, Codex: daemon.CodexRunner{},
 			Claude: daemon.ClaudeRunner{}, Antigravity: daemon.AntigravityRunner{},
 		}
 		if err := daemon.Run(ctx, paths, runner); err != nil {

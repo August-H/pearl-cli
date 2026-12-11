@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"text/tabwriter"
 
-	"github.com/August-H/pearl-cli/openrouter_request"
+	"github.com/August-H/pearl-cli/agent"
 )
 
 const skillsUsage = "Usage: pearl skills [list | path]"
@@ -53,7 +53,7 @@ func runSkills(args []string) int {
 		return 2
 	}
 
-	directory, err := openrouter_request.EnsureSkillsDirectory()
+	directory, err := agent.EnsureSkillsDirectory()
 	if err != nil {
 		return printError("Skills", err)
 	}
@@ -70,7 +70,7 @@ func runSkills(args []string) int {
 		}
 	}
 
-	skills, err := openrouter_request.LoadSkills()
+	skills, err := agent.LoadSkills()
 	if err != nil {
 		return printError("Skills", err)
 	}

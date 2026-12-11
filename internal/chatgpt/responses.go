@@ -56,9 +56,10 @@ func PrepareRequest(payload map[string]any) error {
 
 type Response struct {
 	Usage *struct {
-		InputTokens  int64 `json:"input_tokens"`
-		OutputTokens int64 `json:"output_tokens"`
-		TotalTokens  int64 `json:"total_tokens"`
+		InputTokens  int64   `json:"input_tokens"`
+		OutputTokens int64   `json:"output_tokens"`
+		TotalTokens  int64   `json:"total_tokens"`
+		Cost         float64 `json:"cost"`
 	} `json:"usage"`
 	Model  string            `json:"model"`
 	Status string            `json:"status"`
@@ -182,7 +183,7 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 			if tokens == 0 {
 				tokens = usage.InputTokens + usage.OutputTokens
 			}
-			if err := budgets.Report(ctx, budgets.Usage{Tokens: tokens}); err != nil {
+			if err := budgets.Report(ctx, budgets.Usage{Tokens: tokens, CostUSD: usage.Cost}); err != nil {
 				return false, err
 			}
 		}

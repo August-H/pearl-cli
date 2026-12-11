@@ -3,24 +3,20 @@ package daemon
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 type usageJobRunner struct{}
 
-func (usageJobRunner) Run(ctx context.Context, _ store.Job, _ openrouter_request.EventSink, _ openrouter_request.CheckpointStore) (string, error) {
+func (usageJobRunner) Run(ctx context.Context, _ store.Job, _ agent.EventSink, _ agent.CheckpointStore) (string, error) {
 	// The manager must catch exhaustion even if a runner ignores a report error.
 	_ = resource.Report(ctx, resource.Usage{Tokens: 10, CostUSD: 0.5})
 	return "done", nil
@@ -136,61 +132,6 @@ func TestCodexParserReportsUsageWithoutCountingCachedTokensTwice(t *testing.T) {
 	}
 }
 
-func TestCodexProxyRecordsReportedCostAndBlocksAnotherRequest(t *testing.T) {
-	var total resource.Usage
-	var usageLock sync.Mutex
-	ctx := resource.WithBudget(context.Background(), func(context.Context) error {
-		usageLock.Lock()
-		defer usageLock.Unlock()
-		if total.Tokens >= 10 {
-			return resource.ErrBudgetExceeded
-		}
-		return nil
-	}, func(_ context.Context, u resource.Usage) error {
-		usageLock.Lock()
-		defer usageLock.Unlock()
-		total.Tokens += u.Tokens
-		total.CostUSD += u.CostUSD
-		return nil
-	})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"usage":{"input_tokens":8,"output_tokens":2,"cost":0.25}}}`+"\n\n")
-	}))
-	defer upstream.Close()
-	proxy, err := startCodexModelProxyWithBudget(ctx, upstream.URL, "test-key", func(string) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer proxy.close()
-	req, _ := http.NewRequest(http.MethodPost, proxy.baseURL()+"/responses", strings.NewReader(`{}`))
-	req.Header.Set("Authorization", "Bearer "+proxy.key)
-	response, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(io.Discard, response.Body); err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	usageLock.Lock()
-	got := total
-	usageLock.Unlock()
-	if got.Tokens != 10 || got.CostUSD != 0.25 {
-		t.Fatalf("usage %+v", got)
-	}
-	req, _ = http.NewRequest(http.MethodPost, proxy.baseURL()+"/responses", strings.NewReader(`{}`))
-	req.Header.Set("Authorization", "Bearer "+proxy.key)
-	response, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("budget preflight status: %d", response.StatusCode)
-	}
-}
-
 func TestDaemonRejectsNegativeResourceLimitsAtStartup(t *testing.T) {
 	writeCodexTestConfig(t, `{"model":"test/model","max_concurrency":-1}`)
 	directory := socketTempDir(t, "pearl-budget-test-")
@@ -263,7 +204,7 @@ func TestPausedSessionFailsWhenGlobalBudgetIsExhausted(t *testing.T) {
 func TestExternalRunnersPreserveUsageRecordingErrors(t *testing.T) {
 	for _, harness := range []string{store.HarnessClaude, store.HarnessCodex} {
 		t.Run(harness, func(t *testing.T) {
-			writeCodexTestConfig(t, `{"model":"test/model"}`)
+			writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"test/model"}`)
 			state, job := openClaudeJob(t, harness)
 			reportError := errors.New("usage ledger unavailable")
 			ctx := resource.WithBudget(context.Background(), nil, func(context.Context, resource.Usage) error { return reportError })

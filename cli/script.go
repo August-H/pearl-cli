@@ -137,7 +137,6 @@ func commandHelp(args []string) bool {
 		return false
 	}
 	help := map[string]string{
-		"configure": "pearl configure",
 		"dashboard": "pearl dashboard",
 		"daemon":    "pearl daemon <run|start|stop|restart|status|install|uninstall>",
 		"jobs":      "pearl jobs [--all] [--json] [view <job-id>]",

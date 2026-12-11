@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/August-H/pearl-cli/openrouter_request"
+	"github.com/August-H/pearl-cli/agent"
 )
 
 // AgentModel is a model a signed-in CLI offers. Each CLI reports its own list, so
@@ -228,7 +228,7 @@ func claudeControlRequest(ctx context.Context, requestID, subtype string) (json.
 	if err != nil {
 		return nil, fmt.Errorf("connect to Claude Code: %w", err)
 	}
-	stop, err := openrouter_request.StartProcessGroup(command)
+	stop, err := agent.StartProcessGroup(command)
 	if err != nil {
 		return nil, fmt.Errorf("start Claude Code: %w", err)
 	}

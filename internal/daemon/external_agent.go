@@ -12,17 +12,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/workspacepath"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 // externalRun is the setup shared by harnesses that drive a CLI the user
 // installed and signed in to themselves.
 type externalRun struct {
 	ctx       context.Context
-	settings  openrouter_request.Settings
+	settings  agent.Settings
 	sessionID string
 	answer    string
 	prompt    string
@@ -32,8 +32,8 @@ type externalRun struct {
 func startExternalRun(
 	ctx context.Context,
 	job store.Job,
-	events openrouter_request.EventSink,
-	state openrouter_request.CheckpointStore,
+	events agent.EventSink,
+	state agent.CheckpointStore,
 	sessionEvent string,
 ) (*externalRun, context.CancelFunc, error) {
 	release, err := resource.Acquire(ctx)
@@ -46,12 +46,12 @@ func startExternalRun(
 			release()
 		}
 	}()
-	settings, err := openrouter_request.LoadAgentSettings()
+	settings, err := agent.LoadAgentSettings()
 	if err != nil {
 		return nil, nil, err
 	}
 	settings = settings.WithModel(job.AssignedProvider, job.AssignedModel)
-	if err := openrouter_request.ValidateApprovedWorkspace(job.WorkspaceRoot, settings.Approved_workspace_roots); err != nil {
+	if err := agent.ValidateApprovedWorkspace(job.WorkspaceRoot, settings.Approved_workspace_roots); err != nil {
 		return nil, nil, err
 	}
 	if err := workspacepath.CheckJobDirectory(job.ExecutionRoot()); err != nil {
@@ -78,7 +78,7 @@ func startExternalRun(
 		}
 	}
 	var eventLock sync.Mutex
-	lockedEvents := func(event openrouter_request.AgentEvent) error {
+	lockedEvents := func(event agent.AgentEvent) error {
 		if events == nil {
 			return nil
 		}
@@ -87,7 +87,7 @@ func startExternalRun(
 		return events(event)
 	}
 	if answer != "" {
-		if err := lockedEvents(openrouter_request.AgentEvent{Type: codexInputUsedEvent, Data: job.InputToolCallID}); err != nil {
+		if err := lockedEvents(agent.AgentEvent{Type: codexInputUsedEvent, Data: job.InputToolCallID}); err != nil {
 			timeoutCancel()
 			return nil, nil, fmt.Errorf("record answer: %w", err)
 		}
@@ -103,7 +103,7 @@ func startExternalRun(
 	}, cancel, nil
 }
 
-func (r *externalRun) saveTranscript(state openrouter_request.CheckpointStore) {
+func (r *externalRun) saveTranscript(state agent.CheckpointStore) {
 	saved, err := json.Marshal(r.parser.transcript)
 	if err != nil {
 		return
@@ -117,7 +117,7 @@ func (r *externalRun) saveTranscript(state openrouter_request.CheckpointStore) {
 // question for the user when the agent ended its turn with one.
 func (r *externalRun) result() (string, error) {
 	if question := r.parser.question; question != "" {
-		return "", &openrouter_request.UserInputRequiredError{
+		return "", &agent.UserInputRequiredError{
 			ToolCallID: fmt.Sprintf("%s%d", codexQuestionIDPrefix, time.Now().UnixNano()),
 			Question:   question,
 		}
@@ -227,7 +227,7 @@ func agentMayRead(workspace, path string) error {
 	if workspacepath.HasProtectedSegment(path) || workspacepath.HasProtectedSegment(canonical) {
 		return fmt.Errorf("Pearl doesn't let agents read %s because access to .git and .env files is not allowed", path)
 	}
-	if directory, err := openrouter_request.SkillsDirectory(); err == nil && workspacepath.ContainsPath(directory, canonical) {
+	if directory, err := agent.SkillsDirectory(); err == nil && workspacepath.ContainsPath(directory, canonical) {
 		return nil
 	}
 	if workspacepath.Denied(canonical) {

@@ -72,7 +72,7 @@ or build from source: go build -o pearl.exe ./cmd/pearl
     }
     Write-Host "Installed $Target $Version"
 
-    Write-Host 'Next step: run "pearl configure" to add your OpenRouter API key.'
+    Write-Host 'Next step: run "pearl auth login chatgpt" (or claude / antigravity), then "pearl model".'
 } finally {
     Remove-Item -Recurse -Force $TempDir
 }

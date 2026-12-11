@@ -9,15 +9,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
-	"github.com/August-H/pearl-cli/openrouter_request"
 	"golang.org/x/term"
 )
 
 func runModel(args []string) int {
 	var (
 		list    bool
-		free    bool
 		refresh bool
 		setID   string
 	)
@@ -28,8 +27,6 @@ func runModel(args []string) int {
 		switch name {
 		case "--list":
 			list = true
-		case "--free":
-			free = true
 		case "--refresh":
 			refresh = true
 		case "--update-cache":
@@ -42,15 +39,14 @@ func runModel(args []string) int {
 				index++
 				setID = args[index]
 			} else {
-				fmt.Fprintln(os.Stderr, "Usage: pearl model [--list] [--set <model-id>] [--free] [--refresh]")
+				fmt.Fprintln(os.Stderr, "Usage: pearl model [--list] [--set <model-id>] [--refresh]")
 				return 2
 			}
 		case "-h", "--help":
-			fmt.Println("Usage: pearl model [--list] [--set <model-id>] [--free] [--refresh]")
+			fmt.Println("Usage: pearl model [--list] [--set <model-id>] [--refresh]")
 			fmt.Println("  no flags    Open the interactive model picker")
 			fmt.Println("  --list      Print the grouped model list")
 			fmt.Println("  --set ID    Set the model directly")
-			fmt.Println("  --free      Use the Free Tier (openrouter/free)")
 			fmt.Println("  --refresh   Wait for an up-to-date list instead of using the saved one")
 			return 0
 		default:
@@ -58,20 +54,10 @@ func runModel(args []string) int {
 		}
 	}
 	if len(rest) != 0 {
-		fmt.Fprintln(os.Stderr, "Usage: pearl model [--list] [--set <model-id>] [--free] [--refresh]")
-		return 2
-	}
-	if free && setID != "" {
-		fmt.Fprintln(os.Stderr, "Use either --free or --set, not both")
+		fmt.Fprintln(os.Stderr, "Usage: pearl model [--list] [--set <model-id>] [--refresh]")
 		return 2
 	}
 
-	if free {
-		if currentProvider() != openrouter_request.ProviderOpenRouter {
-			return printError("Model", fmt.Errorf("--free is an OpenRouter option; run `pearl provider openrouter` first"))
-		}
-		return setModel(openrouter_request.FreeTierModel)
-	}
 	if setID != "" {
 		if strings.TrimSpace(setID) == "" {
 			fmt.Fprintln(os.Stderr, "Model ID cannot be empty")
@@ -88,20 +74,20 @@ func runModel(args []string) int {
 }
 
 func currentModelID() string {
-	settings, err := openrouter_request.LoadAgentSettings()
+	settings, err := agent.LoadAgentSettings()
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(openrouter_request.AgentModel(settings))
+	return strings.TrimSpace(agent.AgentModel(settings))
 }
 
 func currentProvider() string {
-	settings, _ := openrouter_request.LoadAgentSettings()
-	return openrouter_request.AgentProvider(settings)
+	settings, _ := agent.LoadAgentSettings()
+	return agent.AgentProvider(settings)
 }
 
-// setModel selects a model by ID. A model from a signed-in connection also
-// selects that connection. Otherwise the ID is an OpenRouter one.
+// setModel selects a model by ID from a signed-in connection and selects that
+// connection.
 func setModel(id string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -117,7 +103,7 @@ func setModel(id string) int {
 		rows = connectedModelRows(refreshed, currentProvider(), id)
 		known = modelRowsInclude(rows, id)
 	}
-	if !known && currentProvider() != openrouter_request.ProviderOpenRouter {
+	if !known {
 		if notice := modelCatalogNotice(refreshed); notice != "" {
 			return printError("Model", fmt.Errorf("model %q isn't offered by your signed-in accounts (%s); run `pearl model --list`", id, notice))
 		}
@@ -145,10 +131,10 @@ func modelRowsInclude(rows []modelRow, id string) bool {
 func saveModelChoice(rows []modelRow, id string) (string, error) {
 	for _, row := range rows {
 		if row.kind == modelRowOption && row.id == id && row.connection != "" {
-			return openrouter_request.ConfigureProviderModel(row.connection, id)
+			return agent.ConfigureProviderModel(row.connection, id)
 		}
 	}
-	return openrouter_request.ConfigureAgentModel(id)
+	return agent.ConfigureAgentModel(id)
 }
 
 // modelCatalog is what one sign-in offers.
@@ -168,12 +154,12 @@ var loadModelCatalogs = func(ctx context.Context) []modelCatalog {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	catalogs := []modelCatalog{
-		{lab: "anthropic", provider: openrouter_request.ProviderClaude, login: "claude"},
-		{lab: "openai", provider: openrouter_request.ProviderChatGPT, login: "chatgpt"},
-		{lab: "google", provider: openrouter_request.ProviderAntigravity, login: "antigravity"},
+		{lab: "anthropic", provider: agent.ProviderClaude, login: "claude"},
+		{lab: "openai", provider: agent.ProviderChatGPT, login: "chatgpt"},
+		{lab: "google", provider: agent.ProviderAntigravity, login: "antigravity"},
 	}
 	load := map[string]func(*modelCatalog){
-		openrouter_request.ProviderClaude: func(catalog *modelCatalog) {
+		agent.ProviderClaude: func(catalog *modelCatalog) {
 			installed, signedIn, err := daemon.ClaudeSignInState(ctx)
 			if !installed {
 				return
@@ -187,10 +173,10 @@ var loadModelCatalogs = func(ctx context.Context) []modelCatalog {
 				catalog.models, catalog.err = daemon.ClaudeModels(ctx)
 			}
 		},
-		openrouter_request.ProviderChatGPT: func(catalog *modelCatalog) {
+		agent.ProviderChatGPT: func(catalog *modelCatalog) {
 			*catalog = loadChatGPTCatalog(ctx)
 		},
-		openrouter_request.ProviderAntigravity: func(catalog *modelCatalog) {
+		agent.ProviderAntigravity: func(catalog *modelCatalog) {
 			if _, err := daemon.FindAntigravity(); err == nil && daemon.AntigravitySignedIn() {
 				catalog.connected = true
 				catalog.models, catalog.err = daemon.AntigravityModels(ctx)
@@ -210,7 +196,7 @@ var loadModelCatalogs = func(ctx context.Context) []modelCatalog {
 }
 
 func loadChatGPTCatalog(ctx context.Context) modelCatalog {
-	catalog := modelCatalog{lab: "openai", provider: openrouter_request.ProviderChatGPT, login: "chatgpt"}
+	catalog := modelCatalog{lab: "openai", provider: agent.ProviderChatGPT, login: "chatgpt"}
 	client := newChatGPTClient()
 	accounts, err := client.Accounts(ctx)
 	if err != nil {
@@ -270,31 +256,17 @@ func modelCatalogNotice(catalogs []modelCatalog) string {
 }
 
 // modelChoices returns what `pearl model` offers: the models of every signed-in
-// connection. OpenRouter's catalog is the fallback for people who aren't signed
-// in to any, and it needs OpenRouter selected.
+// connection.
 func modelChoices(ctx context.Context, currentID string, refresh bool) ([]modelRow, string, error) {
 	catalogs := currentModelCatalogs(ctx, refresh)
 	provider := currentProvider()
 	if rows := connectedModelRows(catalogs, provider, currentID); len(rows) > 0 {
 		return rows, modelCatalogNotice(catalogs), nil
 	}
-	if provider != openrouter_request.ProviderOpenRouter {
-		if notice := modelCatalogNotice(catalogs); notice != "" {
-			return nil, "", errors.New(notice)
-		}
-		return nil, "", errors.New("no models are available from your signed-in accounts")
+	if notice := modelCatalogNotice(catalogs); notice != "" {
+		return nil, "", errors.New(notice)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	models, cached, fetchedAt, err := openrouter_request.ResolveModels(ctx, true)
-	if err != nil {
-		return nil, "", err
-	}
-	notice := modelCatalogNotice(catalogs)
-	if cached && !fetchedAt.IsZero() {
-		notice = fmt.Sprintf("Could not refresh · cached list from %s", fetchedAt.Local().Format("2006-01-02 15:04"))
-	}
-	return buildModelRows(models, currentID), notice, nil
+	return nil, "", errors.New("no models are available from your signed-in accounts")
 }
 
 func listModels(currentID string, refresh bool) int {
@@ -344,7 +316,7 @@ func modelDisplayName(id, name string) string {
 	if name == "" || strings.EqualFold(name, id) {
 		return ""
 	}
-	if provider := openrouter_request.ModelProvider(id); strings.HasPrefix(name, provider+": ") {
+	if provider, _, found := strings.Cut(id, "/"); found && strings.HasPrefix(name, provider+": ") {
 		name = strings.TrimPrefix(name, provider+": ")
 	}
 	return name

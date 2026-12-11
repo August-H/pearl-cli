@@ -184,11 +184,13 @@ func TestDisconnectingViewerKeepsJobRunningAndAllowsReattach(t *testing.T) {
 			t.Error("reattaching started another model request")
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"First streamed fragment.\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"First streamed fragment.\"}\n\n")
 		w.(http.Flusher).Flush()
 		select {
 		case <-release:
-			sendCompletion(w, completion{text: " Final streamed fragment."})
+			fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\" Final streamed fragment.\"}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"First streamed fragment. Final streamed fragment.\"}]}}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"fixture/model\",\"output\":[]}}\n\n")
 		case <-r.Context().Done():
 		}
 	}

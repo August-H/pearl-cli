@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 // writeFakeClaude writes a cross-platform CLI helper that records how it was
@@ -44,7 +44,7 @@ func openClaudeJob(t *testing.T, harness string) (*store.Store, store.Job) {
 }
 
 func TestClaudeRunnerStreamsAJobAndAnswersPermissionRequests(t *testing.T) {
-	writeCodexTestConfig(t, `{"model":"openrouter/saved","claude_model":"claude-test-model","max_depth":5}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m","claude_model":"claude-test-model","max_depth":5}`)
 	t.Setenv("CLAUDECODE", "1")
 	state, job := openClaudeJob(t, store.HarnessClaude)
 	inside := filepath.Join(job.WorkspaceRoot, "new.go")
@@ -61,8 +61,8 @@ func TestClaudeRunnerStreamsAJobAndAnswersPermissionRequests(t *testing.T) {
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"All done"}]}}`,
 		`{"type":"result","subtype":"success","is_error":false,"result":"All done","session_id":"session-1"}`,
 	})
-	var events []openrouter_request.AgentEvent
-	sink := func(event openrouter_request.AgentEvent) error {
+	var events []agent.AgentEvent
+	sink := func(event agent.AgentEvent) error {
 		events = append(events, event)
 		return nil
 	}
@@ -135,12 +135,12 @@ func TestClaudeRunnerResumesItsSessionAfterAQuestion(t *testing.T) {
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"PEARL_QUESTION: Which folder?"}]}}`,
 		`{"type":"result","subtype":"success","result":"PEARL_QUESTION: Which folder?"}`,
 	})
-	sink := func(event openrouter_request.AgentEvent) error {
+	sink := func(event agent.AgentEvent) error {
 		_, err := state.AppendEvent(context.Background(), job.ID, event.Type, event.Data)
 		return err
 	}
 	_, err := (ClaudeRunner{Executable: script}).Run(context.Background(), job, sink, state)
-	inputRequired, ok := err.(*openrouter_request.UserInputRequiredError)
+	inputRequired, ok := err.(*agent.UserInputRequiredError)
 	if !ok || inputRequired.Question != "Which folder?" {
 		t.Fatalf("err = %v", err)
 	}
@@ -177,17 +177,17 @@ func TestClaudeToolDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := t.TempDir()
-	skills, err := openrouter_request.SkillsDirectory()
+	skills, err := agent.SkillsDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	none := openrouter_request.CommandPermissions{}
-	open := openrouter_request.CommandPermissions{AllowUnsandboxed: true, AllowNetwork: true}
+	none := agent.CommandPermissions{}
+	open := agent.CommandPermissions{AllowUnsandboxed: true, AllowNetwork: true}
 	for _, test := range []struct {
 		name        string
 		tool        string
 		input       map[string]any
-		permissions openrouter_request.CommandPermissions
+		permissions agent.CommandPermissions
 		allowed     bool
 	}{
 		{"read in workspace", "Read", map[string]any{"file_path": "a.go"}, none, true},
@@ -233,14 +233,14 @@ func TestClaudeToolDecisions(t *testing.T) {
 
 func TestClaudeUsesItsOwnBillingLabel(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
-	settings := openrouter_request.Settings{Model: "openrouter/saved", ClaudeModel: " claude-x ", AntigravityModel: "gemini-x"}
+	settings := agent.Settings{Provider: agent.ProviderChatGPT, ChatGPTModel: "gpt-saved", ClaudeModel: " claude-x ", AntigravityModel: "gemini-x"}
 	if provider, model := harnessBilling(store.HarnessClaude, settings); provider != "claude" || model != "claude-x" {
 		t.Fatalf("claude = %s %s", provider, model)
 	}
 	if provider, model := harnessBilling(store.HarnessAntigravity, settings); provider != "antigravity" || model != "gemini-x" {
 		t.Fatalf("antigravity = %s %s", provider, model)
 	}
-	if provider, model := harnessBilling(store.HarnessCodex, settings); provider != "openrouter" || model != "openrouter/saved" {
+	if provider, model := harnessBilling(store.HarnessCodex, settings); provider != "chatgpt" || model != "gpt-saved" {
 		t.Fatalf("codex = %s %s", provider, model)
 	}
 	t.Setenv("ANTHROPIC_API_KEY", "key")

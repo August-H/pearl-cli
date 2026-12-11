@@ -10,15 +10,15 @@ import (
 func TestTheModelsProviderDecidesTheHarness(t *testing.T) {
 	for provider, want := range map[string]string{
 		"chatgpt": store.HarnessCodex, "claude": store.HarnessClaude,
-		"antigravity": store.HarnessAntigravity, "openrouter": store.HarnessPearl,
+		"antigravity": store.HarnessAntigravity,
 	} {
-		writeCodexTestConfig(t, `{"provider":"`+provider+`","model":"m","max_depth":5}`)
+		writeCodexTestConfig(t, `{"provider":"`+provider+`","chatgpt_model":"m","max_depth":5}`)
 		if got := DefaultHarness(); got != want {
 			t.Errorf("provider %s runs %s, want %s", provider, got, want)
 		}
 	}
 	// An old "harness" setting no longer has any say.
-	writeCodexTestConfig(t, `{"provider":"claude","harness":"codex","model":"m","max_depth":5}`)
+	writeCodexTestConfig(t, `{"provider":"claude","harness":"codex","claude_model":"m","max_depth":5}`)
 	if got := DefaultHarness(); got != store.HarnessClaude {
 		t.Errorf("a leftover harness setting won: %s", got)
 	}
@@ -34,12 +34,12 @@ func TestResolveJobHarness(t *testing.T) {
 		{"retry stays when nothing changed", "chatgpt", store.HarnessCodex, "", store.HarnessCodex},
 		{"answer stays in Claude's session", "chatgpt", store.HarnessClaude, "codex-question-1", store.HarnessClaude},
 		{"answer stays in Antigravity's session", "claude", store.HarnessAntigravity, "followup-1", store.HarnessAntigravity},
-		{"answer stays in Codex while it can run", "openrouter", store.HarnessCodex, "codex-question-1", store.HarnessCodex},
+		{"answer stays in Codex while it can run", "chatgpt", store.HarnessCodex, "codex-question-1", store.HarnessCodex},
 		{"answer moves when Codex has no provider", "claude", store.HarnessCodex, "codex-question-1", store.HarnessClaude},
 		{"answer moves when Pearl has no provider", "antigravity", store.HarnessPearl, "tool-1", store.HarnessAntigravity},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			writeCodexTestConfig(t, `{"provider":"`+test.provider+`","model":"m","max_depth":5}`)
+			writeCodexTestConfig(t, `{"provider":"`+test.provider+`","chatgpt_model":"m","max_depth":5}`)
 			job := store.Job{Harness: test.recorded, InputToolCallID: test.input}
 			if got := resolveJobHarness(job); got != test.want {
 				t.Fatalf("harness = %s, want %s", got, test.want)

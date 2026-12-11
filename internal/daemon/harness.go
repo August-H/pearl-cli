@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 // HarnessRunner sends each job to the runner for the selected model's harness.
@@ -25,8 +25,8 @@ type harnessRecorder interface {
 func (r HarnessRunner) Run(
 	ctx context.Context,
 	job store.Job,
-	events openrouter_request.EventSink,
-	state openrouter_request.CheckpointStore,
+	events agent.EventSink,
+	state agent.CheckpointStore,
 ) (string, error) {
 	if harness := resolveJobHarness(job); harness != job.Harness {
 		job.Harness = harness
@@ -49,14 +49,14 @@ func (r HarnessRunner) Run(
 
 // harnessBilling returns the provider and model to show for a run. Claude Code
 // and Antigravity use their own sign-in, not Pearl's selected provider.
-func harnessBilling(harness string, settings openrouter_request.Settings) (provider, model string) {
+func harnessBilling(harness string, settings agent.Settings) (provider, model string) {
 	switch harness {
 	case store.HarnessClaude:
-		return BillingFor(openrouter_request.ProviderClaude), strings.TrimSpace(settings.ClaudeModel)
+		return BillingFor(agent.ProviderClaude), strings.TrimSpace(settings.ClaudeModel)
 	case store.HarnessAntigravity:
-		return openrouter_request.ProviderAntigravity, strings.TrimSpace(settings.AntigravityModel)
+		return agent.ProviderAntigravity, strings.TrimSpace(settings.AntigravityModel)
 	}
-	return openrouter_request.AgentProvider(settings), openrouter_request.AgentModel(settings)
+	return agent.AgentProvider(settings), agent.AgentModel(settings)
 }
 
 // BillingAPI marks a run paid for with an API key instead of a subscription.
@@ -65,7 +65,7 @@ const BillingAPI = "api"
 // BillingFor returns how a provider's usage is paid for here. Claude Code prefers
 // an API key over the sign-in when it finds one.
 func BillingFor(provider string) string {
-	if provider == openrouter_request.ProviderClaude && strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
+	if provider == agent.ProviderClaude && strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
 		return BillingAPI
 	}
 	return provider
@@ -73,21 +73,21 @@ func BillingFor(provider string) string {
 
 // DefaultHarness returns the harness for the selected model.
 func DefaultHarness() string {
-	settings, err := openrouter_request.LoadAgentSettings()
+	settings, err := agent.LoadAgentSettings()
 	if err != nil {
 		return store.HarnessPearl
 	}
-	return harnessForProvider(openrouter_request.AgentProvider(settings))
+	return harnessForProvider(agent.AgentProvider(settings))
 }
 
 // harnessForProvider is the one place that says which harness runs which models.
 func harnessForProvider(provider string) string {
 	switch provider {
-	case openrouter_request.ProviderChatGPT:
+	case agent.ProviderChatGPT:
 		return store.HarnessCodex
-	case openrouter_request.ProviderClaude:
+	case agent.ProviderClaude:
 		return store.HarnessClaude
-	case openrouter_request.ProviderAntigravity:
+	case agent.ProviderAntigravity:
 		return store.HarnessAntigravity
 	}
 	return store.HarnessPearl

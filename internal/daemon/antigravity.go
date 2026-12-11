@@ -17,11 +17,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/agent_functions"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/verification"
 	"github.com/August-H/pearl-cli/internal/workspacepath"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const (
@@ -168,7 +168,6 @@ func antigravityEnvironment(install AntigravityInstall, profile string, browser 
 		"GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI", "GCLOUD_PROJECT",
 		"CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH", "GEMINI_HOME",
 		"AGY_ACP_FORCE_FILE_STORAGE", "ANTIGRAVITY_HARNESS_PATH", "BROWSER", "PYTHONUNBUFFERED",
-		"OPENROUTER_API_KEY",
 	)
 	temporary := filepath.Join(profile, "tmp")
 	environment = append(environment,
@@ -248,8 +247,8 @@ type AntigravityRunner struct {
 func (r AntigravityRunner) Run(
 	ctx context.Context,
 	job store.Job,
-	events openrouter_request.EventSink,
-	state openrouter_request.CheckpointStore,
+	events agent.EventSink,
+	state agent.CheckpointStore,
 ) (string, error) {
 	var install AntigravityInstall
 	if r.Install != nil {
@@ -274,7 +273,7 @@ func (r AntigravityRunner) Run(
 		return "", err
 	}
 	defer cancel()
-	permissions, err := openrouter_request.LoadCommandPermissions()
+	permissions, err := agent.LoadCommandPermissions()
 	if err != nil {
 		return "", err
 	}
@@ -282,11 +281,11 @@ func (r AntigravityRunner) Run(
 	// it. It needs the network to reach the model, and its commands inherit that.
 	// It runs them in a pseudo-terminal, so they need to be able to open one.
 	execRoot := job.ExecutionRoot()
-	program, arguments, err := openrouter_request.SandboxedTerminalProcess(
+	program, arguments, err := agent.SandboxedTerminalProcess(
 		execRoot, []string{profile}, true, install.Server, antigravityServerArguments(), execRoot,
 	)
 	if err != nil {
-		if !errors.Is(err, openrouter_request.ErrNoSandbox) || !permissions.AllowUnsandboxed {
+		if !errors.Is(err, agent.ErrNoSandbox) || !permissions.AllowUnsandboxed {
 			return "", err
 		}
 		program, arguments = install.Server, antigravityServerArguments()
@@ -343,7 +342,7 @@ func (r AntigravityRunner) Run(
 // system prompt. Skills go in whole since the sandbox hides their folder.
 func antigravityInstructions() string {
 	instructions := codexInstructions
-	skills, _ := openrouter_request.LoadSkills()
+	skills, _ := agent.LoadSkills()
 	remaining := antigravitySkillsMaxBytes
 	for _, skill := range skills {
 		data, err := os.ReadFile(skill.Path)
@@ -1016,7 +1015,7 @@ func startAntigravity(command *exec.Cmd, handler acpHandler, onLog func(string))
 		return nil, nil, fmt.Errorf("connect to Antigravity: %w", err)
 	}
 	command.WaitDelay = 5 * time.Second
-	kill, err := openrouter_request.StartProcessGroup(command)
+	kill, err := agent.StartProcessGroup(command)
 	if err != nil {
 		return nil, nil, fmt.Errorf("start Antigravity: %w", err)
 	}

@@ -22,7 +22,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-printf '%s\n' 'OPENROUTER_API_KEY=dummy-smoke-key' > "$PEARL_CONFIG_DIR/.env"
 "$binary" version
 "$binary" version --json | python3 -c '
 import json, os, sys

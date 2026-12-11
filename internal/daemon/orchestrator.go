@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const (
@@ -433,13 +433,13 @@ func withSelectedModelDefaults(session store.AutonomousSession) store.Autonomous
 	if session.Orchestrator.ID != "" && len(session.AllowedModels) > 0 {
 		return session
 	}
-	settings, err := openrouter_request.LoadAgentSettings()
+	settings, err := agent.LoadAgentSettings()
 	if err != nil {
 		return session
 	}
 	selected := store.AutonomousModel{
-		Provider: openrouter_request.AgentProvider(settings),
-		ID:       openrouter_request.AgentModel(settings),
+		Provider: agent.AgentProvider(settings),
+		ID:       agent.AgentModel(settings),
 	}
 	if session.Orchestrator.ID == "" {
 		session.Orchestrator = selected
@@ -726,19 +726,19 @@ How to run the team:
 // askOrchestrator runs one turn on the model the user chose, with no tools.
 func askOrchestrator(ctx context.Context, session store.AutonomousSession, prompt string, progress orchestratorProgress) (string, error) {
 	switch session.Orchestrator.Provider {
-	case openrouter_request.ProviderClaude:
+	case agent.ProviderClaude:
 		return askClaude(ctx, session.Orchestrator.ID, session.WorkspaceRoot, prompt, progress)
-	case openrouter_request.ProviderAntigravity:
+	case agent.ProviderAntigravity:
 		return askAntigravity(ctx, session.Orchestrator.ID, prompt, progress)
 	}
-	return openrouter_request.Run(ctx, prompt, openrouter_request.RunOptions{
+	return agent.Run(ctx, prompt, agent.RunOptions{
 		Provider:      session.Orchestrator.Provider,
 		Model:         session.Orchestrator.ID,
 		WorkspaceRoot: session.WorkspaceRoot,
 		MaxDuration:   orchestratorAskTimeout,
 		// No tools: the answer comes back as text.
 		OnlyTools: true,
-		Events: func(event openrouter_request.AgentEvent) error {
+		Events: func(event agent.AgentEvent) error {
 			switch event.Type {
 			case "reasoning":
 				progress("thought", event.Data)
@@ -780,7 +780,7 @@ func askClaude(ctx context.Context, model, workspace, prompt string, progress or
 	if err != nil {
 		return "", fmt.Errorf("connect to Claude Code: %w", err)
 	}
-	stop, err := openrouter_request.StartProcessGroup(command)
+	stop, err := agent.StartProcessGroup(command)
 	if err != nil {
 		return "", fmt.Errorf("start Claude Code: %w", err)
 	}
@@ -932,15 +932,15 @@ func askAntigravity(ctx context.Context, model, prompt string, progress orchestr
 		return "", err
 	}
 	scratch := filepath.Join(profile, "tmp")
-	permissions, err := openrouter_request.LoadCommandPermissions()
+	permissions, err := agent.LoadCommandPermissions()
 	if err != nil {
 		return "", err
 	}
-	program, arguments, err := openrouter_request.SandboxedTerminalProcess(
+	program, arguments, err := agent.SandboxedTerminalProcess(
 		scratch, []string{profile}, true, install.Server, antigravityServerArguments(), scratch,
 	)
 	if err != nil {
-		if !errors.Is(err, openrouter_request.ErrNoSandbox) || !permissions.AllowUnsandboxed {
+		if !errors.Is(err, agent.ErrNoSandbox) || !permissions.AllowUnsandboxed {
 			return "", err
 		}
 		program, arguments = install.Server, antigravityServerArguments()

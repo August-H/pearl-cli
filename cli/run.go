@@ -1,13 +1,11 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"slices"
@@ -19,7 +17,6 @@ import (
 
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/verification"
-	"github.com/August-H/pearl-cli/openrouter_request"
 	"golang.org/x/term"
 )
 
@@ -41,11 +38,9 @@ Usage:
     edit <name> [--workspace path]                         Change a folder's directory
     remove <name>                                          Remove a folder and keep its jobs
   pearl run [--detach] <job-id>                            Run or retry a job
-  pearl configure                                          Set the API key and model
   pearl auth login chatgpt|claude|antigravity              Sign in; its models appear in pearl model
   pearl auth [status|accounts|use <id>|logout]             Manage sign-ins and CLI connections
-  pearl provider [openrouter|chatgpt]                      Choose how model usage is billed
-  pearl model [--list] [--set <model-id>] [--free]         Browse and set the model
+  pearl model [--list] [--set <model-id>]                  Browse and set the model
   pearl usage [chatgpt|claude|antigravity]                 Show your plan's usage limits
   pearl accounts                                           Show every signed-in account and its limits
   pearl skills [list | path]                               Open the folder for skill files
@@ -137,10 +132,6 @@ func Run(args []string) int {
 	switch args[0] {
 	case "auth":
 		return runAuth(args[1:])
-	case "provider":
-		return runProvider(args[1:])
-	case "configure":
-		return runConfigure(args[1:])
 	case "model":
 		return runModel(args[1:])
 	case "usage":
@@ -191,145 +182,6 @@ func Run(args []string) int {
 	default:
 		return printInvalidCommand(args[0])
 	}
-}
-
-func runConfigure(args []string) int {
-	if len(args) != 0 {
-		fmt.Fprintln(os.Stderr, "Usage: pearl configure")
-		if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-			return 0
-		}
-		return 2
-	}
-	_, err := configureOpenRouterInteractively(
-		os.Stdin,
-		os.Stdout,
-	)
-	if err != nil {
-		return printError("Configure", err)
-	}
-	return 0
-}
-
-type configureResult struct {
-	environmentPath string
-	settingsPath    string
-	model           string
-}
-
-func configureOpenRouterInteractively(
-	input io.Reader,
-	output io.Writer,
-) (configureResult, error) {
-	reader := bufio.NewReader(input)
-	apiKey, err := promptForOpenRouterAPIKey(input, reader, output)
-	if err != nil {
-		return configureResult{}, err
-	}
-
-	fmt.Fprintln(output, "Choose a model:")
-	fmt.Fprintln(output, "  1) free    openrouter/free")
-	fmt.Fprintln(output, "  2) custom  Enter a model ID")
-	model, err := promptForOpenRouterModel(reader, output)
-	if err != nil {
-		return configureResult{}, err
-	}
-
-	result, err := saveOpenRouterConfiguration(apiKey, model)
-	if err != nil {
-		return configureResult{}, err
-	}
-	fmt.Fprintln(output, "Configuration saved.")
-	fmt.Fprintln(output, "Model:", model)
-	return result, nil
-}
-
-func promptForOpenRouterAPIKey(
-	input io.Reader,
-	reader *bufio.Reader,
-	output io.Writer,
-) (string, error) {
-	for {
-		fmt.Fprint(output, "OpenRouter API key: ")
-		apiKey, hidden, err := readConfigureAPIKey(input, reader)
-		if hidden {
-			fmt.Fprintln(output)
-		}
-		if err != nil {
-			return "", fmt.Errorf("read OpenRouter API key: %w", err)
-		}
-		if apiKey = strings.TrimSpace(apiKey); apiKey != "" {
-			return apiKey, nil
-		}
-		fmt.Fprintln(output, "API key cannot be empty.")
-	}
-}
-
-func readConfigureAPIKey(
-	input io.Reader,
-	reader *bufio.Reader,
-) (string, bool, error) {
-	if file, ok := input.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
-		apiKey, err := term.ReadPassword(int(file.Fd()))
-		return string(apiKey), true, err
-	}
-	apiKey, err := readConfigureLine(reader)
-	return apiKey, false, err
-}
-
-func saveOpenRouterConfiguration(apiKey, model string) (configureResult, error) {
-	environmentPath, err := openrouter_request.ConfigureOpenRouterAPIKey(apiKey)
-	if err != nil {
-		return configureResult{}, err
-	}
-	settingsPath, err := openrouter_request.ConfigureOpenRouterModel(model)
-	if err != nil {
-		return configureResult{}, err
-	}
-	if _, err := openrouter_request.ConfigureProvider(openrouter_request.ProviderOpenRouter); err != nil {
-		return configureResult{}, err
-	}
-	return configureResult{
-		environmentPath: environmentPath,
-		settingsPath:    settingsPath,
-		model:           strings.TrimSpace(model),
-	}, nil
-}
-
-func promptForOpenRouterModel(reader *bufio.Reader, output io.Writer) (string, error) {
-	for {
-		fmt.Fprint(output, "Selection [1-2]: ")
-		choice, err := readConfigureLine(reader)
-		if err != nil {
-			return "", fmt.Errorf("read model selection: %w", err)
-		}
-		switch strings.ToLower(choice) {
-		case "1", "free":
-			return "openrouter/free", nil
-		case "2", "custom":
-			for {
-				fmt.Fprint(output, "Model ID: ")
-				model, err := readConfigureLine(reader)
-				if err != nil {
-					return "", fmt.Errorf("read model ID: %w", err)
-				}
-				if model = strings.TrimSpace(model); model != "" {
-					return model, nil
-				}
-				fmt.Fprintln(output, "Model ID cannot be empty.")
-			}
-		default:
-			fmt.Fprintln(output, "Enter 1 for free or 2 for custom.")
-		}
-	}
-}
-
-func readConfigureLine(reader *bufio.Reader) (string, error) {
-	line, err := reader.ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
-		return "", err
-	}
-	return strings.TrimSpace(line), nil
 }
 
 func createJob(args []string) int {

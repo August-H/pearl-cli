@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/August-H/pearl-cli/openrouter_request"
+	"github.com/August-H/pearl-cli/agent"
 )
 
 // UsageWindow is one limit on a plan.
@@ -73,7 +73,7 @@ func ClaudeUsage(ctx context.Context) (Usage, error) {
 		return Usage{}, ErrClaudeSignedOut
 	}
 	account := Usage{Account: signIn.Email}
-	if BillingFor(openrouter_request.ProviderClaude) == BillingAPI {
+	if BillingFor(agent.ProviderClaude) == BillingAPI {
 		return account, ErrNoPlanLimits
 	}
 	response, err := claudeControlRequest(ctx, "pearl-usage", "get_usage")
@@ -186,7 +186,7 @@ func CodexUsage(ctx context.Context) (Usage, error) {
 	if err != nil {
 		return Usage{}, fmt.Errorf("connect to Codex: %w", err)
 	}
-	stop, err := openrouter_request.StartProcessGroup(command)
+	stop, err := agent.StartProcessGroup(command)
 	if err != nil {
 		return Usage{}, fmt.Errorf("start Codex: %w", err)
 	}

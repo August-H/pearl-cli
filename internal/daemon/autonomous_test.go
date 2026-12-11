@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 var testModels = []store.AutonomousModel{
@@ -60,8 +60,8 @@ type childRunner struct {
 func (r *childRunner) Run(
 	ctx context.Context,
 	job store.Job,
-	_ openrouter_request.EventSink,
-	_ openrouter_request.CheckpointStore,
+	_ agent.EventSink,
+	_ agent.CheckpointStore,
 ) (string, error) {
 	r.lock.Lock()
 	r.running++
@@ -93,7 +93,7 @@ type autonomousFixture struct {
 
 func startAutonomous(t *testing.T, maxSubagents int, script *scriptedOrchestrator, child *childRunner) autonomousFixture {
 	t.Helper()
-	writeCodexTestConfig(t, `{"provider":"openrouter","model":"m"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m"}`)
 	state, err := store.Open(filepath.Join(t.TempDir(), "pearl.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -327,7 +327,7 @@ func TestOrchestratorRetriesAFailedTurnThenFails(t *testing.T) {
 		},
 		Poll: time.Millisecond, RetryDelay: time.Millisecond,
 	}
-	writeCodexTestConfig(t, `{"provider":"openrouter","model":"m"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m"}`)
 	var saved, outcome string
 	_, err := runner.Run(context.Background(), store.AutonomousSession{AllowedModels: testModels, Orchestrator: testModels[0]}, AutonomousTools{
 		ListJobs:     func(context.Context) ([]store.Job, error) { return nil, nil },
@@ -350,7 +350,7 @@ func TestOrchestratorRetriesAFailedTurnThenFails(t *testing.T) {
 
 func TestOrchestratorPausesForTheUsersAnswer(t *testing.T) {
 	child := &childRunner{answer: func(store.Job) (string, error) {
-		return "", &openrouter_request.UserInputRequiredError{ToolCallID: "q", Question: "which one?"}
+		return "", &agent.UserInputRequiredError{ToolCallID: "q", Question: "which one?"}
 	}}
 	script := &scriptedOrchestrator{replies: []func(string) string{
 		reply(decisionWith(orchestratorJobRequest{Model: "claude/opus", Prompt: "ask"})),
@@ -471,7 +471,7 @@ func TestValidateAutonomousConfig(t *testing.T) {
 }
 
 func TestAssignedModelDecidesTheHarnessAndSettings(t *testing.T) {
-	writeCodexTestConfig(t, `{"provider":"openrouter","model":"m","claude_model":"selected"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m","claude_model":"selected"}`)
 	if got := resolveJobHarness(store.Job{AssignedProvider: "claude", AssignedModel: "opus"}); got != store.HarnessClaude {
 		t.Errorf("harness = %q", got)
 	}
@@ -481,10 +481,10 @@ func TestAssignedModelDecidesTheHarnessAndSettings(t *testing.T) {
 	if got := resolveJobHarness(store.Job{AssignedProvider: "antigravity", Harness: store.HarnessClaude, InputToolCallID: "x"}); got != store.HarnessAntigravity {
 		t.Errorf("harness = %q", got)
 	}
-	if got := resolveJobHarness(store.Job{}); got != store.HarnessPearl {
+	if got := resolveJobHarness(store.Job{}); got != store.HarnessCodex {
 		t.Errorf("unassigned harness = %q", got)
 	}
-	settings, err := openrouter_request.LoadAgentSettings()
+	settings, err := agent.LoadAgentSettings()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -595,7 +595,7 @@ func TestStoppingMarksTheOpenTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer state.Close()
-	writeCodexTestConfig(t, `{"provider":"openrouter","model":"m"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m"}`)
 	session, err := state.CreateAutonomousSession(context.Background(), store.AutonomousConfig{
 		Goal: "g", WorkspaceRoot: t.TempDir(), Orchestrator: testModels[0], AllowedModels: testModels, MaxSubagents: 1,
 	})
@@ -637,7 +637,7 @@ func TestStoppingMarksTheOpenTurn(t *testing.T) {
 }
 
 func TestOrchestratorRetriesWhenTheModelGoesSilent(t *testing.T) {
-	writeCodexTestConfig(t, `{"provider":"openrouter","model":"m"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m"}`)
 	calls := 0
 	var saved, outcome string
 	runner := OrchestratorRunner{

@@ -21,10 +21,8 @@ func stubAccounts(t *testing.T) {
 	readCodexUsage = func(context.Context) (daemon.Usage, error) { return daemon.Usage{}, daemon.ErrCodexSignedOut }
 	readAntigravityUsage = func(context.Context) (daemon.Usage, error) { return daemon.Usage{}, daemon.ErrAntigravitySignIn }
 	t.Cleanup(func() { readClaudeUsage, readCodexUsage, readAntigravityUsage = claude, codex, antigravity })
-	t.Setenv("OPENROUTER_API_KEY", "")
-	// Pearl also looks for a key in the user's config folder.
 	t.Setenv("HOME", t.TempDir())
-	writeModelTestSettings(t, `{"provider":"claude","model":"openrouter/free","claude_model":"opus"}`)
+	writeModelTestSettings(t, `{"provider":"claude","claude_model":"opus"}`)
 }
 
 func usageFor(account, plan string, used float64) func(context.Context) (daemon.Usage, error) {
@@ -83,18 +81,11 @@ func TestAccountsLabelsAPIKeys(t *testing.T) {
 	readClaudeUsage = func(context.Context) (daemon.Usage, error) {
 		return daemon.Usage{Account: "claude@example.com"}, daemon.ErrNoPlanLimits
 	}
-	t.Setenv("OPENROUTER_API_KEY", "secret-key-value")
 	output, _ := captureTestStdout(t, func() int { return Run([]string{"accounts"}) })
 	for _, want := range []string{"API (Claude Code) · claude@example.com", apiLimitsNote} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in:\n%s", want, output)
 		}
-	}
-	if strings.Contains(output, "OpenRouter") {
-		t.Errorf("OpenRouter was listed:\n%s", output)
-	}
-	if strings.Contains(output, "secret-key-value") {
-		t.Errorf("the API key was printed:\n%s", output)
 	}
 }
 
@@ -118,7 +109,7 @@ const twoChatGPTAccounts = `{"active_client_id":"a","accounts":[
 
 func TestAccountsMatchesChatGPTAccountsToCodexsLogin(t *testing.T) {
 	stubAccounts(t)
-	writeModelTestSettings(t, `{"provider":"chatgpt","model":"openrouter/free","chatgpt_model":"gpt-6.1-sol"}`)
+	writeModelTestSettings(t, `{"provider":"chatgpt","chatgpt_model":"gpt-6.1-sol"}`)
 	writeChatGPTAccounts(t, twoChatGPTAccounts)
 	readCodexUsage = usageFor("SECOND@example.com", "pro", 40)
 	output, _ := captureTestStdout(t, func() int { return Run([]string{"accounts"}) })

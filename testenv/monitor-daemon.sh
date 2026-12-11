@@ -165,8 +165,6 @@ trap 'exit 143' TERM HUP
 mkdir -m 700 -- "$config_directory"
 cp "$script_directory/settings.json" "$config_directory/settings.json"
 chmod 600 "$config_directory/settings.json"
-printf '%s\n' 'OPENROUTER_API_KEY=disabled-in-daemon-monitor' >"$config_directory/.env"
-chmod 600 "$config_directory/.env"
 
 printf 'Building the test daemon...\n'
 (

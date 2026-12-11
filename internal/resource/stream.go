@@ -6,7 +6,7 @@ import (
 	"io"
 )
 
-// ResponseUsage reads usage from OpenRouter and Responses API stream events.
+// ResponseUsage reads usage from Responses API stream events.
 func ResponseUsage(line []byte) (Usage, bool) {
 	line = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(line), []byte("data:")))
 	var payload struct {

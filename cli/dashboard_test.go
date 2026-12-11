@@ -396,7 +396,7 @@ func TestDashboardHistoryRecallsSentCommandsNewestFirst(t *testing.T) {
 func TestRenderDashboardComposerShowsModelBelowInputBox(t *testing.T) {
 	for _, color := range []bool{false, true} {
 		output := renderDashboardComposer(nil, "", "", 80, color, 0, false,
-			dashboardConfigureInactive, false, "anthropic/claude-opus-5.5", "", 0, 0, 0, true)
+			false, "anthropic/claude-opus-5.5", "", 0, 0, 0, true)
 		lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
 		modelLine := lines[len(lines)-1]
 		if modelLine != "  Model: anthropic/claude-opus-5.5" || !strings.Contains(lines[len(lines)-2], "╯") {
@@ -404,9 +404,9 @@ func TestRenderDashboardComposerShowsModelBelowInputBox(t *testing.T) {
 		}
 	}
 	output := renderDashboardComposer(nil, "", "", 80, false, 0, false,
-		dashboardConfigureInactive, false, "openrouter/free", "codex", 0, 0, 0, true)
+		false, "gpt-6.1-sol", "codex", 0, 0, 0, true)
 	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
-	if last := lines[len(lines)-1]; last != "  Model: openrouter/free · Harness: Codex" {
+	if last := lines[len(lines)-1]; last != "  Model: gpt-6.1-sol · Harness: Codex" {
 		t.Fatalf("model and harness line = %q", last)
 	}
 }
@@ -414,7 +414,7 @@ func TestRenderDashboardComposerShowsModelBelowInputBox(t *testing.T) {
 func TestRenderDashboardComposerHidesSuggestionsWhileRecalling(t *testing.T) {
 	render := func(recalling bool) string {
 		return renderDashboardComposer(nil, "respond", "", 80, false, 0, false,
-			dashboardConfigureInactive, recalling, "", "", 0, 0, 0, true)
+			recalling, "", "", 0, 0, 0, true)
 	}
 	if browsing := render(false); !strings.Contains(browsing, "Open the answer editor") {
 		t.Fatalf("typed command is missing suggestions:\n%s", browsing)
@@ -480,7 +480,7 @@ func TestDashboardCommandSuggestionsFilterNavigateAndFill(t *testing.T) {
 	if len(all) != len(dashboardCommandDescriptions) {
 		t.Fatalf("typing a space returned %d commands, want %d", len(all), len(dashboardCommandDescriptions))
 	}
-	if got := dashboardFillSuggestion(" ", 3); got != "jobs" {
+	if got := dashboardFillSuggestion(" ", 2); got != "jobs" {
 		t.Fatalf("filling from the full command list returned %q, want jobs", got)
 	}
 	for _, suggestion := range all {
@@ -537,8 +537,8 @@ func TestRunAutocompleteUsesRunnableAndRetryableJobIDs(t *testing.T) {
 	if len(filtered) != 1 || filtered[0].usage != "release prep" {
 		t.Fatalf("filtered run suggestions = %#v", filtered)
 	}
-	if got := dashboardFillSuggestionForStepWithJobs(
-		"run rel", dashboardConfigureInactive, 0, jobs,
+	if got := dashboardFillSuggestionWithJobs(
+		"run rel", 0, jobs,
 	); got != `run release\ prep` {
 		t.Fatalf("filled custom job ID = %q", got)
 	}
@@ -612,28 +612,6 @@ func TestDashboardCommandSuggestionsShowItemsAfterEveryCommand(t *testing.T) {
 				t.Fatalf("%q item still includes its top-level command: %q", command.usage, item.usage)
 			}
 		}
-	}
-}
-
-func TestDashboardConfigureModelSuggestions(t *testing.T) {
-	suggestions := dashboardComposerSuggestions("", dashboardConfigureModel)
-	if len(suggestions) != 2 || suggestions[0].usage != "free" ||
-		suggestions[1].usage != "custom" {
-		t.Fatalf("configure model suggestions = %#v", suggestions)
-	}
-	if got := dashboardMoveSuggestionForStep(
-		"", dashboardConfigureModel, 0, -1,
-	); got != 1 {
-		t.Fatalf("moving above free selected %d, want custom", got)
-	}
-	if got := dashboardFillSuggestionForStep(
-		"", dashboardConfigureModel, 1,
-	); got != "custom" {
-		t.Fatalf("filling custom returned %q", got)
-	}
-	if got := dashboardComposerSuggestions("f", dashboardConfigureModel); len(got) != 1 ||
-		got[0].usage != "free" {
-		t.Fatalf("filtered configure model suggestions = %#v", got)
 	}
 }
 
@@ -787,39 +765,6 @@ func TestDashboardPaintsTheModelLineBelowTheTranscript(t *testing.T) {
 	want := "Done.\n\n" + ansiBlue + "[model] a/one:free" + ansiReset + "\n"
 	if !strings.HasSuffix(output, want) {
 		t.Fatalf("model line should be blue after a blank line:\n%q", output)
-	}
-}
-
-func TestRenderDashboardRunsConfigureInsideComposer(t *testing.T) {
-	now := time.Date(2026, time.August, 19, 12, 30, 0, 0, time.UTC)
-	apiKeyOutput := renderDashboardState(
-		nil, now, 80, false, nil, "sk-visible-key", "", 0,
-		dashboardCommandView{configureStep: dashboardConfigureAPIKey},
-	)
-	if strings.Contains(apiKeyOutput, "sk-visible-key") ||
-		!strings.Contains(apiKeyOutput, "••••█") ||
-		!strings.Contains(apiKeyOutput, "Enter to continue") {
-		t.Fatalf("dashboard API-key step =\n%s", apiKeyOutput)
-	}
-
-	modelOutput := renderDashboardState(
-		nil, now, 80, false, nil, "", "", 0,
-		dashboardCommandView{configureStep: dashboardConfigureModel},
-	)
-	for _, expected := range []string{
-		"Choose free or custom", "› free  Use openrouter/free", "custom  Enter a model ID",
-	} {
-		if !strings.Contains(modelOutput, expected) {
-			t.Fatalf("dashboard model step is missing %q:\n%s", expected, modelOutput)
-		}
-	}
-
-	customOutput := renderDashboardState(
-		nil, now, 80, false, nil, "", "", 0,
-		dashboardCommandView{configureStep: dashboardConfigureCustomModel},
-	)
-	if !strings.Contains(customOutput, "OpenRouter model ID") {
-		t.Fatalf("dashboard custom-model step =\n%s", customOutput)
 	}
 }
 
@@ -1004,8 +949,8 @@ func TestDashboardRespondSuggestsPausedJobsAndTheirQuestions(t *testing.T) {
 	if followUp := dashboardCommandSuggestionsWithJobs("respond quick-fox ", jobs); len(followUp) != 0 {
 		t.Fatalf("follow-up suggestions = %#v", followUp)
 	}
-	if got := dashboardFillSuggestionForStepWithJobs(
-		"respond qu", dashboardConfigureInactive, 0, jobs,
+	if got := dashboardFillSuggestionWithJobs(
+		"respond qu", 0, jobs,
 	); got != "respond quiet-otter" {
 		t.Fatalf("Tab filled %q", got)
 	}
@@ -1013,8 +958,8 @@ func TestDashboardRespondSuggestsPausedJobsAndTheirQuestions(t *testing.T) {
 	if len(answer) != 0 {
 		t.Fatalf("answer suggestions = %#v", answer)
 	}
-	if got := dashboardFillSuggestionForStepWithJobs(
-		"respond quiet-otter 80", dashboardConfigureInactive, 0, jobs,
+	if got := dashboardFillSuggestionWithJobs(
+		"respond quiet-otter 80", 0, jobs,
 	); got != "respond quiet-otter 80" {
 		t.Fatalf("Tab changed the answer to %q", got)
 	}
@@ -1053,8 +998,8 @@ func TestDashboardJobIDCommandsSuggestTheJobsTheyAccept(t *testing.T) {
 			t.Errorf("%q suggestions = %q, want %q", value, got, want)
 		}
 	}
-	if got := dashboardFillSuggestionForStepWithJobs(
-		"attach bu", dashboardConfigureInactive, 0, jobs,
+	if got := dashboardFillSuggestionWithJobs(
+		"attach bu", 0, jobs,
 	); got != `attach busy\ bee` {
 		t.Fatalf("Tab filled %q", got)
 	}
@@ -1284,7 +1229,7 @@ func TestDashboardSuggestionsAndFillWorkWithPearlPrefix(t *testing.T) {
 		want     string
 	}{
 		"pearl":                 {selected: 0, want: "pearl run"},
-		"pearl ":                {selected: 3, want: "pearl jobs"},
+		"pearl ":                {selected: 2, want: "pearl jobs"},
 		"pearl r":               {selected: 1, want: "pearl respond"},
 		"Pearl r":               {selected: 1, want: "Pearl respond"},
 		"pearl run ":            {selected: 1, want: "pearl run --detach "},
@@ -1302,13 +1247,13 @@ func TestDashboardSuggestionsAndFillWorkWithPearlPrefix(t *testing.T) {
 	if got := dashboardCommandSuggestionsWithJobs("pearl run rel", jobs); len(got) != 1 || got[0].usage != "release prep" {
 		t.Fatalf("pearl run suggestions = %#v", got)
 	}
-	if got := dashboardFillSuggestionForStepWithJobs("pearl run rel", dashboardConfigureInactive, 0, jobs); got != `pearl run release\ prep` {
+	if got := dashboardFillSuggestionWithJobs("pearl run rel", 0, jobs); got != `pearl run release\ prep` {
 		t.Fatalf("filled pearl run suggestion = %q", got)
 	}
 	if got := dashboardCommandSuggestionsWithJobs("pearl respond ", jobs); len(got) != 1 || got[0].usage != "quiet-otter" {
 		t.Fatalf("pearl respond suggestions = %#v", got)
 	}
-	if got := dashboardFillSuggestionForStepWithJobs("pearl respond qu", dashboardConfigureInactive, 0, jobs); got != "pearl respond quiet-otter" {
+	if got := dashboardFillSuggestionWithJobs("pearl respond qu", 0, jobs); got != "pearl respond quiet-otter" {
 		t.Fatalf("filled pearl respond suggestion = %q", got)
 	}
 	if got := dashboardCommandSuggestionsWithJobs("pearl jobs view rel", jobs); len(got) != 1 || got[0].usage != "release prep" {

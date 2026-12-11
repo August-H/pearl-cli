@@ -63,9 +63,9 @@ func TestJobViewUsesExpandableSectionsWithoutDroppingTranscript(t *testing.T) {
 	}
 }
 
-func TestJobViewShowsFreeTierModelsUnderTranscript(t *testing.T) {
+func TestJobViewShowsRoutedModelsUnderTranscript(t *testing.T) {
 	details := jobDetails{
-		Job:        store.Job{ID: "free-job", Status: store.JobCompleted, Prompt: "hi"},
+		Job:        store.Job{ID: "routed-job", Status: store.JobCompleted, Prompt: "hi"},
 		Transcript: []byte(`[{"role":"user","content":"hi"}]`),
 	}
 	sections, err := buildJobViewSections(details)

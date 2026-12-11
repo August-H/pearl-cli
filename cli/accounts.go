@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/store"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 const (
@@ -107,8 +107,8 @@ func claudeAccountEntries(ctx context.Context, selected string) []accountEntry {
 		return nil
 	}
 	return []accountEntry{accountEntryFromUsage(
-		openrouter_request.ProviderClaude, harnessLabel(store.HarnessClaude), usage, err,
-		selected == openrouter_request.ProviderClaude,
+		agent.ProviderClaude, harnessLabel(store.HarnessClaude), usage, err,
+		selected == agent.ProviderClaude,
 	)}
 }
 
@@ -118,8 +118,8 @@ func antigravityAccountEntries(ctx context.Context, selected string) []accountEn
 		return nil
 	}
 	return []accountEntry{accountEntryFromUsage(
-		openrouter_request.ProviderAntigravity, harnessLabel(store.HarnessAntigravity), usage, err,
-		selected == openrouter_request.ProviderAntigravity,
+		agent.ProviderAntigravity, harnessLabel(store.HarnessAntigravity), usage, err,
+		selected == agent.ProviderAntigravity,
 	)}
 }
 
@@ -127,7 +127,7 @@ func antigravityAccountEntries(ctx context.Context, selected string) []accountEn
 // only to Codex's own login, so only the account Codex is signed in to has any to
 // show. That login gets its own entry when Pearl isn't signed in to it.
 func chatGPTAccountEntries(ctx context.Context, selected string) []accountEntry {
-	provider := openrouter_request.ProviderChatGPT
+	provider := agent.ProviderChatGPT
 	accounts, listErr := newChatGPTClient().Accounts(ctx)
 	usage, err := readCodexUsage(ctx)
 	var entries []accountEntry

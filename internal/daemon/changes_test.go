@@ -8,14 +8,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/workspacechanges"
-	"github.com/August-H/pearl-cli/openrouter_request"
 )
 
 type changingRunner struct{ outcome error }
 
-func (r changingRunner) Run(_ context.Context, job store.Job, _ openrouter_request.EventSink, _ openrouter_request.CheckpointStore) (string, error) {
+func (r changingRunner) Run(_ context.Context, job store.Job, _ agent.EventSink, _ agent.CheckpointStore) (string, error) {
 	// These writes have no editing-tool records, just like shell commands.
 	if err := os.WriteFile(filepath.Join(job.WorkspaceRoot, "existing.txt"), []byte("agent edit\n"), 0o644); err != nil {
 		return "", err
@@ -37,10 +37,10 @@ func TestWorkerCapturesActualChangesOnEveryOutcome(t *testing.T) {
 		{"completed", store.JobCompleted, nil},
 		{"failed", store.JobFailed, errors.New("agent failed")},
 		{"cancelled", store.JobCancelled, context.Canceled},
-		{"paused", store.JobWaitingInput, &openrouter_request.UserInputRequiredError{ToolCallID: "question", Question: "continue?"}},
+		{"paused", store.JobWaitingInput, &agent.UserInputRequiredError{ToolCallID: "question", Question: "continue?"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			writeCodexTestConfig(t, `{"provider":"openrouter","model":"m"}`)
+			writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m"}`)
 			path := filepath.Join(t.TempDir(), "pearl.db")
 			state, err := store.Open(path)
 			if err != nil {
@@ -88,7 +88,7 @@ func TestWorkerCapturesActualChangesOnEveryOutcome(t *testing.T) {
 }
 
 func TestRetryDiffExcludesInterveningEdits(t *testing.T) {
-	writeCodexTestConfig(t, `{"provider":"openrouter","model":"m"}`)
+	writeCodexTestConfig(t, `{"provider":"chatgpt","chatgpt_model":"m"}`)
 	state, err := store.Open(filepath.Join(t.TempDir(), "pearl.db"))
 	if err != nil {
 		t.Fatal(err)
