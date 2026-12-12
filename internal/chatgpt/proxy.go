@@ -85,10 +85,9 @@ func (c *Client) StartProxy(ctx context.Context) (*Proxy, error) {
 			http.Error(w, "ChatGPT request failed", http.StatusBadGateway)
 			return
 		}
-		usageReader := &budgets.UsageReader{Body: resp.Body, Report: func(u budgets.Usage) error { return budgets.Report(ctx, u) }}
+		resp.Body = &budgets.UsageReader{Body: resp.Body, Report: func(u budgets.Usage) error { return budgets.Report(ctx, u) }}
 		// Closing the reader reports usage seen before an interrupted stream.
-		defer usageReader.Close()
-		resp.Body = usageReader
+		defer resp.Body.Close()
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.WriteHeader(resp.StatusCode)
 		buffer := make([]byte, 32<<10)

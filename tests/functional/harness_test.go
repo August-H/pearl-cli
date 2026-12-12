@@ -25,6 +25,7 @@ import (
 	_ "github.com/August-H/pearl-cli/cli"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
+	"github.com/klauspost/compress/zstd"
 )
 
 var pearlBinary string
@@ -227,7 +228,18 @@ func newFixture(t *testing.T) *fixture {
 			Model string            `json:"model"`
 			Input []json.RawMessage `json:"input"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		var body io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "zstd" {
+			decoder, err := zstd.NewReader(r.Body)
+			if err != nil {
+				t.Errorf("open compressed provider request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer decoder.Close()
+			body = decoder
+		}
+		if err := json.NewDecoder(body).Decode(&payload); err != nil {
 			t.Errorf("decode provider request: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
