@@ -2,7 +2,6 @@ package chatgpt
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -166,20 +165,10 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 	if err != nil {
 		return result, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL()+"/responses", bytes.NewReader(body))
-	if err != nil {
-		return result, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
 	if client == nil {
 		client = c.httpClient()
 	}
-	// Do not follow redirects with account credentials.
-	copyClient := *client
-	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := copyClient.Do(req)
+	resp, err := c.postResponses(ctx, client, token, body)
 	if err != nil {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
