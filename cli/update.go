@@ -81,7 +81,7 @@ func runUpdate(args []string) int {
 func reportLatestRelease() int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	release, err := fetchLatestRelease(ctx)
+	release, err := fetchLatestRelease(ctx, nil)
 	if err != nil {
 		return printError("Update", err)
 	}
@@ -110,7 +110,7 @@ func installLatestRelease(force bool) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	release, err := fetchLatestRelease(ctx)
+	release, err := fetchLatestRelease(ctx, nil)
 	if err != nil {
 		return printError("Update", err)
 	}
@@ -209,7 +209,20 @@ func checkUpdateRedirect(req *http.Request, via []*http.Request) error {
 	return validateUpdateURL(req.URL.String())
 }
 
-func fetchLatestRelease(ctx context.Context) (*updateRelease, error) {
+func validReleaseETag(tag string) bool {
+	tag = strings.TrimPrefix(tag, "W/")
+	if len(tag) < 2 || len(tag) > 256 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for _, char := range tag[1 : len(tag)-1] {
+		if char < '!' || char == '"' || char > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func fetchLatestRelease(ctx context.Context, cached *savedUpdateCheck) (*updateRelease, error) {
 	if err := validateUpdateURL(updateReleaseURL); err != nil {
 		return nil, err
 	}
@@ -218,11 +231,20 @@ func fetchLatestRelease(ctx context.Context) (*updateRelease, error) {
 		return nil, err
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
+	if cached != nil && validReleaseETag(cached.ETag) && startupReleaseInstallable(&cached.Release) {
+		request.Header.Set("If-None-Match", cached.ETag)
+	}
 	response, err := updateHTTPClient.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("reach github.com: %w", err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotModified && cached != nil && request.Header.Get("If-None-Match") != "" {
+		if tag := response.Header.Get("ETag"); tag != "" {
+			cached.ETag = tag
+		}
+		return &cached.Release, nil
+	}
 	if response.StatusCode == http.StatusNotFound {
 		return nil, fmt.Errorf("no published releases found at https://github.com/%s/releases", updateRepository)
 	}
@@ -235,6 +257,9 @@ func fetchLatestRelease(ctx context.Context) (*updateRelease, error) {
 	}
 	if strings.TrimSpace(release.TagName) == "" {
 		return nil, errors.New("latest release has no tag name")
+	}
+	if cached != nil {
+		cached.ETag = response.Header.Get("ETag")
 	}
 	return &release, nil
 }

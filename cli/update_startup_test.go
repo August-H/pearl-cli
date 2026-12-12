@@ -65,6 +65,52 @@ func TestStartupUpdateFetchesAndCachesRelease(t *testing.T) {
 	}
 }
 
+func TestStartupUpdateRevalidatesExpiredRelease(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "updates.json")
+	now := time.Now().UTC()
+	const validator = `W/"release-2"`
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(output http.ResponseWriter, request *http.Request) {
+		requests++
+		tag := request.Header.Get("If-None-Match")
+		switch requests {
+		case 1:
+			if tag != "" {
+				t.Error("validated an empty cache")
+			}
+			output.Header().Set("ETag", validator)
+			_ = json.NewEncoder(output).Encode(startupTestRelease("v0.2.0"))
+		case 2, 3:
+			if tag != validator {
+				t.Errorf("validator = %q, want %q", tag, validator)
+			}
+			if requests == 2 {
+				output.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_ = json.NewEncoder(output).Encode(startupTestRelease("v0.3.0"))
+		default:
+			t.Error("unexpected revalidation")
+		}
+	}))
+	defer server.Close()
+	restoreUpdateEndpoints(t, server.URL, server.Client())
+	check := func(at time.Time, want string) {
+		t.Helper()
+		release := startupUpdateRelease(t.Context(), path, "0.1.0", at)
+		if release == nil || release.TagName != want {
+			t.Fatalf("release = %+v, want %s", release, want)
+		}
+	}
+	check(now, "v0.2.0")
+	check(now.Add(startupUpdateMaxAge), "v0.2.0")
+	check(now.Add(startupUpdateMaxAge+time.Hour), "v0.2.0")
+	check(now.Add(2*startupUpdateMaxAge), "v0.3.0")
+	if requests != 3 || readUpdateCheck(path).ETag != "" {
+		t.Fatal("did not renew cache freshness or clear obsolete validator")
+	}
+}
+
 func TestStartupUpdateRefreshesExpiredAndInvalidCache(t *testing.T) {
 	now := time.Now().UTC()
 	for _, test := range []struct {
@@ -73,6 +119,8 @@ func TestStartupUpdateRefreshesExpiredAndInvalidCache(t *testing.T) {
 	}{
 		{name: "missing"},
 		{name: "invalid JSON", content: "{broken"},
+		{name: "validator without release", content: `{"etag":"\"orphan\""}`},
+		{name: "wildcard validator", content: updateCheckJSON(t, savedUpdateCheck{Release: startupTestRelease("v0.1.0"), ETag: "*"})},
 		{name: "partially decoded JSON", content: `{"last_checked_at":"2099-01-01T00:00:00Z","release":false}`},
 		{name: "expired", content: updateCheckJSON(t, savedUpdateCheck{Release: startupTestRelease("v0.1.0"), LastCheckedAt: now.Add(-startupUpdateMaxAge)})},
 		{name: "clock moved backwards", content: updateCheckJSON(t, savedUpdateCheck{LastCheckedAt: now.Add(time.Hour)})},
@@ -87,6 +135,9 @@ func TestStartupUpdateRefreshesExpiredAndInvalidCache(t *testing.T) {
 			requests := 0
 			server := httptest.NewServer(http.HandlerFunc(func(output http.ResponseWriter, request *http.Request) {
 				requests++
+				if request.Header.Get("If-None-Match") != "" {
+					t.Error("sent a validator without a usable cached release")
+				}
 				_ = json.NewEncoder(output).Encode(startupTestRelease("v0.3.0"))
 			}))
 			defer server.Close()

@@ -23,6 +23,7 @@ const (
 
 type savedUpdateCheck struct {
 	Release          updateRelease `json:"release"`
+	ETag             string        `json:"etag,omitempty"`
 	LastCheckedAt    time.Time     `json:"last_checked_at"`
 	DismissedVersion string        `json:"dismissed_version,omitempty"`
 }
@@ -84,7 +85,7 @@ func startupUpdateRelease(ctx context.Context, path, current string, now time.Ti
 	saved := readUpdateCheck(path)
 	if saved.LastCheckedAt.IsZero() || now.Before(saved.LastCheckedAt) ||
 		now.Sub(saved.LastCheckedAt) >= startupUpdateMaxAge {
-		if release, err := fetchLatestRelease(ctx); err == nil {
+		if release, err := fetchLatestRelease(ctx, &saved); err == nil {
 			if !startupReleaseInstallable(release) {
 				return nil
 			}
