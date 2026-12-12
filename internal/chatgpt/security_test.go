@@ -25,11 +25,12 @@ import (
 )
 
 // loginWithCallback runs Login and delivers the callback built by mutate.
-func loginWithCallback(t *testing.T, c *Client, mutate func(callback *url.URL, q url.Values) *http.Request) (error, *http.Response) {
+func loginWithCallback(t *testing.T, c *Client, mutate func(callback *url.URL, q url.Values) *http.Request) (int, http.Header, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	var callbackResp *http.Response
+	var status int
+	var header http.Header
 	err := c.Login(ctx, "", func(address string) error {
 		u, _ := url.Parse(address)
 		callback, _ := url.Parse(u.Query().Get("redirect_uri"))
@@ -41,14 +42,14 @@ func loginWithCallback(t *testing.T, c *Client, mutate func(callback *url.URL, q
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		callbackResp = resp
+		status, header = resp.StatusCode, resp.Header
 		if resp.StatusCode != http.StatusOK {
 			// The callback was rejected, so no result will arrive; end the login.
 			return fmt.Errorf("callback rejected with HTTP %d", resp.StatusCode)
 		}
 		return nil
 	})
-	return err, callbackResp
+	return status, header, err
 }
 
 func TestSecurityCallbackRejectsHostMismatchAndDuplicateParameters(t *testing.T) {
@@ -86,11 +87,11 @@ func TestSecurityCallbackRejectsHostMismatchAndDuplicateParameters(t *testing.T)
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
 			c := NewClient()
-			err, resp := loginWithCallback(t, c, test.mutate)
-			if resp == nil || resp.StatusCode != test.status {
-				t.Fatalf("callback response = %+v, want %d", resp, test.status)
+			status, header, err := loginWithCallback(t, c, test.mutate)
+			if status != test.status {
+				t.Fatalf("callback status = %d, want %d (login error: %v)", status, test.status, err)
 			}
-			if test.name == "host" && resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			if test.name == "host" && header.Get("X-Content-Type-Options") != "nosniff" {
 				t.Error("callback response is missing nosniff")
 			}
 			if err == nil {
@@ -102,14 +103,14 @@ func TestSecurityCallbackRejectsHostMismatchAndDuplicateParameters(t *testing.T)
 
 func TestSecurityCallbackSetsSafeResponseHeaders(t *testing.T) {
 	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
-	_, resp := loginWithCallback(t, NewClient(), func(callback *url.URL, q url.Values) *http.Request {
+	_, header, err := loginWithCallback(t, NewClient(), func(callback *url.URL, q url.Values) *http.Request {
 		q.Set("error", "access_denied")
 		callback.RawQuery = q.Encode()
 		req, _ := http.NewRequest("GET", callback.String(), nil)
 		return req
 	})
-	if resp == nil || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("callback headers = %v", resp)
+	if header.Get("Content-Type") != "text/plain; charset=utf-8" || header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("callback headers = %v (login error: %v)", header, err)
 	}
 }
 
@@ -129,7 +130,7 @@ func TestSecurityLoginDoesNotPersistRegistrationBeforeVerifiedExchange(t *testin
 			}))
 			defer server.Close()
 			c := &Client{issuerURL: server.URL}
-			err, _ := loginWithCallback(t, c, func(callback *url.URL, q url.Values) *http.Request {
+			_, _, err := loginWithCallback(t, c, func(callback *url.URL, q url.Values) *http.Request {
 				q.Set("client_id", test.clientID)
 				callback.RawQuery = q.Encode()
 				req, _ := http.NewRequest("GET", callback.String(), nil)

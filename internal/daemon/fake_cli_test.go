@@ -108,7 +108,7 @@ func writeFakeCLIBinary(t *testing.T, directory, name string, spec fakeCLISpec) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Link(executable, target); err != nil {
+		if runtime.GOOS == "windows" || os.Link(executable, target) != nil {
 			src, openErr := os.Open(executable)
 			if openErr != nil {
 				t.Fatal(openErr)

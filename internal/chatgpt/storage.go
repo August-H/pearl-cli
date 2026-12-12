@@ -91,35 +91,43 @@ func (c *Client) withCredentials(ctx context.Context, fn func(string, *credentia
 		}
 	}
 	defer filelock.Unlock(lock)
-	path := filepath.Join(paths.Directory, "chatgpt.json")
 	var saved credentials
-	file, err := openNoFollow(path, os.O_RDONLY, 0)
-	if err == nil {
-		defer file.Close()
-		info, err := file.Stat()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return errors.New("ChatGPT credentials file must be a regular file")
-		}
-		if err := verifyCredentialFileMode(info); err != nil {
-			return err
-		}
-		data, err := io.ReadAll(io.LimitReader(file, maxCredentialsBytes+1))
-		if err != nil {
-			return err
-		}
-		if len(data) > maxCredentialsBytes {
-			return errors.New("ChatGPT credentials file exceeds maximum size")
-		}
-		if err := json.Unmarshal(data, &saved); err != nil {
-			return fmt.Errorf("read ChatGPT credentials: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := loadCredentials(filepath.Join(paths.Directory, "chatgpt.json"), &saved); err != nil {
 		return err
 	}
 	return fn(paths.Directory, &saved)
+}
+
+func loadCredentials(path string, saved *credentials) error {
+	file, err := openNoFollow(path, os.O_RDONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("ChatGPT credentials file must be a regular file")
+	}
+	if err := verifyCredentialFileMode(info); err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxCredentialsBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxCredentialsBytes {
+		return errors.New("ChatGPT credentials file exceeds maximum size")
+	}
+	if err := json.Unmarshal(data, saved); err != nil {
+		return fmt.Errorf("read ChatGPT credentials: %w", err)
+	}
+	return nil
 }
 
 func saveCredentials(dir string, saved *credentials) error {

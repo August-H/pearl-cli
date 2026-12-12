@@ -37,6 +37,16 @@ func ensureNotSymlink(path string) error {
 	return nil
 }
 
+func sqliteDSN(path string) string {
+	path = filepath.ToSlash(path)
+	return (&url.URL{
+		Scheme:   "file",
+		OmitHost: !strings.HasPrefix(path, "/"),
+		Path:     path,
+		RawQuery: "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL",
+	}).String()
+}
+
 func Open(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("database path cannot be empty")
@@ -53,12 +63,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 
-	dsn := (&url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(path),
-		RawQuery: "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL",
-	}).String()
-	db, err := sql.Open("sqlite3", dsn)
+	db, err := sql.Open("sqlite3", sqliteDSN(path))
 	if err != nil {
 		return nil, err
 	}
