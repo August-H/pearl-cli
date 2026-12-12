@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
@@ -20,7 +21,41 @@ import (
 )
 
 type daemonClient struct {
-	http *http.Client
+	http      *http.Client
+	mu        sync.Mutex
+	snapshots [4]daemonSnapshot
+}
+
+const maxSnapshotBytes = 2 << 20
+
+type daemonSnapshot struct {
+	path string
+	tag  string
+	body []byte
+}
+
+func (c *daemonClient) snapshot(path string) daemonSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, snapshot := range c.snapshots {
+		if snapshot.path == path {
+			return snapshot
+		}
+	}
+	return daemonSnapshot{}
+}
+
+func (c *daemonClient) remember(snapshot daemonSnapshot) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for index, previous := range c.snapshots {
+		if previous.path == snapshot.path {
+			c.snapshots[index] = snapshot
+			return
+		}
+	}
+	copy(c.snapshots[1:], c.snapshots[:])
+	c.snapshots[0] = snapshot
 }
 
 type jobDetails struct {
@@ -66,11 +101,21 @@ func (c *daemonClient) request(
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	var previous daemonSnapshot
+	if method == http.MethodGet && output != nil {
+		previous = c.snapshot(path)
+		if previous.tag != "" {
+			request.Header.Set("If-None-Match", previous.tag)
+		}
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		return fmt.Errorf("Pearl daemon is unavailable: %w", err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotModified && previous.tag != "" {
+		return json.Unmarshal(previous.body, output)
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		var daemonError struct {
 			Error string `json:"error"`
@@ -81,6 +126,20 @@ func (c *daemonClient) request(
 		return fmt.Errorf("Pearl daemon returned %s", response.Status)
 	}
 	if output == nil || response.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if tag := response.Header.Get("ETag"); method == http.MethodGet && tag != "" {
+		data, err := io.ReadAll(io.LimitReader(response.Body, maxSnapshotBytes+1))
+		if err != nil {
+			return err
+		}
+		if len(data) > maxSnapshotBytes {
+			return json.NewDecoder(io.MultiReader(bytes.NewReader(data), response.Body)).Decode(output)
+		}
+		if err := json.Unmarshal(data, output); err != nil {
+			return err
+		}
+		c.remember(daemonSnapshot{path: path, tag: tag, body: data})
 		return nil
 	}
 	return json.NewDecoder(response.Body).Decode(output)
