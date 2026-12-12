@@ -57,7 +57,20 @@ type ProviderUsage struct {
 	CacheWrite int64 `json:"cache_creation_input_tokens"`
 }
 
-func (u ProviderUsage) Total() int64 { return u.Input + u.Output + u.CacheRead + u.CacheWrite }
+// Valid reports whether every token count is non-negative.
+func (u ProviderUsage) Valid() bool {
+	return u.Input >= 0 && u.Output >= 0 && u.CacheRead >= 0 && u.CacheWrite >= 0
+}
+
+// Total sums the token counts. It fails closed: a negative field yields -1,
+// which Report rejects as invalid, and overflow saturates at math.MaxInt64 so
+// the budget is exhausted rather than wrapped.
+func (u ProviderUsage) Total() int64 {
+	if !u.Valid() {
+		return -1
+	}
+	return saturatingSum(u.Input, u.Output, u.CacheRead, u.CacheWrite)
+}
 
 type limiterKey struct{}
 

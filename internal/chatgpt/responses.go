@@ -40,10 +40,15 @@ func PrepareRequest(payload map[string]any) error {
 			switch tool["type"] {
 			case "function", "custom":
 				functions = append(functions, tool)
-			case "namespace", "web_search", "web_search_preview":
+			case "namespace":
+				if err := validateNamespaceTools(tool["tools"]); err != nil {
+					return err
+				}
+				tools = append(tools, tool)
+			case "web_search", "web_search_preview":
 				tools = append(tools, tool)
 			default:
-				return fmt.Errorf("tool %v is not supported by ChatGPT plan usage", tool["type"])
+				return fmt.Errorf("tool %s is not supported by ChatGPT plan usage", describeToolType(tool["type"]))
 			}
 		}
 		if len(functions) > 0 {
@@ -53,6 +58,45 @@ func PrepareRequest(payload map[string]any) error {
 	}
 	return nil
 }
+
+// validateNamespaceTools allows only function and custom tools in a namespace.
+func validateNamespaceTools(raw any) error {
+	if raw == nil {
+		return nil
+	}
+	nested, ok := raw.([]any)
+	if !ok {
+		return errors.New("invalid ChatGPT namespace tool definitions")
+	}
+	for _, entry := range nested {
+		tool, ok := entry.(map[string]any)
+		if !ok {
+			return errors.New("invalid ChatGPT namespace tool definitions")
+		}
+		switch tool["type"] {
+		case "function", "custom":
+		default:
+			return fmt.Errorf("namespace tool %s is not supported by ChatGPT plan usage", describeToolType(tool["type"]))
+		}
+	}
+	return nil
+}
+
+// describeToolType never reflects unbounded or unsafe caller-provided text.
+func describeToolType(value any) string {
+	s, ok := value.(string)
+	if !ok || !safeDiagnostic(s) || len(s) > 64 {
+		return "(unrecognized type)"
+	}
+	return fmt.Sprintf("%q", s)
+}
+
+const (
+	maxResponseStreamBytes = 64 << 20
+	maxEventDataBytes      = 16 << 20
+	maxRetainedItems       = 1024
+	maxRetainedItemBytes   = 32 << 20
+)
 
 type Response struct {
 	Usage *struct {
@@ -129,6 +173,9 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
+	if client == nil {
+		client = c.httpClient()
+	}
 	// Do not follow redirects with account credentials.
 	copyClient := *client
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -154,18 +201,21 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 		}
 		return result, &RequestError{Status: resp.StatusCode, Code: failure.Error.Code, Param: failure.Error.Param, RequestID: resp.Header.Get("X-Request-ID"), Cause: ResponseError(resp.StatusCode, failure.Error.Code)}
 	}
-	scanner := bufio.NewScanner(resp.Body)
+	scanner := bufio.NewScanner(io.LimitReader(resp.Body, maxResponseStreamBytes))
 	scanner.Buffer(make([]byte, 64<<10), 8<<20)
 	var data []string
+	dataBytes := 0
 	// ChatGPT plan streams can omit output from response.completed. Retain the
 	// completed items as they arrive so tool calls and answers are not lost.
 	items := make(map[int]json.RawMessage)
+	itemBytes := 0
 	consume := func() (bool, error) {
 		if len(data) == 0 {
 			return false, nil
 		}
 		raw := strings.Join(data, "\n")
 		data = nil
+		dataBytes = 0
 		var event struct {
 			Type        string          `json:"type"`
 			Delta       string          `json:"delta"`
@@ -191,6 +241,14 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 		case "response.output_item.done":
 			if len(event.Item) == 0 || string(event.Item) == "null" {
 				return false, errors.New("ChatGPT stream returned an empty output item")
+			}
+			previous, replaced := items[event.OutputIndex]
+			if !replaced && len(items) >= maxRetainedItems {
+				return false, errors.New("ChatGPT stream returned too many output items")
+			}
+			itemBytes += len(event.Item) - len(previous)
+			if itemBytes > maxRetainedItemBytes {
+				return false, errors.New("ChatGPT stream output exceeded the size limit")
 			}
 			items[event.OutputIndex] = event.Item
 		case "response.output_text.delta", "response.refusal.delta":
@@ -238,7 +296,12 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 			continue
 		}
 		if value, ok := strings.CutPrefix(line, "data:"); ok {
-			data = append(data, strings.TrimPrefix(value, " "))
+			value = strings.TrimPrefix(value, " ")
+			dataBytes += len(value) + 1
+			if dataBytes > maxEventDataBytes {
+				return result, errors.New("ChatGPT stream event exceeded the size limit")
+			}
+			data = append(data, value)
 		}
 	}
 	if err := scanner.Err(); err != nil {

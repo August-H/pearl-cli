@@ -72,6 +72,7 @@ type Job struct {
 	Error               string     `json:"error,omitempty"`
 	CancelRequested     bool       `json:"cancel_requested"`
 	Question            string     `json:"question,omitempty"`
+	HumanOnly           bool       `json:"human_only,omitempty"`
 	InputToolCallID     string     `json:"-"`
 	InputResponse       string     `json:"-"`
 	CreatedAt           time.Time  `json:"created_at"`

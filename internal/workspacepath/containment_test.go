@@ -72,6 +72,78 @@ func TestDeniedCoversCredentialsAndPearlConfig(t *testing.T) {
 	}
 }
 
+func TestDanglingSymlinkIntoDeniedRootIsDenied(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need extra privileges on Windows")
+	}
+	config := t.TempDir()
+	t.Setenv("PEARL_CONFIG_DIR", config)
+	project := t.TempDir()
+	// Absolute dangling link to a not-yet-existing file inside Pearl's config.
+	absLink := filepath.Join(project, "abs-link")
+	if err := os.Symlink(filepath.Join(config, "not-yet", "credentials.json"), absLink); err != nil {
+		t.Fatal(err)
+	}
+	if !Denied(absLink) || !Denied(filepath.Join(absLink, "child")) {
+		t.Fatal("dangling absolute symlink into denied root was not denied")
+	}
+	// Relative dangling link chain.
+	relative, err := filepath.Rel(project, filepath.Join(config, "missing.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relLink := filepath.Join(project, "rel-link")
+	if err := os.Symlink(relative, relLink); err != nil {
+		t.Fatal(err)
+	}
+	chained := filepath.Join(project, "chained")
+	if err := os.Symlink("rel-link", chained); err != nil {
+		t.Fatal(err)
+	}
+	if !Denied(relLink) || !Denied(chained) {
+		t.Fatal("dangling relative symlink chain into denied root was not denied")
+	}
+	if err := CheckJobDirectory(chained); err == nil {
+		t.Fatal("job directory through dangling symlink into config accepted")
+	}
+	// Symlink loops must terminate.
+	loopA, loopB := filepath.Join(project, "loop-a"), filepath.Join(project, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	_ = CanonicalPath(filepath.Join(loopA, "x"))
+}
+
+func TestDeniedCoversAgentConfigAndSocket(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	config := t.TempDir()
+	socketDir := t.TempDir()
+	agHome := t.TempDir()
+	t.Setenv("PEARL_CONFIG_DIR", config)
+	t.Setenv("PEARL_SOCKET", filepath.Join(socketDir, "pearl.sock"))
+	t.Setenv("PEARL_ANTIGRAVITY_HOME", agHome)
+	for _, path := range []string{
+		filepath.Join(home, ".gemini", "settings.json"),
+		filepath.Join(home, ".claude", "settings.json"),
+		filepath.Join(home, ".claude.json"),
+		filepath.Join(socketDir, "pearl.sock"),
+		filepath.Join(agHome, "state"),
+	} {
+		if !Denied(path) {
+			t.Errorf("Denied(%q) = false", path)
+		}
+	}
+	if Denied(filepath.Join(socketDir, "other")) {
+		t.Error("socket sibling denied; only the socket itself should be")
+	}
+}
+
 func TestLinkCountSeesHardLinks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("hard link counts aren't read on Windows")

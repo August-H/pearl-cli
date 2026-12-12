@@ -13,6 +13,9 @@ import (
 	"time"
 )
 
+// proxyMaxConcurrent bounds simultaneous upstream requests through the proxy.
+const proxyMaxConcurrent = 4
+
 // Proxy keeps renewable OAuth credentials in Pearl while Codex receives only
 // an ephemeral loopback key. Every upstream request reloads/refreshed credentials.
 type Proxy struct {
@@ -31,13 +34,26 @@ func (c *Client) StartProxy(ctx context.Context) (*Proxy, error) {
 		return nil, err
 	}
 	p := &Proxy{listener: listener, Key: key}
-	p.server = &http.Server{ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	listenAddr := listener.Addr().String()
+	slots := make(chan struct{}, proxyMaxConcurrent)
+	p.server = &http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20, BaseContext: func(net.Listener) context.Context { return ctx }, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != listenAddr {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		if r.Method != "POST" || r.URL.Path != "/v1/responses" {
 			http.NotFound(w, r)
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			http.Error(w, "too many concurrent requests", http.StatusTooManyRequests)
 			return
 		}
 		if err := budgets.Check(r.Context()); err != nil {
@@ -79,8 +95,10 @@ func (c *Client) StartProxy(ctx context.Context) (*Proxy, error) {
 			http.Error(w, "ChatGPT request failed", http.StatusBadGateway)
 			return
 		}
-		defer resp.Body.Close()
-		resp.Body = &budgets.UsageReader{Body: resp.Body, Report: func(u budgets.Usage) error { return budgets.Report(ctx, u) }}
+		usageReader := &budgets.UsageReader{Body: resp.Body, Report: func(u budgets.Usage) error { return budgets.Report(ctx, u) }}
+		// Closing the reader reports usage seen before an interrupted stream.
+		defer usageReader.Close()
+		resp.Body = usageReader
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.WriteHeader(resp.StatusCode)
 		buffer := make([]byte, 32<<10)

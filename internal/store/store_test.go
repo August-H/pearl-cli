@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -296,7 +297,7 @@ func TestValidateJobNameLimitsCustomIDs(t *testing.T) {
 		t.Fatalf("20-character name was rejected: %v", err)
 	}
 	for _, name := range []string{
-		strings.Repeat("a", MaxJobNameLength+1), "nested/name", "line\nbreak",
+		strings.Repeat("a", MaxJobNameLength+1), "nested/name", `nested\name`, "drive:name", "line\nbreak",
 		"-a", "--all", ".", "..",
 	} {
 		if err := ValidateJobName(name); err == nil {
@@ -946,15 +947,18 @@ func TestStoppedSessionStaysStopped(t *testing.T) {
 	if err := state.UpdateAutonomousSession(ctx, session.ID, AutonomousCancelled, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.UpdateAutonomousSession(ctx, session.ID, AutonomousRunning, "", ""); err != nil {
-		t.Fatal(err)
+	if err := state.UpdateAutonomousSession(ctx, session.ID, AutonomousCancelled, "", ""); err != nil {
+		t.Fatalf("idempotent cancel failed: %v", err)
+	}
+	if err := state.UpdateAutonomousSession(ctx, session.ID, AutonomousRunning, "", ""); !errors.Is(err, ErrAutonomousSessionCancelled) {
+		t.Fatalf("updating cancelled session = %v, want ErrAutonomousSessionCancelled", err)
 	}
 	loaded, err := state.GetAutonomousSession(ctx, session.ID)
 	if err != nil || loaded.Status != AutonomousCancelled {
 		t.Fatalf("status = %q, err = %v", loaded.Status, err)
 	}
-	if err := state.UpdateAutonomousSession(ctx, "missing", AutonomousRunning, "", ""); err == nil {
-		t.Fatal("updating a missing session succeeded")
+	if err := state.UpdateAutonomousSession(ctx, "missing", AutonomousRunning, "", ""); err == nil || errors.Is(err, ErrAutonomousSessionCancelled) {
+		t.Fatalf("updating a missing session = %v, want not-found error", err)
 	}
 }
 

@@ -30,8 +30,8 @@ func ValidateFolderName(name string) error {
 		return fmt.Errorf("folder name cannot be %q", name)
 	}
 	for _, character := range name {
-		if character == '/' || unicode.IsControl(character) {
-			return errors.New("folder name cannot contain slashes or control characters")
+		if character == '/' || character == '\\' || character == ':' || unicode.IsControl(character) {
+			return errors.New("folder name cannot contain slashes, colons, or control characters")
 		}
 	}
 	return nil

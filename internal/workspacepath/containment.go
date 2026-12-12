@@ -17,6 +17,7 @@ import (
 var deniedHomePaths = []string{
 	".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".netrc",
 	".git-credentials", ".npmrc", ".pypirc", ".codex", ".cursor",
+	".gemini", ".claude", ".claude.json",
 	".config/gcloud", ".config/gh", ".config/op", ".password-store",
 	".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile",
 	".config/fish",
@@ -38,7 +39,17 @@ var deniedWriteHomePaths = []string{
 func DeniedRoots() []string {
 	var roots []string
 	if paths, err := pearlpaths.Resolve(); err == nil {
-		roots = append(roots, canonicalOrClean(paths.Directory))
+		dir := canonicalOrClean(paths.Directory)
+		roots = append(roots, dir)
+		if socket := strings.TrimSpace(paths.Socket); socket != "" {
+			canonSocket := canonicalOrClean(socket)
+			if !containsFold(dir, canonSocket) {
+				roots = append(roots, canonSocket)
+			}
+		}
+	}
+	if agHome := strings.TrimSpace(os.Getenv("PEARL_ANTIGRAVITY_HOME")); agHome != "" {
+		roots = append(roots, canonicalOrClean(agHome))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		for _, relative := range deniedHomePaths {
@@ -111,9 +122,17 @@ func CheckJobDirectory(path string) error {
 	return nil
 }
 
+const maxSymlinkHops = 40
+
 // canonicalOrClean resolves links in the longest existing part of path, so
-// paths that do not exist yet still compare correctly.
+// paths that do not exist yet still compare correctly. Dangling symlinks are
+// also followed up to maxSymlinkHops so a link pointing to a not-yet-created
+// file inside a denied root cannot bypass containment checks.
 func canonicalOrClean(path string) string {
+	return canonicalOrCleanDepth(path, maxSymlinkHops)
+}
+
+func canonicalOrCleanDepth(path string, remainingHops int) string {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return filepath.Clean(path)
@@ -121,13 +140,37 @@ func canonicalOrClean(path string) string {
 	existing, rest := absolute, ""
 	for {
 		if resolved, err := Canonical(existing); err == nil {
+			if rest == "" {
+				return resolved
+			}
 			return filepath.Join(resolved, rest)
+		}
+		if remainingHops > 0 {
+			if info, lerr := os.Lstat(existing); lerr == nil && IsLink(info) {
+				if target, rerr := os.Readlink(existing); rerr == nil {
+					if !filepath.IsAbs(target) {
+						dir := filepath.Dir(existing)
+						if canonDir, cerr := Canonical(dir); cerr == nil {
+							dir = canonDir
+						}
+						target = filepath.Join(dir, target)
+					}
+					if rest != "" {
+						target = filepath.Join(target, rest)
+					}
+					return canonicalOrCleanDepth(target, remainingHops-1)
+				}
+			}
 		}
 		parent := filepath.Dir(existing)
 		if parent == existing {
 			return absolute
 		}
-		rest = filepath.Join(filepath.Base(existing), rest)
+		if rest == "" {
+			rest = filepath.Base(existing)
+		} else {
+			rest = filepath.Join(filepath.Base(existing), rest)
+		}
 		existing = parent
 	}
 }

@@ -7,7 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -17,19 +20,84 @@ type Store struct {
 	db *sql.DB
 }
 
+func ensureNotSymlink(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect database file %q: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("database file %q must not be a symlink", path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("database file %q must be a regular file", path)
+	}
+	return nil
+}
+
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite3", "file:"+path+"?_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL")
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("database path cannot be empty")
+	}
+	if err := prepareDatabaseDirectory(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	for _, databaseFile := range []string{path, path + "-wal", path + "-shm"} {
+		if err := ensureNotSymlink(databaseFile); err != nil {
+			return nil, err
+		}
+	}
+	if err := precreateDatabaseFile(path); err != nil {
+		return nil, err
+	}
+
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(path),
+		RawQuery: "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL",
+	}).String()
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, "PRAGMA secure_delete = ON"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable secure_delete pragma: %w", err)
+	}
+	var foreignKeys int
+	if err := db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("verify foreign_keys pragma: %w", err)
+	}
+	if foreignKeys != 1 {
+		_ = db.Close()
+		return nil, errors.New("sqlite foreign_keys pragma is not enabled")
+	}
+
 	store := &Store{db: db}
-	if err := store.migrate(context.Background()); err != nil {
+	if err := store.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	for _, databaseFile := range []string{path, path + "-wal", path + "-shm"} {
-		if err := os.Chmod(databaseFile, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+		info, err := os.Lstat(databaseFile)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("inspect database file: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			_ = db.Close()
+			return nil, fmt.Errorf("database file %q must be a regular non-symlink file", databaseFile)
+		}
+		if err := os.Chmod(databaseFile, 0o600); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("secure database file: %w", err)
 		}
@@ -81,6 +149,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     transcript BLOB,
     agent_context BLOB,
     input_question TEXT NOT NULL DEFAULT '',
+    human_only INTEGER NOT NULL DEFAULT 0,
     input_tool_call_id TEXT NOT NULL DEFAULT '',
     input_response TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -168,6 +237,7 @@ CREATE TABLE IF NOT EXISTS folders (
 		{name: "name", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "agent_context", definition: "BLOB"},
 		{name: "input_question", definition: "TEXT NOT NULL DEFAULT ''"},
+		{name: "human_only", definition: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "input_tool_call_id", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "input_response", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "archived_at", definition: "TEXT"},
@@ -295,10 +365,10 @@ func scanJob(scanner interface{ Scan(...any) error }) (Job, error) {
 	var job Job
 	var created string
 	var started, finished, archived sql.NullString
-	var cancelRequested, useWorktree int
+	var cancelRequested, humanOnly, useWorktree int
 	err := scanner.Scan(
 		&job.ID, &job.Prompt, &job.WorkspaceRoot, &job.Status, &job.Result,
-		&job.Error, &cancelRequested, &job.Question, &job.InputToolCallID,
+		&job.Error, &cancelRequested, &job.Question, &humanOnly, &job.InputToolCallID,
 		&job.InputResponse, &created, &started, &finished, &archived, &job.Harness,
 		&job.Folder,
 		&job.Provider, &job.Model, &job.Verification, &job.VerificationCommand,
@@ -310,6 +380,7 @@ func scanJob(scanner interface{ Scan(...any) error }) (Job, error) {
 		return Job{}, err
 	}
 	job.CancelRequested = cancelRequested != 0
+	job.HumanOnly = humanOnly != 0
 	job.UseWorktree = useWorktree != 0
 	job.CreatedAt, err = parseTime(created)
 	if err != nil {
@@ -328,7 +399,7 @@ func scanJob(scanner interface{ Scan(...any) error }) (Job, error) {
 }
 
 const jobColumns = `id, prompt, workspace_root, status, result, error,
-cancel_requested, input_question, input_tool_call_id, input_response,
+cancel_requested, input_question, human_only, input_tool_call_id, input_response,
 created_at, started_at, finished_at, archived_at, harness, folder, provider, model, verification, verification_command,
 assigned_provider, assigned_model,
 use_worktree, worktree_root, worktree_path, worktree_branch, merge_status, merge_commit, merge_error`

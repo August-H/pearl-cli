@@ -7,15 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/August-H/pearl-cli/internal/filelock"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/August-H/pearl-cli/internal/filelock"
 	"github.com/August-H/pearl-cli/internal/pearlpaths"
 )
 
-const UsageURL = "https://chatgpt.com/#settings/Usage"
+const (
+	UsageURL            = "https://chatgpt.com/#settings/Usage"
+	maxCredentialsBytes = 1 << 20
+)
 
 type Account struct {
 	ClientID     string    `json:"client_id"`
@@ -24,7 +28,7 @@ type Account struct {
 	Email        string    `json:"email"`
 	AccessToken  string    `json:"access_token,omitempty"`
 	RefreshToken string    `json:"refresh_token,omitempty"`
-	IDToken      string    `json:"id_token,omitempty"`
+	IDToken      string    `json:"-"`
 	Scopes       string    `json:"scopes,omitempty"`
 	ExpiresAt    time.Time `json:"expires_at"`
 }
@@ -45,7 +49,7 @@ func (s *credentials) active() *Account {
 }
 
 // withCredentials serializes rotation across the CLI and daemon processes.
-func (c *Client) withCredentials(ctx context.Context, fn func(*credentials) error) error {
+func (c *Client) withCredentials(ctx context.Context, fn func(string, *credentials) error) error {
 	paths, err := pearlpaths.Resolve()
 	if err != nil {
 		return err
@@ -53,11 +57,25 @@ func (c *Client) withCredentials(ctx context.Context, fn func(*credentials) erro
 	if err := pearlpaths.Ensure(paths); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(paths.Directory, "chatgpt.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	lockPath := filepath.Join(paths.Directory, "chatgpt.lock")
+	lock, err := openNoFollow(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		return err
+	}
+	if !lockInfo.Mode().IsRegular() {
+		return errors.New("ChatGPT lock file must be a regular file")
+	}
+	if err := lock.Chmod(0o600); err != nil {
+		return err
+	}
+	if err := pearlpaths.RestrictPath(lockPath); err != nil {
+		return err
+	}
 	for {
 		locked, err := filelock.TryLock(lock)
 		if err != nil {
@@ -75,43 +93,81 @@ func (c *Client) withCredentials(ctx context.Context, fn func(*credentials) erro
 	defer filelock.Unlock(lock)
 	path := filepath.Join(paths.Directory, "chatgpt.json")
 	var saved credentials
-	data, err := os.ReadFile(path)
+	file, err := openNoFollow(path, os.O_RDONLY, 0)
 	if err == nil {
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("ChatGPT credentials file must be a regular file")
+		}
+		if err := verifyCredentialFileMode(info); err != nil {
+			return err
+		}
+		data, err := io.ReadAll(io.LimitReader(file, maxCredentialsBytes+1))
+		if err != nil {
+			return err
+		}
+		if len(data) > maxCredentialsBytes {
+			return errors.New("ChatGPT credentials file exceeds maximum size")
+		}
 		if err := json.Unmarshal(data, &saved); err != nil {
 			return fmt.Errorf("read ChatGPT credentials: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return fn(&saved)
+	return fn(paths.Directory, &saved)
 }
 
-func saveCredentials(saved *credentials) error {
-	paths, err := pearlpaths.Resolve()
-	if err != nil {
-		return err
+func saveCredentials(dir string, saved *credentials) error {
+	if dir == "" {
+		return errors.New("ChatGPT credentials directory is not set")
+	}
+	for i := range saved.Accounts {
+		saved.Accounts[i].IDToken = ""
 	}
 	data, err := json.MarshalIndent(saved, "", "  ")
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(paths.Directory, ".chatgpt-*")
+	file, err := os.CreateTemp(dir, ".chatgpt-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	tmpName := file.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return err
+	}
 	if _, err := file.Write(append(data, '\n')); err != nil {
-		file.Close()
+		_ = file.Close()
 		return err
 	}
 	if err := file.Sync(); err != nil {
-		file.Close()
+		_ = file.Close()
 		return err
 	}
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), filepath.Join(paths.Directory, "chatgpt.json"))
+	if err := pearlpaths.RestrictPath(tmpName); err != nil {
+		return err
+	}
+	target := filepath.Join(dir, "chatgpt.json")
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	renamed = true
+	return pearlpaths.RestrictPath(target)
 }
 
 // AccountInfo deliberately excludes all credentials.
@@ -125,7 +181,7 @@ type AccountInfo struct {
 
 func (c *Client) Accounts(ctx context.Context) ([]AccountInfo, error) {
 	var accounts []AccountInfo
-	err := c.withCredentials(ctx, func(s *credentials) error {
+	err := c.withCredentials(ctx, func(_ string, s *credentials) error {
 		for _, a := range s.Accounts {
 			accounts = append(accounts, AccountInfo{a.ClientID, a.Email, a.ClientID == s.Active, a.AccessToken != "", hasScope(a.Scopes, "chatgpt.tokens.use.direct")})
 		}
@@ -135,11 +191,11 @@ func (c *Client) Accounts(ctx context.Context) ([]AccountInfo, error) {
 }
 
 func (c *Client) Select(ctx context.Context, id string) error {
-	return c.withCredentials(ctx, func(s *credentials) error {
+	return c.withCredentials(ctx, func(dir string, s *credentials) error {
 		for _, a := range s.Accounts {
 			if a.ClientID == id && a.AccessToken != "" {
 				s.Active = id
-				return saveCredentials(s)
+				return saveCredentials(dir, s)
 			}
 		}
 		return errors.New("connected ChatGPT account not found; run `pearl auth accounts`")

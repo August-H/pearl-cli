@@ -10,18 +10,26 @@ import (
 )
 
 func Protected(name string) bool {
-	return strings.EqualFold(name, ".git") || strings.HasPrefix(strings.ToLower(name), ".env")
+	return strings.EqualFold(name, ".git") ||
+		strings.EqualFold(name, ".claude") ||
+		strings.EqualFold(name, ".mcp.json") ||
+		strings.HasPrefix(strings.ToLower(name), ".env")
+}
+
+func isWindowsUnsafeSegment(part string) bool {
+	return runtime.GOOS == "windows" && (strings.Contains(part, ":") || strings.TrimRight(part, ". ") != part)
 }
 
 // HasProtectedSegment reports whether any path component of path is protected
-// (such as .git or .env*).
+// (such as .git, .claude, .mcp.json, .env*, or Windows ADS/trailing dot/space).
 func HasProtectedSegment(path string) bool {
 	clean := filepath.Clean(path)
-	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+	rest := strings.TrimPrefix(clean, filepath.VolumeName(clean))
+	for _, part := range strings.Split(filepath.ToSlash(rest), "/") {
 		if part == "" || part == "." || part == ".." {
 			continue
 		}
-		if Protected(part) {
+		if Protected(part) || isWindowsUnsafeSegment(part) {
 			return true
 		}
 	}
@@ -44,7 +52,7 @@ func Resolve(root, relative string) (string, error) {
 		if part == "." {
 			continue
 		}
-		if Protected(part) || (runtime.GOOS == "windows" && (strings.Contains(part, ":") || strings.TrimRight(part, ". ") != part)) {
+		if Protected(part) || isWindowsUnsafeSegment(part) {
 			return "", fmt.Errorf("access to %q is not allowed", relative)
 		}
 		path = filepath.Join(path, part)
@@ -57,6 +65,19 @@ func Resolve(root, relative string) (string, error) {
 		}
 		if IsLink(info) {
 			return "", fmt.Errorf("links and junctions are not allowed: %s", relative)
+		}
+		if runtime.GOOS == "windows" {
+			realPath, err := Canonical(path)
+			if err != nil {
+				return "", err
+			}
+			realBase := filepath.Base(realPath)
+			if Protected(realBase) || isWindowsUnsafeSegment(realBase) {
+				return "", fmt.Errorf("access to %q is not allowed", relative)
+			}
+			if strings.Contains(part, "~") && !strings.EqualFold(realBase, part) {
+				return "", fmt.Errorf("short names are not allowed: %s", relative)
+			}
 		}
 	}
 	return path, nil

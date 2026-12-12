@@ -24,9 +24,9 @@ func TestCheckConnectionUsesRequestedAccountWithoutSelectingIt(t *testing.T) {
 	defer server.Close()
 	client := &Client{apiURL: server.URL}
 	testCredentials(t, client, time.Now().Add(time.Hour))
-	err := client.withCredentials(context.Background(), func(s *credentials) error {
+	err := client.withCredentials(context.Background(), func(dir string, s *credentials) error {
 		s.Accounts = append(s.Accounts, Account{ClientID: "inactive", AccessToken: "rejected", Scopes: requestedScopes, ExpiresAt: time.Now().Add(time.Hour)})
-		return saveCredentials(s)
+		return saveCredentials(dir, s)
 	})
 	if err != nil {
 		t.Fatal(err)
