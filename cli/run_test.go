@@ -896,3 +896,228 @@ func TestHelpNeverRunsASubcommand(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachStreamPrinterResetsSectionBeforeToolCached(t *testing.T) {
+	var out, errOut bytes.Buffer
+	printer := &attachStreamPrinter{out: &out, errOut: &errOut, color: false}
+	for _, event := range []store.Event{
+		{Type: "reasoning", Data: "thinking..."},
+		{Type: "tool_cached", Data: "read_file main.go"},
+		{Type: "reasoning", Data: "continuing"},
+	} {
+		if err := printer.handle(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	printer.endSection()
+
+	want := "[reasoning]\nthinking...\n[tool cached] read_file main.go\n[reasoning]\ncontinuing\n"
+	if out.String() != want {
+		t.Fatalf("stream output = %q, want %q", out.String(), want)
+	}
+}
+
+func TestAttachStreamPrinterStylesTTYSectionsAndStaysPlainWhenColorDisabled(t *testing.T) {
+	events := []store.Event{
+		{Type: "run_config", Data: `{"provider":"claude","model":"claude-opus-4-5","harness":"claude"}`},
+		{Type: "reasoning", Data: "checking tests"},
+		{Type: "tool", Data: "read_file main.go"},
+		{Type: "tool_cached", Data: "read_file go.mod"},
+		{Type: "context", Data: "compacted 12 messages"},
+		{Type: "recovery", Data: "retrying after transient error"},
+		{Type: "verification", Data: `{"status":"passed","command":"go test ./..."}`},
+		{Type: "verification", Data: `{"status":"failed","command":"go test ./cli"}`},
+		{Type: "input_required", Data: "Which target should I build?"},
+		{Type: "answer", Data: "All done."},
+	}
+
+	var coloredOut, coloredErr bytes.Buffer
+	colored := &attachStreamPrinter{out: &coloredOut, errOut: &coloredErr, color: true}
+	for _, event := range events {
+		if err := colored.handle(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	colored.endSection()
+
+	gotColor := coloredOut.String()
+	for _, want := range []string{
+		ansiDim + "[reasoning]" + ansiReset,
+		ansiDim + "checking tests" + ansiReset,
+		ansiDim + "[tool] read_file main.go" + ansiReset,
+		ansiDim + "[tool cached] read_file go.mod" + ansiReset,
+		ansiDim + "[context] compacted 12 messages" + ansiReset,
+		ansiYellow + "[recovery] retrying after transient error" + ansiReset,
+		ansiGreen + "[tests] passed" + ansiReset + ": go test ./...",
+		ansiRed + "[tests] failed" + ansiReset + ": go test ./cli",
+		ansiBold + ansiMagenta + "[input required]" + ansiReset + "\nWhich target should I build?",
+		ansiBold + ansiCyan + "[answer]" + ansiReset + "\nAll done.",
+	} {
+		if !strings.Contains(gotColor, want) {
+			t.Fatalf("colored stream output missing %q:\n%q", want, gotColor)
+		}
+	}
+
+	var plainOut, plainErr bytes.Buffer
+	plain := &attachStreamPrinter{out: &plainOut, errOut: &plainErr, color: false}
+	for _, event := range events {
+		if err := plain.handle(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plain.endSection()
+
+	if strings.Contains(plainOut.String(), "\x1b[") {
+		t.Fatalf("plain stream output leaked ANSI escapes:\n%q", plainOut.String())
+	}
+	for _, want := range []string{
+		"[reasoning]\nchecking tests\n",
+		"[tool] read_file main.go\n",
+		"[tool cached] read_file go.mod\n",
+		"[context] compacted 12 messages\n",
+		"[recovery] retrying after transient error\n",
+		"[tests] passed: go test ./...\n",
+		"[tests] failed: go test ./cli\n",
+		"[input required]\nWhich target should I build?\n",
+		"[answer]\nAll done.\n",
+	} {
+		if !strings.Contains(plainOut.String(), want) {
+			t.Fatalf("plain stream output missing %q:\n%q", want, plainOut.String())
+		}
+	}
+}
+
+type blockingAttachRunner struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingAttachRunner) Run(
+	ctx context.Context,
+	_ store.Job,
+	events agent.EventSink,
+	_ agent.CheckpointStore,
+) (string, error) {
+	_ = events(agent.AgentEvent{Type: "answer", Data: "working..."})
+	select {
+	case <-r.started:
+	default:
+		close(r.started)
+	}
+	select {
+	case <-r.release:
+		return "done", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestAttachContextCancelDetachesCleanlyWhileRunningOrQueued(t *testing.T) {
+	runner := &blockingAttachRunner{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(func() { close(runner.release) })
+
+	client := startTestDaemon(t, runner)
+	job, err := client.submitNamed(context.Background(), "long-job", "work hard", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.startJob(context.Background(), job.ID); err != nil {
+		t.Fatal(err)
+	}
+	<-runner.started
+	waitForTestJobStatus(t, client, job.ID, store.JobRunning)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out, errOut bytes.Buffer
+	exitCode := attachWithClientContext(ctx, client, job.ID, 0, &out, &errOut, false)
+	if exitCode != 0 {
+		t.Fatalf("detached running job exit = %d, want 0; out=%q err=%q", exitCode, out.String(), errOut.String())
+	}
+	if errOut.String() != "" {
+		t.Fatalf("detached running job wrote stderr: %q", errOut.String())
+	}
+	wantRunning := "Detached. Job long-job is still running in the background.\n  Reattach: pearl attach long-job\n  Cancel:   pearl cancel long-job\n"
+	if !strings.Contains(out.String(), wantRunning) {
+		t.Fatalf("detached running output = %q, want %q", out.String(), wantRunning)
+	}
+
+	// Verify queued status and escaped job IDs with spaces.
+	queuedJobBody, err := json.Marshal(store.Job{ID: "release prep", Status: store.JobQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mockClient := &daemonClient{http: &http.Client{Transport: roundTripFunc(
+		func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/events") {
+				return nil, context.Canceled
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(queuedJobBody)),
+				Header:     make(http.Header),
+			}, nil
+		},
+	)}}
+	out.Reset()
+	errOut.Reset()
+	exitCode = attachWithClientContext(context.Background(), mockClient, "release prep", 0, &out, &errOut, false)
+	if exitCode != 0 || errOut.String() != "" {
+		t.Fatalf("detached queued job exit=%d out=%q err=%q", exitCode, out.String(), errOut.String())
+	}
+	wantQueued := "Detached. Job release prep is still queued in the background.\n  Reattach: pearl attach release\\ prep\n  Cancel:   pearl cancel release\\ prep\n"
+	if out.String() != wantQueued {
+		t.Fatalf("detached queued output = %q, want %q", out.String(), wantQueued)
+	}
+}
+
+func TestRetryEnsuresDaemonRunning(t *testing.T) {
+	ensured := 0
+	stderr, exitCode := captureTestStderr(t, func() int {
+		return changeJobWithEnsureDaemon("job-1", "retry", func() error {
+			ensured++
+			return errors.New("daemon start failed")
+		})
+	})
+	if ensured != 1 || exitCode != 1 || !strings.Contains(stderr, "Job error: daemon start failed") {
+		t.Fatalf("retry ensure=%d exit=%d stderr=%q", ensured, exitCode, stderr)
+	}
+
+	cancelEnsured := false
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	_, _ = captureTestStderr(t, func() int {
+		return changeJobWithEnsureDaemon("job-1", "cancel", func() error {
+			cancelEnsured = true
+			return nil
+		})
+	})
+	if cancelEnsured {
+		t.Fatal("cancel unexpectedly attempted to start the daemon")
+	}
+}
+
+func TestRunDetachPrintsAttachHint(t *testing.T) {
+	startTestDaemon(t, answerRunner{})
+	for _, tc := range []struct {
+		id     string
+		attach string
+	}{
+		{id: "quick-job", attach: "Attach: pearl attach quick-job"},
+		{id: "release prep", attach: "Attach: pearl attach release\\ prep"},
+	} {
+		if output, exitCode := captureTestStdout(t, func() int {
+			return Run([]string{"job", "-n", tc.id, "ship", "it"})
+		}); exitCode != 0 || !strings.Contains(output, "Job: "+tc.id) {
+			t.Fatalf("job %q exit=%d output=%q", tc.id, exitCode, output)
+		}
+		output, exitCode := captureTestStdout(t, func() int {
+			return Run([]string{"run", "--detach", tc.id})
+		})
+		if exitCode != 0 || !strings.Contains(output, "Job: "+tc.id) || !strings.Contains(output, tc.attach) {
+			t.Fatalf("run --detach %q exit=%d output=%q, want %q", tc.id, exitCode, output, tc.attach)
+		}
+	}
+}
