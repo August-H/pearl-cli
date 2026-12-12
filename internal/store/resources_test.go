@@ -129,10 +129,24 @@ func TestSessionJobLimitCountsFinishedAndArchivedJobs(t *testing.T) {
 	if _, err := s.CreateAutonomousJob(ctx, session.ID, "more", "", ""); err == nil || !strings.Contains(err.Error(), "limit of 1 jobs") {
 		t.Fatalf("limit error: %v", err)
 	}
-	override := resourceSession(t, s, AutonomousConfig{MaxJobs: 2, MaxTokens: 30, MaxCostUSD: 3})
-	stored, err := s.GetAutonomousSession(ctx, override.ID)
+	// Configured non-zero limits are hard upper bounds that cannot be exceeded.
+	for _, over := range []AutonomousConfig{
+		{Goal: "g", WorkspaceRoot: t.TempDir(), MaxJobs: 2},
+		{Goal: "g", WorkspaceRoot: t.TempDir(), MaxTokens: 30},
+		{Goal: "g", WorkspaceRoot: t.TempDir(), MaxCostUSD: 3},
+	} {
+		if _, err := s.CreateAutonomousSession(ctx, over); err == nil || !strings.Contains(err.Error(), "exceeds configured limit") {
+			t.Fatalf("CreateAutonomousSession(%+v) = %v, want exceeds configured limit error", over, err)
+		}
+	}
+	// Stricter (lower) per-session limits remain allowed.
+	if err := s.SetResourceLimits(ctx, ResourceLimits{MaxSessionJobs: 5, SessionMaxTokens: 50, SessionMaxCostUSD: 5}); err != nil {
+		t.Fatal(err)
+	}
+	stricter := resourceSession(t, s, AutonomousConfig{MaxJobs: 2, MaxTokens: 30, MaxCostUSD: 3})
+	stored, err := s.GetAutonomousSession(ctx, stricter.ID)
 	if err != nil || stored.MaxJobs != 2 || stored.MaxTokens != 30 || stored.MaxCostUSD != 3 {
-		t.Fatalf("override: %+v, %v", stored, err)
+		t.Fatalf("stricter: %+v, %v", stored, err)
 	}
 }
 

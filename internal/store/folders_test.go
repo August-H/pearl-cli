@@ -107,7 +107,7 @@ func TestRespondingToAFinishedJobQueuesAFollowUp(t *testing.T) {
 }
 
 func TestFolderNamesAreValidated(t *testing.T) {
-	for _, name := range []string{"", "a/b", "-x", "..", strings.Repeat("x", 41)} {
+	for _, name := range []string{"", "a/b", `a\b`, "a:b", "-x", "..", strings.Repeat("x", 41)} {
 		if err := ValidateFolderName(name); err == nil {
 			t.Errorf("ValidateFolderName(%q) accepted", name)
 		}

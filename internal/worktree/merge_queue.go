@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/August-H/pearl-cli/agent_functions"
+	"github.com/August-H/pearl-cli/internal/workspacepath"
 )
 
 const (
@@ -19,6 +22,8 @@ const (
 
 	maxConflictExcerptBytes = 24 << 10
 	maxFileExcerptBytes     = 8 << 10
+	maxConflictReadBytes    = 1 << 20
+	maxMarkerScanBytes      = 2 << 20
 	maxHeadAdvanceRetries   = 3
 )
 
@@ -74,32 +79,36 @@ func (m *Manager) CommitChanges(
 	message string,
 	checkMarkers bool,
 ) (commitSHA string, err error) {
+	runner, err := worktreeRunner(ctx, wt)
+	if err != nil {
+		return "", err
+	}
 	if checkMarkers {
-		if leftover, scanErr := findConflictMarkersInWorktree(ctx, wt.Root); scanErr == nil && len(leftover) > 0 {
+		if leftover, scanErr := findConflictMarkersInWorktree(ctx, runner); scanErr == nil && len(leftover) > 0 {
 			return "", &UnresolvedMarkersError{Files: leftover}
 		}
 	}
-	statusOut, err := gitOutput(ctx, wt.Root, "status", "--porcelain")
+	statusOut, err := runner.output(ctx, "status", "--porcelain")
 	if err != nil {
 		return "", fmt.Errorf("check worktree status: %w", err)
 	}
 	if strings.TrimSpace(statusOut) != "" {
-		if _, err := gitOutput(ctx, wt.Root, "add", "-A"); err != nil {
+		if _, err := runner.output(ctx, "add", "-A"); err != nil {
 			return "", fmt.Errorf("stage worktree changes: %w", err)
 		}
 		// Re-check staged diff in case only ignored/empty changes existed.
-		if gitRun(ctx, wt.Root, "diff", "--cached", "--quiet") != nil {
+		if runner.run(ctx, "diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet") != nil {
 			if strings.TrimSpace(message) == "" {
 				message = "pearl: " + wt.Branch
 			}
-			args := commitIdentityArgs(ctx, wt.Root)
-			args = append(args, "commit", "--no-verify", "-m", message)
-			if _, err := gitOutput(ctx, wt.Root, args...); err != nil {
+			args := commitIdentityArgs(ctx, runner)
+			args = append(args, "commit", "--no-verify", "--no-gpg-sign", "-m", message)
+			if _, err := runner.output(ctx, args...); err != nil {
 				return "", fmt.Errorf("commit worktree changes: %w", err)
 			}
 		}
 	}
-	headOut, err := gitOutput(ctx, wt.Root, "rev-parse", "HEAD")
+	headOut, err := runner.output(ctx, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("read worktree HEAD: %w", err)
 	}
@@ -125,6 +134,10 @@ func (m *Manager) Integrate(
 	defer release()
 
 	for attempt := 0; attempt < maxHeadAdvanceRetries; attempt++ {
+		runner, err := worktreeRunner(ctx, wt)
+		if err != nil {
+			return MergeResult{}, err
+		}
 		targetCommit, targetBranch, err := readRepoHead(ctx, wt.RepoRoot)
 		if err != nil {
 			return MergeResult{}, err
@@ -137,7 +150,7 @@ func (m *Manager) Integrate(
 			opts.OnMerging(baseLabel)
 		}
 
-		ahead, err := commitsAhead(ctx, wt.Root, targetCommit)
+		ahead, err := commitsAhead(ctx, runner, targetCommit)
 		if err != nil {
 			return MergeResult{}, err
 		}
@@ -150,15 +163,15 @@ func (m *Manager) Integrate(
 		}
 
 		rebased := false
-		if gitRun(ctx, wt.Root, "merge-base", "--is-ancestor", targetCommit, "HEAD") != nil {
-			jobCommitOut, err := gitOutput(ctx, wt.Root, "rev-parse", "HEAD")
+		if runner.run(ctx, "merge-base", "--is-ancestor", targetCommit, "HEAD") != nil {
+			jobCommitOut, err := runner.output(ctx, "rev-parse", "--verify", "HEAD")
 			if err != nil {
 				return MergeResult{}, fmt.Errorf("read branch commit before rebase: %w", err)
 			}
 			jobCommit := strings.TrimSpace(jobCommitOut)
 
-			if _, rebaseErr := gitOutput(ctx, wt.Root, "rebase", targetCommit); rebaseErr != nil {
-				conflict := prepareConflictWorktree(ctx, wt.Root, targetCommit, jobCommit, rebaseErr)
+			if _, rebaseErr := runner.output(ctx, "rebase", "--no-gpg-sign", targetCommit); rebaseErr != nil {
+				conflict := prepareConflictWorktree(ctx, runner, targetCommit, jobCommit, rebaseErr)
 				return MergeResult{
 					Status:       MergeStatusConflict,
 					TargetBranch: targetBranch,
@@ -168,6 +181,17 @@ func (m *Manager) Integrate(
 				}, nil
 			}
 			rebased = true
+		}
+
+		// Pin the exact commit that verification runs against; only this commit
+		// may be merged, even if the worktree's HEAD or branch changes later.
+		verifiedOut, err := runner.output(ctx, "rev-parse", "--verify", "HEAD")
+		if err != nil {
+			return MergeResult{}, fmt.Errorf("read branch commit before verification: %w", err)
+		}
+		verifiedCommit := strings.TrimSpace(verifiedOut)
+		if !hexCommit.MatchString(verifiedCommit) {
+			return MergeResult{}, fmt.Errorf("unexpected commit id %q", verifiedCommit)
 		}
 
 		if opts.Verify != nil {
@@ -181,6 +205,25 @@ func (m *Manager) Integrate(
 					CheckCommand: cmd,
 					CheckOutput:  output,
 					Error:        verifyErr.Error(),
+				}, nil
+			}
+			// Verification runs project code; re-check that it did not move HEAD,
+			// switch branches, or tamper with the worktree's .git file.
+			after, err := worktreeRunner(ctx, wt)
+			if err != nil {
+				return MergeResult{}, fmt.Errorf("worktree changed during verification: %w", err)
+			}
+			headOut, err := after.output(ctx, "rev-parse", "--verify", "HEAD")
+			if err != nil {
+				return MergeResult{}, fmt.Errorf("read branch commit after verification: %w", err)
+			}
+			if strings.TrimSpace(headOut) != verifiedCommit {
+				return MergeResult{
+					Status:       MergeStatusFailed,
+					TargetBranch: targetBranch,
+					TargetCommit: targetCommit,
+					Rebased:      rebased,
+					Error:        fmt.Sprintf("branch %s moved from %s to %s during verification; refusing to merge unverified commits", wt.Branch, shortSHA(verifiedCommit), shortSHA(strings.TrimSpace(headOut))),
 				}, nil
 			}
 		}
@@ -204,7 +247,7 @@ func (m *Manager) Integrate(
 		// conflicting uncommitted edits in the main working tree.
 		repoLock := m.repoLock(wt.CommonGitDir)
 		repoLock.Lock()
-		_, ffErr := gitOutput(ctx, wt.RepoRoot, "merge", "--ff-only", wt.Branch)
+		_, ffErr := gitOutput(ctx, wt.RepoRoot, "merge", "--ff-only", "--no-gpg-sign", verifiedCommit)
 		var mergedCommit string
 		if ffErr == nil {
 			mergedOut, headErr := gitOutput(ctx, wt.RepoRoot, "rev-parse", "HEAD")
@@ -252,23 +295,24 @@ func (m *Manager) Integrate(
 //   - standard Git conflict markers directly in the conflicted working tree files.
 func prepareConflictWorktree(
 	ctx context.Context,
-	wtRoot, targetCommit, jobCommit string,
+	runner gitRunner,
+	targetCommit, jobCommit string,
 	rebaseErr error,
 ) *ConflictDetails {
-	rebaseFiles := conflictedFiles(ctx, wtRoot)
-	_, _ = gitOutput(ctx, wtRoot, "rebase", "--abort")
+	rebaseFiles := conflictedFiles(ctx, runner)
+	_, _ = runner.output(ctx, "rebase", "--abort")
 
-	_, _ = gitOutput(ctx, wtRoot, "reset", "--hard", targetCommit)
-	_, squashErr := gitOutput(ctx, wtRoot, "merge", "--squash", jobCommit)
-	files := conflictedFiles(ctx, wtRoot)
+	_, _ = runner.output(ctx, "reset", "--hard", targetCommit)
+	_, squashErr := runner.output(ctx, "merge", "--squash", "--no-gpg-sign", jobCommit)
+	files := conflictedFiles(ctx, runner)
 	if len(files) == 0 {
 		files = rebaseFiles
 	}
-	statusSummary, _ := gitOutput(ctx, wtRoot, "status", "--short")
+	statusSummary, _ := runner.output(ctx, "status", "--short")
 	// Clear unmerged index entries while keeping the working tree (and conflict markers) intact.
-	_, _ = gitOutput(ctx, wtRoot, "reset")
+	_, _ = runner.output(ctx, "reset")
 
-	excerpts := readConflictExcerpts(wtRoot, files)
+	excerpts := readConflictExcerpts(runner.dir, files)
 	summary := "Git rebase conflict"
 	if len(files) > 0 {
 		summary = "Git merge conflict in " + strings.Join(files, ", ")
@@ -287,21 +331,48 @@ func prepareConflictWorktree(
 	}
 }
 
-func conflictedFiles(ctx context.Context, wtRoot string) []string {
-	out, err := gitOutput(ctx, wtRoot, "diff", "--name-only", "--diff-filter=U")
+func conflictedFiles(ctx context.Context, runner gitRunner) []string {
+	out, err := runner.output(ctx, "diff", "--no-ext-diff", "--no-textconv", "-z", "--name-only", "--diff-filter=U")
 	if err != nil {
 		return nil
 	}
 	var files []string
-	for _, line := range strings.Split(out, "\n") {
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			files = append(files, trimmed)
+	seen := map[string]bool{}
+	for _, name := range strings.Split(out, "\x00") {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			files = append(files, name)
 		}
 	}
 	return files
 }
 
+// readWorktreeFile reads a worktree file through os.Root after confirming it
+// is a regular, unlinked file at a path free of links and protected names.
+func readWorktreeFile(root *os.Root, wtRoot, name string, maxBytes int64) (string, error) {
+	native := filepath.FromSlash(name)
+	if _, err := workspacepath.Resolve(wtRoot, native); err != nil {
+		return "", err
+	}
+	info, err := root.Lstat(native)
+	if err != nil {
+		return "", err
+	}
+	if workspacepath.IsLink(info) || !info.Mode().IsRegular() || workspacepath.LinkCount(info) > 1 {
+		return "", errors.New("not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return "", agent_functions.ErrFileTooLarge
+	}
+	return agent_functions.ReadFileIn(root, native, maxBytes)
+}
+
 func readConflictExcerpts(wtRoot string, files []string) string {
+	root, err := os.OpenRoot(wtRoot)
+	if err != nil {
+		return ""
+	}
+	defer root.Close()
 	var b strings.Builder
 	remaining := maxConflictExcerptBytes
 	for _, name := range files {
@@ -309,11 +380,12 @@ func readConflictExcerpts(wtRoot string, files []string) string {
 			b.WriteString("\n[additional conflicted files omitted]\n")
 			break
 		}
-		data, err := os.ReadFile(filepath.Join(wtRoot, filepath.FromSlash(name)))
-		if err != nil {
+		content, err := readWorktreeFile(root, wtRoot, name, maxConflictReadBytes)
+		if errors.Is(err, agent_functions.ErrFileTooLarge) {
+			content = "[file too large to excerpt]\n"
+		} else if err != nil {
 			continue
 		}
-		content := string(data)
 		limit := min(maxFileExcerptBytes, remaining)
 		if len(content) > limit {
 			content = content[:limit] + "\n[... truncated ...]\n"
@@ -329,11 +401,16 @@ func readConflictExcerpts(wtRoot string, files []string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func findConflictMarkersInWorktree(ctx context.Context, wtRoot string) ([]string, error) {
-	out, err := gitOutput(ctx, wtRoot, "status", "--porcelain", "-z")
+func findConflictMarkersInWorktree(ctx context.Context, runner gitRunner) ([]string, error) {
+	out, err := runner.output(ctx, "status", "--porcelain", "-z")
 	if err != nil {
 		return nil, err
 	}
+	root, err := os.OpenRoot(runner.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
 	var leftover []string
 	entries := strings.Split(out, "\x00")
 	for i := 0; i < len(entries); i++ {
@@ -350,11 +427,11 @@ func findConflictMarkersInWorktree(ctx context.Context, wtRoot string) ([]string
 		if code == " D" || code == "D " {
 			continue
 		}
-		data, readErr := os.ReadFile(filepath.Join(wtRoot, filepath.FromSlash(path)))
-		if readErr != nil || len(data) > 2<<20 {
+		content, readErr := readWorktreeFile(root, runner.dir, path, maxMarkerScanBytes)
+		if readErr != nil {
 			continue
 		}
-		if hasConflictMarkers(string(data)) {
+		if hasConflictMarkers(content) {
 			leftover = append(leftover, path)
 		}
 	}
@@ -390,8 +467,8 @@ func readRepoHead(ctx context.Context, repoRoot string) (commit, branch string, 
 	return strings.TrimSpace(commitOut), strings.TrimSpace(branchOut), nil
 }
 
-func commitsAhead(ctx context.Context, wtRoot, targetCommit string) (int, error) {
-	out, err := gitOutput(ctx, wtRoot, "rev-list", "--count", targetCommit+"..HEAD")
+func commitsAhead(ctx context.Context, runner gitRunner, targetCommit string) (int, error) {
+	out, err := runner.output(ctx, "rev-list", "--count", targetCommit+"..HEAD")
 	if err != nil {
 		return 0, fmt.Errorf("count commits ahead of base: %w", err)
 	}
@@ -402,12 +479,12 @@ func commitsAhead(ctx context.Context, wtRoot, targetCommit string) (int, error)
 	return n, nil
 }
 
-func commitIdentityArgs(ctx context.Context, dir string) []string {
+func commitIdentityArgs(ctx context.Context, runner gitRunner) []string {
 	var args []string
-	if name, err := gitOutput(ctx, dir, "config", "user.name"); err != nil || strings.TrimSpace(name) == "" {
+	if name, err := runner.output(ctx, "config", "user.name"); err != nil || strings.TrimSpace(name) == "" {
 		args = append(args, "-c", "user.name=Pearl")
 	}
-	if email, err := gitOutput(ctx, dir, "config", "user.email"); err != nil || strings.TrimSpace(email) == "" {
+	if email, err := runner.output(ctx, "config", "user.email"); err != nil || strings.TrimSpace(email) == "" {
 		args = append(args, "-c", "user.email=pearl@local")
 	}
 	return args

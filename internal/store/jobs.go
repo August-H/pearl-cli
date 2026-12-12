@@ -272,21 +272,21 @@ func (s *Store) ListJobsPage(ctx context.Context, limit, offset int) ([]Job, err
 	return scanJobs(rows)
 }
 
+const (
+	maxActiveJobs     = 500
+	maxEventsOfType   = 2000
+	maxToolExecutions = 2000
+)
+
 func (s *Store) ListArchivedJobs(ctx context.Context, limit int) ([]Job, error) {
-	query := "SELECT " + jobColumns +
-		" FROM jobs WHERE archived_at IS NOT NULL ORDER BY archived_at DESC"
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if limit > 0 {
-		if limit > 500 {
-			limit = 500
-		}
-		rows, err = s.db.QueryContext(ctx, query+" LIMIT ?", limit)
-	} else {
-		rows, err = s.db.QueryContext(ctx, query)
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 500 {
+		limit = 500
 	}
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+jobColumns+" FROM jobs WHERE archived_at IS NOT NULL ORDER BY archived_at DESC LIMIT ?",
+		limit)
 	if err != nil {
 		return nil, err
 	}
@@ -314,9 +314,11 @@ ORDER BY CASE status
     WHEN ? THEN 0
     WHEN ? THEN 1
     ELSE 2
-END, created_at`,
+END, created_at
+LIMIT ?`,
 		JobRunning, JobQueued, JobWaitingInput,
 		JobRunning, JobWaitingInput,
+		maxActiveJobs,
 	)
 	if err != nil {
 		return nil, err
@@ -442,7 +444,7 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 
 	started := time.Now().UTC()
 	result, err := transaction.ExecContext(ctx, `
-UPDATE jobs SET status = ?, started_at = ?, finished_at = NULL, error = '', verification = '', verification_command = '', provider = '', model = '', merge_status = '', merge_commit = '', merge_error = ''
+UPDATE jobs SET status = ?, started_at = ?, finished_at = NULL, error = '', human_only = 0, verification = '', verification_command = '', provider = '', model = '', merge_status = '', merge_commit = '', merge_error = ''
 WHERE id = ? AND status = ?`, JobRunning, started.Format(time.RFC3339Nano), job.ID, JobQueued)
 	if err != nil {
 		return Job{}, false, err
@@ -459,6 +461,7 @@ WHERE id = ? AND status = ?`, JobRunning, started.Format(time.RFC3339Nano), job.
 	}
 	job.Status = JobRunning
 	job.StartedAt = &started
+	job.HumanOnly = false
 	job.Verification, job.VerificationCommand, job.Provider, job.Model = "", "", "", ""
 	job.MergeStatus, job.MergeCommit, job.MergeError = "", "", ""
 	return job, true, nil
@@ -620,11 +623,12 @@ UPDATE jobs SET status = ?, finished_at = ? WHERE id = ? AND status = ?`,
 		finished := time.Now().UTC()
 		_, err = transaction.ExecContext(ctx, `
 UPDATE jobs SET status = ?, cancel_requested = 1, finished_at = ?,
-input_question = '', input_tool_call_id = '', input_response = '' WHERE id = ?`,
+input_question = '', human_only = 0, input_tool_call_id = '', input_response = '' WHERE id = ?`,
 			JobCancelled, finished.Format(time.RFC3339Nano), id)
 		job.Status = JobCancelled
 		job.FinishedAt = &finished
 		job.Question = ""
+		job.HumanOnly = false
 		job.InputToolCallID = ""
 		job.InputResponse = ""
 		if err == nil {
@@ -645,7 +649,17 @@ input_question = '', input_tool_call_id = '', input_response = '' WHERE id = ?`,
 }
 
 func (s *Store) RetryJob(ctx context.Context, id string) (Job, int64, error) {
-	job, err := s.GetJob(ctx, id)
+	transaction, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, 0, err
+	}
+	defer transaction.Rollback()
+
+	job, err := scanJob(transaction.QueryRowContext(ctx,
+		"SELECT "+jobColumns+" FROM jobs WHERE id = ?", id))
+	if isNotFound(err) {
+		return Job{}, 0, fmt.Errorf("job %q not found", id)
+	}
 	if err != nil {
 		return Job{}, 0, err
 	}
@@ -656,22 +670,26 @@ func (s *Store) RetryJob(ctx context.Context, id string) (Job, int64, error) {
 		job.Status != JobCancelled {
 		return Job{}, 0, fmt.Errorf("job %q cannot be retried from status %q", id, job.Status)
 	}
-	transaction, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Job{}, 0, err
-	}
-	defer transaction.Rollback()
-	_, err = transaction.ExecContext(ctx, `
-UPDATE jobs SET status = ?, error = '', result = '', cancel_requested = 0,
+
+	result, err := transaction.ExecContext(ctx, `
+UPDATE jobs SET status = ?, error = '', result = '', cancel_requested = 0, human_only = 0,
 started_at = NULL, finished_at = NULL,
 input_response = CASE WHEN input_tool_call_id LIKE ? THEN '' ELSE input_response END,
 input_tool_call_id = CASE WHEN input_tool_call_id LIKE ? THEN '' ELSE input_tool_call_id END
-WHERE id = ? AND archived_at IS NULL`,
-		JobQueued, FollowUpIDPrefix+"%", FollowUpIDPrefix+"%", id)
-	var retrySequence int64
-	if err == nil {
-		retrySequence, err = appendEventTx(ctx, transaction, id, "status", JobQueued)
+WHERE id = ? AND archived_at IS NULL AND status IN (?, ?, ?, ?)`,
+		JobQueued, FollowUpIDPrefix+"%", FollowUpIDPrefix+"%", id,
+		JobCompleted, JobFailed, JobInterrupted, JobCancelled)
+	if err != nil {
+		return Job{}, 0, err
 	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return Job{}, 0, err
+	}
+	if affected != 1 {
+		return Job{}, 0, fmt.Errorf("job %q can no longer be retried", id)
+	}
+	retrySequence, err := appendEventTx(ctx, transaction, id, "status", JobQueued)
 	if err != nil {
 		return Job{}, 0, err
 	}
@@ -682,12 +700,27 @@ WHERE id = ? AND archived_at IS NULL`,
 	job.Error = ""
 	job.Result = ""
 	job.CancelRequested = false
+	job.HumanOnly = false
 	job.StartedAt = nil
 	job.FinishedAt = nil
+	if strings.HasPrefix(job.InputToolCallID, FollowUpIDPrefix) {
+		job.InputToolCallID = ""
+		job.InputResponse = ""
+	}
 	return job, retrySequence, nil
 }
 
 func (s *Store) PauseForInput(ctx context.Context, id, toolCallID, question string) error {
+	return s.pauseForInput(ctx, id, toolCallID, question, false)
+}
+
+// PauseForHumanInput pauses a running job for a security approval or other
+// prompt that must be answered by a human rather than an autonomous orchestrator.
+func (s *Store) PauseForHumanInput(ctx context.Context, id, toolCallID, question string) error {
+	return s.pauseForInput(ctx, id, toolCallID, question, true)
+}
+
+func (s *Store) pauseForInput(ctx context.Context, id, toolCallID, question string, humanOnly bool) error {
 	toolCallID = strings.TrimSpace(toolCallID)
 	question = strings.TrimSpace(question)
 	if toolCallID == "" {
@@ -700,16 +733,21 @@ func (s *Store) PauseForInput(ctx context.Context, id, toolCallID, question stri
 		return errors.New("user input question is too long")
 	}
 
+	humanOnlyFlag := 0
+	if humanOnly {
+		humanOnlyFlag = 1
+	}
+
 	transaction, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer transaction.Rollback()
 	result, err := transaction.ExecContext(ctx, `
-UPDATE jobs SET status = ?, input_question = ?, input_tool_call_id = ?,
+UPDATE jobs SET status = ?, input_question = ?, human_only = ?, input_tool_call_id = ?,
 input_response = '', error = '', result = '', cancel_requested = 0,
 finished_at = NULL WHERE id = ? AND status = ?`,
-		JobWaitingInput, question, toolCallID, id, JobRunning)
+		JobWaitingInput, question, humanOnlyFlag, toolCallID, id, JobRunning)
 	if err != nil {
 		return err
 	}
@@ -781,6 +819,9 @@ WHERE session.id = ? AND linked.job_id = ?`, sessionID, id).Scan(&sessionStatus)
 		if autonomousStatusTerminal(sessionStatus) {
 			return Job{}, 0, fmt.Errorf("autonomous session %q is already %s", sessionID, sessionStatus)
 		}
+		if job.HumanOnly {
+			return Job{}, 0, fmt.Errorf("job %q requires human approval and cannot be answered by the orchestrator", id)
+		}
 		if job.Status != JobWaitingInput || job.InputToolCallID != inputToolCallID {
 			return Job{}, 0, fmt.Errorf("job %q is no longer waiting for that question", id)
 		}
@@ -801,7 +842,7 @@ WHERE session.id = ? AND linked.job_id = ?`, sessionID, id).Scan(&sessionStatus)
 	}
 
 	result, err := transaction.ExecContext(ctx, `
-UPDATE jobs SET status = ?, input_question = '', input_response = ?,
+UPDATE jobs SET status = ?, input_question = '', human_only = 0, input_response = ?,
 cancel_requested = 0, started_at = NULL, finished_at = NULL
 WHERE id = ? AND status = ? AND archived_at IS NULL`, JobQueued, response, id, JobWaitingInput)
 	if err != nil {
@@ -831,6 +872,7 @@ WHERE id = ? AND status = ? AND archived_at IS NULL`, JobQueued, response, id, J
 	}
 	job.Status = JobQueued
 	job.Question = ""
+	job.HumanOnly = false
 	job.InputResponse = response
 	job.CancelRequested = false
 	job.StartedAt = nil
@@ -1051,7 +1093,7 @@ func (s *Store) StatusTransitions(ctx context.Context, jobID string) ([]Event, e
 func (s *Store) EventsOfType(ctx context.Context, jobID, eventType string) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT sequence, job_id, type, data, created_at FROM events
-WHERE job_id = ? AND type = ? ORDER BY sequence`, jobID, eventType)
+WHERE job_id = ? AND type = ? ORDER BY sequence LIMIT ?`, jobID, eventType, maxEventsOfType)
 	if err != nil {
 		return nil, err
 	}
@@ -1140,7 +1182,8 @@ func (s *Store) ListToolExecutions(ctx context.Context, jobID string) ([]ToolExe
 SELECT job_id, tool_call_id, tool_name, arguments, result, created_at
 FROM tool_executions
 WHERE job_id = ?
-ORDER BY created_at, rowid`, jobID)
+ORDER BY created_at, rowid
+LIMIT ?`, jobID, maxToolExecutions)
 	if err != nil {
 		return nil, err
 	}

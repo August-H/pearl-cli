@@ -131,12 +131,25 @@ func Capture(ctx context.Context, directory string, previous *Snapshot) (Snapsho
 			file.Omitted = "32 MiB snapshot limit reached; contents not captured"
 		default:
 			content, err := agent_functions.ReadFileIn(root, filepath.FromSlash(name), min(maxFileBytes, int64(maxSnapshotBytes-used)))
-			if errors.Is(err, agent_functions.ErrHardLinkedFile) {
+			switch {
+			case err == nil:
+			case errors.Is(err, fs.ErrNotExist):
+				// Removed between listing and reading.
+				continue
+			case errors.Is(err, agent_functions.ErrLinkNotAllowed), errors.Is(err, agent_functions.ErrNotRegularFile):
+				// Replaced by a link or special file after inspection.
+				continue
+			case errors.Is(err, agent_functions.ErrHardLinkedFile):
 				file.Omitted = "hard-linked file; contents not read"
-				break
-			}
-			if err != nil {
+			case errors.Is(err, fs.ErrPermission):
+				file.Omitted = "permission denied; contents not read"
+			case errors.Is(err, agent_functions.ErrFileTooLarge):
+				file.Omitted = "file grew past the capture limit; contents not captured"
+			default:
 				return Snapshot{}, fmt.Errorf("capture %s: %w", name, err)
+			}
+			if file.Omitted != "" {
+				break
 			}
 			used += len(content)
 			hash := sha256.Sum256([]byte(content))

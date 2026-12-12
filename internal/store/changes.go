@@ -55,8 +55,10 @@ func (s *Store) CompleteChangeRun(ctx context.Context, id int64, report workspac
 	return err
 }
 
+const maxChangeRuns = 100
+
 func (s *Store) ListChangeRuns(ctx context.Context, jobID string) ([]JobChangeRun, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, started_at, finished_at, report FROM job_change_runs WHERE job_id = ? ORDER BY id`, jobID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, started_at, finished_at, report FROM job_change_runs WHERE job_id = ? ORDER BY id LIMIT ?`, jobID, maxChangeRuns)
 	if err != nil {
 		return nil, err
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -145,6 +146,51 @@ func TestCaptureCancellationAndDiffBounds(t *testing.T) {
 	report := Compare(before, after)
 	if len(report.Changes) != 1 || len(report.Changes[0].Diff) > 64<<10 || !strings.Contains(report.Changes[0].Note, "truncated") {
 		t.Fatalf("diff bounds: %+v", report.Changes)
+	}
+}
+
+func TestCaptureOmitsUnreadableFilesInsteadOfFailing(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission bits are not enforced here")
+	}
+	t.Setenv("PATH", t.TempDir())
+	directory := t.TempDir()
+	writeFile(t, directory, "ok.txt", "fine\n")
+	writeFile(t, directory, "locked.txt", "secret\n")
+	locked := filepath.Join(directory, "locked.txt")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o600) })
+	snapshot, err := Capture(context.Background(), directory, nil)
+	if err != nil {
+		t.Fatalf("capture aborted on an unreadable file: %v", err)
+	}
+	if snapshot.Files["ok.txt"].Text != "fine\n" {
+		t.Fatal("readable file missing")
+	}
+	if file := snapshot.Files["locked.txt"]; file.Omitted == "" || file.Text != "" {
+		t.Fatalf("locked file = %+v, want omitted", file)
+	}
+	found := false
+	for _, note := range snapshot.Notes {
+		if strings.Contains(note, "locked.txt") && strings.Contains(note, "permission") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("notes = %v, want a permission note for locked.txt", snapshot.Notes)
+	}
+	// A previously captured file that vanished is simply absent.
+	if err := os.Remove(filepath.Join(directory, "ok.txt")); err != nil {
+		t.Fatal(err)
+	}
+	next, err := Capture(context.Background(), directory, &snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := next.Files["ok.txt"]; ok {
+		t.Fatal("deleted file still captured")
 	}
 }
 

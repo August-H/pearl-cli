@@ -5,9 +5,11 @@ import (
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"strings"
 	"time"
@@ -41,10 +43,15 @@ func (c *Client) verifyIdentity(ctx context.Context, raw, clientID, nonce string
 		return json.Unmarshal(data, value)
 	}
 	var header struct {
-		Alg string `json:"alg"`
-		Kid string `json:"kid"`
+		Alg  string          `json:"alg"`
+		Kid  string          `json:"kid"`
+		Crit json.RawMessage `json:"crit"`
 	}
 	if decode(parts[0], &header) != nil || header.Alg != "RS256" || header.Kid == "" {
+		return claims, fail
+	}
+	// Pearl understands no JWS extensions, so any critical header is rejected.
+	if len(header.Crit) > 0 && string(header.Crit) != "null" {
 		return claims, fail
 	}
 	var keys struct {
@@ -74,13 +81,9 @@ func (c *Client) verifyIdentity(ctx context.Context, raw, clientID, nonce string
 		if err != nil {
 			continue
 		}
-		e, err := base64.RawURLEncoding.DecodeString(key.E)
-		if err != nil || len(e) == 0 || len(e) > 4 {
+		exponent, ok := rsaExponent(key.E)
+		if !ok {
 			continue
-		}
-		exponent := 0
-		for _, b := range e {
-			exponent = exponent*256 + int(b)
 		}
 		public := &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exponent}
 		if public.N.BitLen() < 2048 {
@@ -106,8 +109,26 @@ func (c *Client) verifyIdentity(ctx context.Context, raw, clientID, nonce string
 		matched = matched || a == clientID
 	}
 	now := time.Now().Unix()
-	if !matched || claims.Issuer != c.authURL() || claims.Subject == "" || claims.Nonce != nonce || claims.ExpiresAt <= now || claims.NotBefore > now+30 || len(audiences) > 1 && claims.AuthorizedParty != clientID || claims.AuthorizedParty != "" && claims.AuthorizedParty != clientID {
+	nonceMatches := nonce != "" && subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(nonce)) == 1
+	if !matched || claims.Issuer != c.authURL() || claims.Subject == "" || !nonceMatches || claims.ExpiresAt <= now || claims.NotBefore > now+30 || len(audiences) > 1 && claims.AuthorizedParty != clientID || claims.AuthorizedParty != "" && claims.AuthorizedParty != clientID {
 		return identityClaims{}, fail
 	}
 	return claims, nil
+}
+
+// rsaExponent decodes a JWK exponent, requiring an odd value of at least 3
+// that fits in a positive 32-bit integer.
+func rsaExponent(encoded string) (int, bool) {
+	e, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(e) == 0 || len(e) > 4 {
+		return 0, false
+	}
+	var exponent uint64
+	for _, b := range e {
+		exponent = exponent<<8 | uint64(b)
+	}
+	if exponent > math.MaxInt32 || exponent < 3 || exponent%2 != 1 {
+		return 0, false
+	}
+	return int(exponent), true
 }

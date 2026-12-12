@@ -27,9 +27,9 @@ import (
 func testCredentials(t *testing.T, c *Client, expires time.Time) {
 	t.Helper()
 	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
-	err := c.withCredentials(context.Background(), func(s *credentials) error {
+	err := c.withCredentials(context.Background(), func(dir string, s *credentials) error {
 		*s = credentials{HostID: "urn:uuid:test-host", Active: "oaiapp_test", Accounts: []Account{{ClientID: "oaiapp_test", Issuer: c.authURL(), Subject: "user-1", Email: "user@example.com", AccessToken: "access-secret", RefreshToken: "refresh-secret", Scopes: requestedScopes, ExpiresAt: expires}}}
-		return saveCredentials(s)
+		return saveCredentials(dir, s)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +39,7 @@ func testCredentials(t *testing.T, c *Client, expires time.Time) {
 func readCredentials(t *testing.T, c *Client) credentials {
 	t.Helper()
 	var result credentials
-	if err := c.withCredentials(context.Background(), func(s *credentials) error { result = *s; return nil }); err != nil {
+	if err := c.withCredentials(context.Background(), func(_ string, s *credentials) error { result = *s; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	return result
@@ -171,8 +171,11 @@ func TestLoginValidatesIdentityAndReusesRegistration(t *testing.T) {
 			t.Errorf("accepted invalid %s", failure)
 		}
 		current := readCredentials(t, c)
-		if current.Accounts[0].Subject != saved.Accounts[0].Subject || current.Accounts[0].IDToken == "" {
+		if current.Accounts[0].Subject != saved.Accounts[0].Subject || current.Accounts[0].AccessToken != "new-access" {
 			t.Errorf("failed sign-in replaced previous identity")
+		}
+		if current.Accounts[0].IDToken != "" {
+			t.Errorf("ID token was persisted")
 		}
 	}
 	if exchanges != 5 {
@@ -217,10 +220,10 @@ func TestRefreshIsSerializedAndPinnedAccountsDoNotSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.withCredentials(ctx, func(s *credentials) error {
+	if err := c.withCredentials(ctx, func(dir string, s *credentials) error {
 		s.Accounts = append(s.Accounts, Account{ClientID: "other", AccessToken: "other-access", Scopes: requestedScopes, ExpiresAt: time.Now().Add(time.Hour)})
 		s.Active = "other"
-		return saveCredentials(s)
+		return saveCredentials(dir, s)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -260,10 +263,10 @@ func TestCheckAccountRefreshesTheRequestedSignIn(t *testing.T) {
 			defer server.Close()
 			client := &Client{issuerURL: server.URL, apiURL: server.URL}
 			testCredentials(t, client, time.Now().Add(-time.Hour))
-			if err := client.withCredentials(context.Background(), func(s *credentials) error {
+			if err := client.withCredentials(context.Background(), func(dir string, s *credentials) error {
 				s.Accounts = append(s.Accounts, Account{ClientID: "other", AccessToken: "other-access"})
 				s.Active = "other"
-				return saveCredentials(s)
+				return saveCredentials(dir, s)
 			}); err != nil {
 				t.Fatal(err)
 			}

@@ -68,20 +68,22 @@ func walkProject(ctx context.Context, root *os.Root, start string, visit func(st
 	start = filepath.ToSlash(filepath.Clean(start))
 	var patterns []string
 	for _, name := range []string{".gitignore", ".pearlignore"} {
-		file, err := tree.Open(path.Join(start, name))
+		ignoreName := filepath.FromSlash(path.Join(start, name))
+		info, err := root.Lstat(ignoreName)
+		if err != nil || workspacepath.IsLink(info) || !info.Mode().IsRegular() || workspacepath.LinkCount(info) != 1 {
+			continue
+		}
+		contents, err := ReadFileIn(root, ignoreName, 64<<10)
 		if err != nil {
 			continue
 		}
-		if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
-			scanner := bufio.NewScanner(io.LimitReader(file, 64<<10))
-			for scanner.Scan() {
-				pattern := strings.TrimSpace(scanner.Text())
-				if pattern != "" && !strings.HasPrefix(pattern, "#") && !strings.HasPrefix(pattern, "!") {
-					patterns = append(patterns, pattern)
-				}
+		scanner := bufio.NewScanner(strings.NewReader(contents))
+		for scanner.Scan() {
+			pattern := strings.TrimSpace(scanner.Text())
+			if pattern != "" && !strings.HasPrefix(pattern, "#") && !strings.HasPrefix(pattern, "!") {
+				patterns = append(patterns, pattern)
 			}
 		}
-		file.Close()
 	}
 	err := fs.WalkDir(tree, start, func(name string, entry fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -104,6 +106,9 @@ func walkProject(ctx context.Context, root *os.Root, start string, visit func(st
 			return nil
 		}
 		if info, err := entry.Info(); err != nil || workspacepath.IsLink(info) {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		return visit(name, rel, entry)
@@ -180,7 +185,6 @@ func SearchFilesIn(ctx context.Context, root *os.Root, start, query string, offs
 	if query == "" {
 		return page, errors.New("query cannot be empty")
 	}
-	tree := root.FS()
 	index := 0
 	err := walkProject(ctx, root, start, func(name, rel string, entry fs.DirEntry) error {
 		if entry.IsDir() {
@@ -193,12 +197,7 @@ func SearchFilesIn(ctx context.Context, root *os.Root, start, query string, offs
 		if !info.Mode().IsRegular() || info.Size() > maxBytes || workspacepath.LinkCount(info) > 1 {
 			return nil
 		}
-		file, err := tree.Open(name)
-		if err != nil {
-			return nil
-		}
-		contents, err := readOpenFile(file, maxBytes)
-		file.Close()
+		contents, err := ReadFileIn(root, filepath.FromSlash(name), maxBytes)
 		if err != nil {
 			return nil
 		}

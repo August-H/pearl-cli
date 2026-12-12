@@ -10,7 +10,14 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+// ErrAutonomousSessionCancelled is returned when attempting to transition an
+// already-cancelled autonomous session to another status.
+var ErrAutonomousSessionCancelled = errors.New("autonomous session is already cancelled")
+
+const maxAutonomousStatusEvents = 500
 
 const autonomousSessionColumns = `id, goal, workspace_root, status, summary, error,
 orchestrator_provider, orchestrator_model, orchestrator_name, allowed_models, all_models,
@@ -37,12 +44,18 @@ func (s *Store) CreateAutonomousSession(
 	}
 	if config.MaxJobs == 0 {
 		config.MaxJobs = limits.MaxSessionJobs
+	} else if limits.MaxSessionJobs > 0 && config.MaxJobs > limits.MaxSessionJobs {
+		return AutonomousSession{}, fmt.Errorf("requested max_jobs %d exceeds configured limit %d", config.MaxJobs, limits.MaxSessionJobs)
 	}
 	if config.MaxTokens == 0 {
 		config.MaxTokens = limits.SessionMaxTokens
+	} else if limits.SessionMaxTokens > 0 && config.MaxTokens > limits.SessionMaxTokens {
+		return AutonomousSession{}, fmt.Errorf("requested max_tokens %d exceeds configured limit %d", config.MaxTokens, limits.SessionMaxTokens)
 	}
 	if config.MaxCostUSD == 0 {
 		config.MaxCostUSD = limits.SessionMaxCostUSD
+	} else if limits.SessionMaxCostUSD > 0 && config.MaxCostUSD > limits.SessionMaxCostUSD {
+		return AutonomousSession{}, fmt.Errorf("requested max_cost_usd %.6f exceeds configured limit %.6f", config.MaxCostUSD, limits.SessionMaxCostUSD)
 	}
 	allowed, err := json.Marshal(config.AllowedModels)
 	if err != nil {
@@ -201,10 +214,22 @@ INSERT INTO autonomous_turns(session_id, turn, trigger_text, started_at) VALUES 
 
 // UpdateAutonomousTurn saves what the orchestrator has said so far.
 func (s *Store) UpdateAutonomousTurn(ctx context.Context, sessionID string, turn int, reasoning string, decisionBytes int) error {
+	reasoning = truncateTailUTF8(reasoning, autonomousReasoningShown)
 	_, err := s.db.ExecContext(ctx, `
 UPDATE autonomous_turns SET reasoning = ?, decision_bytes = ?, updated_at = ? WHERE session_id = ? AND turn = ?`,
 		reasoning, decisionBytes, nowText(), sessionID, turn)
 	return err
+}
+
+func truncateTailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 func (s *Store) FinishAutonomousTurn(ctx context.Context, sessionID string, turn int, outcome string) error {
@@ -380,7 +405,8 @@ SELECT events.sequence, events.job_id, events.type, events.data, events.created_
 FROM events
 JOIN autonomous_jobs ON autonomous_jobs.job_id = events.job_id
 WHERE autonomous_jobs.session_id = ? AND events.type = 'status'
-ORDER BY events.sequence`, sessionID)
+ORDER BY events.sequence
+LIMIT ?`, sessionID, maxAutonomousStatusEvents)
 	if err != nil {
 		return nil, err
 	}
@@ -429,8 +455,17 @@ WHERE id = ? AND status <> ?`, status, strings.TrimSpace(summary), strings.TrimS
 	}
 	if affected != 1 {
 		// A stopped session stays stopped, whatever its last turn was doing.
-		_, err := s.GetAutonomousSession(ctx, id)
-		return err
+		existing, err := s.GetAutonomousSession(ctx, id)
+		if err != nil {
+			return err
+		}
+		if existing.Status == AutonomousCancelled {
+			if status == AutonomousCancelled {
+				return nil
+			}
+			return fmt.Errorf("%w: %s", ErrAutonomousSessionCancelled, id)
+		}
+		return fmt.Errorf("autonomous session %q was not updated", id)
 	}
 	return nil
 }
