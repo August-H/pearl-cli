@@ -1,7 +1,6 @@
 package chatgpt
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -79,18 +78,9 @@ func (c *Client) StartProxy(ctx context.Context) (*Proxy, error) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
-		req, err := http.NewRequestWithContext(r.Context(), "POST", c.BaseURL()+"/responses", bytes.NewReader(body))
-		if err != nil {
-			http.Error(w, "invalid upstream request", http.StatusInternalServerError)
-			return
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
 		client := *c.httpClient()
 		client.Timeout = 0
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		resp, err := client.Do(req)
+		resp, err := c.postResponses(r.Context(), &client, token, body)
 		if err != nil {
 			http.Error(w, "ChatGPT request failed", http.StatusBadGateway)
 			return

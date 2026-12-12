@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 type userInputCheckpoint struct {
@@ -19,6 +21,15 @@ type userInputCheckpoint struct {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.Header.Get("Content-Encoding") == "zstd" {
+		decoder, err := zstd.NewReader(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer decoder.Close()
+		request = request.Clone(request.Context())
+		request.Body = decoder.IOReadCloser()
+	}
 	return f(request)
 }
 
