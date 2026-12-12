@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -311,7 +312,7 @@ func (s *Server) handleAutonomousSession(
 			writeError(writer, http.StatusNotFound, err)
 			return
 		}
-		writeJSON(writer, http.StatusOK, details)
+		writeSnapshot(writer, request, details)
 	}
 }
 
@@ -326,7 +327,7 @@ func (s *Server) handleArchive(writer http.ResponseWriter, request *http.Request
 		writeError(writer, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(writer, http.StatusOK, jobs)
+	writeSnapshot(writer, request, jobs)
 }
 
 func (s *Server) handleStatus(writer http.ResponseWriter, request *http.Request) {
@@ -423,7 +424,7 @@ func (s *Server) handleJobs(writer http.ResponseWriter, request *http.Request) {
 			writeError(writer, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(writer, http.StatusOK, jobs)
+		writeSnapshot(writer, request, jobs)
 	default:
 		methodNotAllowed(writer)
 	}
@@ -507,7 +508,7 @@ func (s *Server) handleJob(writer http.ResponseWriter, request *http.Request) {
 				models = append(models, model)
 			}
 		}
-		writeJSON(writer, http.StatusOK, jobDetailsResponse{
+		writeSnapshot(writer, request, jobDetailsResponse{
 			Job:            job,
 			Transcript:     transcript,
 			ToolExecutions: toolExecutions,
@@ -606,6 +607,19 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request,
 	}
 	writer.Header().Set("Content-Type", "text/event-stream")
 	writer.Header().Set("Cache-Control", "no-cache")
+	writer.Header().Add("Vary", "Accept-Encoding")
+	var stream io.Writer = writer
+	flush := flusher.Flush
+	if acceptsGzip(request) {
+		writer.Header().Set("Content-Encoding", "gzip")
+		compressed := gzip.NewWriter(writer)
+		defer compressed.Close()
+		stream = compressed
+		flush = func() {
+			_ = compressed.Flush()
+			flusher.Flush()
+		}
+	}
 	writer.WriteHeader(http.StatusOK)
 	flusher.Flush()
 	sequence, _ := strconv.ParseInt(request.URL.Query().Get("after"), 10, 64)
@@ -619,20 +633,20 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request,
 		}
 		for _, event := range events {
 			payload, _ := json.Marshal(event)
-			if _, err := fmt.Fprintf(writer, "data: %s\n\n", payload); err != nil {
+			if _, err := fmt.Fprintf(stream, "data: %s\n\n", payload); err != nil {
 				return
 			}
 			sequence = event.Sequence
 		}
 		if len(events) > 0 {
-			flusher.Flush()
+			flush()
 		}
 		if !liveMarked && len(events) < 200 {
 			liveMarked = true
-			if _, err := fmt.Fprint(writer, "data: {\"type\":\"live\"}\n\n"); err != nil {
+			if _, err := fmt.Fprint(stream, "data: {\"type\":\"live\"}\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
+			flush()
 		}
 		job, err := s.store.GetJob(request.Context(), jobID)
 		if err != nil || ((job.Terminal() || job.Status == store.JobWaitingInput) && len(events) == 0) {
@@ -654,7 +668,7 @@ func (s *Server) handleFolders(writer http.ResponseWriter, request *http.Request
 			writeError(writer, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(writer, http.StatusOK, folders)
+		writeSnapshot(writer, request, folders)
 	case http.MethodPost:
 		var input folderRequest
 		if err := decodeJSON(request, &input); err != nil {

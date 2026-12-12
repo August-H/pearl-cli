@@ -12,6 +12,14 @@ import (
 	"unicode/utf8"
 )
 
+func TestSQLiteDSNKeepsDriveLetterInPath(t *testing.T) {
+	dsn := sqliteDSN("C:/Pearl data/pearl?_foreign_keys=off.db")
+	path, _, _ := strings.Cut(dsn, "?")
+	if path != "file:C:/Pearl%20data/pearl%3F_foreign_keys=off.db" {
+		t.Fatalf("unexpected SQLite URI path: %q", path)
+	}
+}
+
 func TestOpenDSNIsNotInjectableThroughPath(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{
@@ -21,6 +29,9 @@ func TestOpenDSNIsNotInjectableThroughPath(t *testing.T) {
 		"pearl 100%.db",
 	} {
 		t.Run(name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.Contains(name, "?") {
+				t.Skip("Windows filenames cannot contain a question mark")
+			}
 			path := filepath.Join(t.TempDir(), name)
 			state, err := Open(path)
 			if err != nil {

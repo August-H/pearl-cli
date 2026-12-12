@@ -6,10 +6,73 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestDaemonSnapshotRevalidation(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		tag := request.Header.Get("If-None-Match")
+		switch requests.Add(1) {
+		case 1:
+			writer.Header().Set("ETag", `W/"one"`)
+			fmt.Fprint(writer, `[{"id":"first"}]`)
+		case 2:
+			if tag != "" {
+				t.Error("reused a job validator for the archive")
+			}
+			fmt.Fprint(writer, `[]`)
+		case 3:
+			if tag != `W/"one"` {
+				t.Errorf("unexpected tag: %q", tag)
+			}
+			writer.WriteHeader(http.StatusNotModified)
+		case 4:
+			writer.Header().Set("ETag", `W/"two"`)
+			fmt.Fprint(writer, `[{"id":"second"}]`)
+		case 5:
+			if tag != `W/"two"` {
+				t.Errorf("stale tag: %q", tag)
+			}
+			http.Error(writer, "unavailable", http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	client := &daemonClient{http: &http.Client{Transport: testDaemonTransport{server: server.URL}}}
+	jobs, err := client.jobs(t.Context())
+	if err != nil || len(jobs) != 1 || jobs[0].ID != "first" {
+		t.Fatalf("initial jobs: %+v, %v", jobs, err)
+	}
+	jobs[0].ID = "edited locally"
+	if _, err := client.archivedJobs(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"first", "second"} {
+		jobs, err := client.jobs(t.Context())
+		if err != nil || len(jobs) != 1 || jobs[0].ID != want {
+			t.Fatalf("jobs: %+v, %v; want %s", jobs, err, want)
+		}
+	}
+	if _, err := client.jobs(t.Context()); err == nil {
+		t.Fatal("cache masked a daemon failure")
+	}
+}
+
+func TestOversizedDaemonSnapshotIsNotTruncatedOrCached(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("ETag", `"large"`)
+		fmt.Fprintf(writer, `[{"prompt":"%s"}]`, strings.Repeat("a", maxSnapshotBytes+1))
+	}))
+	defer server.Close()
+	client := &daemonClient{http: &http.Client{Transport: testDaemonTransport{server: server.URL}}}
+	jobs, err := client.archivedJobs(t.Context())
+	if err != nil || len(jobs) != 1 || len(jobs[0].Prompt) != maxSnapshotBytes+1 || client.snapshot("/v1/archive").tag != "" {
+		t.Fatalf("oversized response mishandled: %v", err)
+	}
+}
 
 func TestWaitForDaemonStartRetriesUntilReady(t *testing.T) {
 	var requests atomic.Int32
