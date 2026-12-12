@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +20,7 @@ func runModel(args []string) int {
 	var (
 		list    bool
 		refresh bool
+		setFlag bool
 		setID   string
 	)
 	rest := make([]string, 0, len(args))
@@ -33,12 +36,14 @@ func runModel(args []string) int {
 			// Not for people: this is how the picker checks in the background.
 			return updateModelCatalogCache()
 		case "--set":
+			setFlag = true
 			if hasValue {
 				setID = value
 			} else if index+1 < len(args) {
 				index++
 				setID = args[index]
 			} else {
+				fmt.Fprintln(os.Stderr, "--set requires a model ID")
 				fmt.Fprintln(os.Stderr, "Usage: pearl model [--list] [--set <model-id>] [--refresh]")
 				return 2
 			}
@@ -54,11 +59,24 @@ func runModel(args []string) int {
 		}
 	}
 	if len(rest) != 0 {
+		first := rest[0]
+		switch {
+		case strings.HasPrefix(first, "-"):
+			fmt.Fprintf(os.Stderr, "unknown flag %q\n", first)
+		case len(rest) == 1 && !list && !setFlag:
+			suggested := first
+			if strings.ContainsAny(first, " \t") {
+				suggested = fmt.Sprintf("%q", first)
+			}
+			fmt.Fprintf(os.Stderr, "unexpected argument %q; did you mean: pearl model --set %s\n", first, suggested)
+		default:
+			fmt.Fprintf(os.Stderr, "unexpected argument %q\n", first)
+		}
 		fmt.Fprintln(os.Stderr, "Usage: pearl model [--list] [--set <model-id>] [--refresh]")
 		return 2
 	}
 
-	if setID != "" {
+	if setFlag {
 		if strings.TrimSpace(setID) == "" {
 			fmt.Fprintln(os.Stderr, "Model ID cannot be empty")
 			return 2
@@ -104,10 +122,18 @@ func setModel(id string) int {
 		known = modelRowsInclude(rows, id)
 	}
 	if !known {
+		base := fmt.Sprintf("model %q isn't offered by your signed-in accounts", id)
 		if notice := modelCatalogNotice(refreshed); notice != "" {
-			return printError("Model", fmt.Errorf("model %q isn't offered by your signed-in accounts (%s); run `pearl model --list`", id, notice))
+			base += fmt.Sprintf(" (%s)", notice)
 		}
-		return printError("Model", fmt.Errorf("model %q isn't offered by your signed-in accounts; run `pearl model --list`", id))
+		if suggestions := suggestModelMatches(rows, id, 3); len(suggestions) > 0 {
+			formatted := make([]string, len(suggestions))
+			for index, match := range suggestions {
+				formatted[index] = formatModelSuggestion(match)
+			}
+			return printError("Model", fmt.Errorf("%s; did you mean %s? Run `pearl model --list`", base, strings.Join(formatted, ", ")))
+		}
+		return printError("Model", fmt.Errorf("%s; run `pearl model --list`", base))
 	}
 	settingsPath, err := saveModelChoice(rows, id)
 	if err != nil {
@@ -125,6 +151,143 @@ func modelRowsInclude(rows []modelRow, id string) bool {
 		}
 	}
 	return false
+}
+
+type scoredModelMatch struct {
+	row      modelRow
+	rank     int
+	distance int
+}
+
+// suggestModelMatches finds the closest available models matching a mistyped ID
+// or display name, returning up to limit deduplicated rows.
+func suggestModelMatches(rows []modelRow, query string, limit int) []modelRow {
+	normalized := strings.ToLower(strings.TrimSpace(query))
+	if normalized == "" || limit <= 0 {
+		return nil
+	}
+	tokens := strings.Fields(normalized)
+	queryLen := len([]rune(normalized))
+	maxDist := min(3, max(1, queryLen/3))
+
+	bestByID := make(map[string]scoredModelMatch)
+	for _, row := range rows {
+		if row.kind != modelRowOption || strings.TrimSpace(row.id) == "" {
+			continue
+		}
+		idLower := strings.ToLower(row.id)
+		nameLower := strings.ToLower(strings.TrimSpace(row.name))
+		shortLower := strings.ToLower(modelDisplayName(row.id, row.name))
+
+		idDist := editDistance(normalized, idLower)
+		dist := idDist
+		if shortLower != "" {
+			dist = min(dist, editDistance(normalized, shortLower))
+		}
+		if nameLower != "" {
+			dist = min(dist, editDistance(normalized, nameLower))
+		}
+
+		rank := -1
+		switch {
+		case idLower == normalized || (nameLower != "" && nameLower == normalized) || (shortLower != "" && shortLower == normalized):
+			rank = 0
+		case strings.HasPrefix(idLower, normalized) ||
+			(shortLower != "" && strings.HasPrefix(shortLower, normalized)) ||
+			(nameLower != "" && strings.HasPrefix(nameLower, normalized)):
+			rank = 1
+		case strings.Contains(idLower, normalized) ||
+			(nameLower != "" && strings.Contains(nameLower, normalized)) ||
+			modelMatchesTokens(row, tokens) ||
+			(len([]rune(idLower)) >= 3 && strings.Contains(normalized, idLower)):
+			rank = 2
+		default:
+			candidateMin := len([]rune(idLower))
+			if shortLower != "" && editDistance(normalized, shortLower) == dist {
+				candidateMin = len([]rune(shortLower))
+			} else if nameLower != "" && editDistance(normalized, nameLower) == dist {
+				candidateMin = len([]rune(nameLower))
+			}
+			if dist <= maxDist && dist < queryLen && dist <= max(1, candidateMin/2) {
+				rank = 3
+			}
+		}
+		if rank < 0 {
+			continue
+		}
+		candidate := scoredModelMatch{row: row, rank: rank, distance: dist}
+		if existing, found := bestByID[row.id]; !found ||
+			candidate.rank < existing.rank ||
+			(candidate.rank == existing.rank && candidate.distance < existing.distance) {
+			bestByID[row.id] = candidate
+		}
+	}
+	if len(bestByID) == 0 {
+		return nil
+	}
+	scored := make([]scoredModelMatch, 0, len(bestByID))
+	for _, match := range bestByID {
+		scored = append(scored, match)
+	}
+	sort.Slice(scored, func(left, right int) bool {
+		if scored[left].rank != scored[right].rank {
+			return scored[left].rank < scored[right].rank
+		}
+		if scored[left].distance != scored[right].distance {
+			return scored[left].distance < scored[right].distance
+		}
+		return scored[left].row.id < scored[right].row.id
+	})
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	matches := make([]modelRow, len(scored))
+	for index, match := range scored {
+		matches[index] = match.row
+	}
+	return matches
+}
+
+func formatModelSuggestion(row modelRow) string {
+	if short := modelDisplayName(row.id, row.name); short != "" {
+		return fmt.Sprintf("%q (%s)", row.id, short)
+	}
+	return fmt.Sprintf("%q", row.id)
+}
+
+func editDistance(left, right string) int {
+	a, b := []rune(left), []rune(right)
+	if len(a) == 0 {
+		return len(b)
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	prevPrev := make([]int, len(b)+1)
+	previous := make([]int, len(b)+1)
+	current := make([]int, len(b)+1)
+	for j := range previous {
+		previous[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		current[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			best := min(
+				previous[j]+1,
+				min(current[j-1]+1, previous[j-1]+cost),
+			)
+			if i > 1 && j > 1 && a[i-1] == b[j-2] && a[i-2] == b[j-1] {
+				best = min(best, prevPrev[j-2]+1)
+			}
+			current[j] = best
+		}
+		prevPrev, previous, current = previous, current, prevPrev
+	}
+	return previous[len(b)]
 }
 
 // saveModelChoice saves a chosen model. The harness follows from its provider.
@@ -241,8 +404,12 @@ func connectedModelRows(catalogs []modelCatalog, provider, currentID string) []m
 
 // modelCatalogNotice says what's missing from the list and why.
 func modelCatalogNotice(catalogs []modelCatalog) string {
+	hasModels := false
 	var parts, logins []string
 	for _, catalog := range catalogs {
+		if len(catalog.models) > 0 {
+			hasModels = true
+		}
 		if catalog.err != nil {
 			parts = append(parts, "Couldn't load "+modelLabDisplayName(catalog.lab)+" models: "+dashboardText(catalog.err.Error()))
 		} else if !catalog.connected {
@@ -250,7 +417,11 @@ func modelCatalogNotice(catalogs []modelCatalog) string {
 		}
 	}
 	if len(logins) > 0 {
-		parts = append(parts, "Sign in for more models: pearl auth login "+strings.Join(logins, "|"))
+		prefix := "Sign in to see models: pearl auth login "
+		if hasModels {
+			prefix = "Sign in for more models: pearl auth login "
+		}
+		parts = append(parts, prefix+strings.Join(logins, "|"))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -277,38 +448,61 @@ func listModels(currentID string, refresh bool) int {
 	if currentID != "" {
 		fmt.Println("Current:", currentID)
 	}
-	printGroupedModels(rows, currentID)
+	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
+		term.IsTerminal(int(os.Stdout.Fd()))
+	writeGroupedModels(os.Stdout, rows, color)
 	if notice != "" {
 		fmt.Fprintln(os.Stderr, notice)
 	}
 	return 0
 }
 
-func printGroupedModels(rows []modelRow, currentID string) {
+func writeGroupedModels(output io.Writer, rows []modelRow, color bool) {
 	for _, lab := range buildModelLabRows(rows) {
-		fmt.Println()
-		fmt.Println(modelLabTitle(lab))
+		fmt.Fprintln(output)
+		fmt.Fprintln(output, dashboardPaint(color, ansiBold+ansiCyan, modelLabTitle(lab)))
+		var labRows []modelRow
+		maxIDWidth := 0
 		for _, row := range rows {
 			if row.kind == modelRowOption && row.provider == lab.provider {
-				printModelLine(row.id, row.name, row.context, currentID)
+				labRows = append(labRows, row)
+				maxIDWidth = max(maxIDWidth, len([]rune(row.id))+2)
 			}
+		}
+		for _, row := range labRows {
+			writeModelLine(output, row, maxIDWidth, color)
 		}
 	}
 }
 
-func printModelLine(id, name, contextLength, currentID string) {
+func writeModelLine(output io.Writer, row modelRow, idWidth int, color bool) {
 	marker := "  "
-	if id == currentID {
+	if row.current {
 		marker = "* "
 	}
-	line := marker + id
-	if short := modelDisplayName(id, name); short != "" {
-		line += "  " + short
+	idColumn := marker + row.id
+	var details []string
+	if short := modelDisplayName(row.id, row.name); short != "" {
+		details = append(details, short)
 	}
-	if contextLength != "" {
-		line += "  (" + contextLength + " ctx)"
+	if row.context != "" {
+		details = append(details, "("+row.context+" ctx)")
 	}
-	fmt.Println(line)
+	detailColumn := strings.Join(details, "  ")
+	if detailColumn == "" {
+		if row.current {
+			fmt.Fprintln(output, dashboardPaint(color, ansiGreen, idColumn))
+			return
+		}
+		fmt.Fprintln(output, idColumn)
+		return
+	}
+	padding := strings.Repeat(" ", max(2, idWidth-len([]rune(idColumn))+2))
+	if row.current {
+		fmt.Fprintln(output, dashboardPaint(color, ansiGreen, idColumn+padding+detailColumn))
+		return
+	}
+	fmt.Fprintln(output, idColumn+padding+dashboardPaint(color, ansiDim, detailColumn))
 }
 
 func modelDisplayName(id, name string) string {
@@ -323,8 +517,13 @@ func modelDisplayName(id, name string) string {
 }
 
 func pickModel(currentID string, refresh bool) int {
-	fmt.Println("Loading models...")
-	picker, err := loadModelPicker(context.Background(), currentID, refresh)
+	picker, err := loadModelPickerWithFeedback(
+		context.Background(),
+		os.Stderr,
+		term.IsTerminal(int(os.Stderr.Fd())) && os.Getenv("TERM") != "dumb",
+		currentID,
+		refresh,
+	)
 	if err != nil {
 		return printError("Model", err)
 	}
@@ -343,6 +542,32 @@ func pickModel(currentID string, refresh bool) int {
 	fmt.Println("Model:", modelLabel(chosen))
 	fmt.Println("Saved to", settingsPath)
 	return 0
+}
+
+func loadModelPickerWithFeedback(
+	ctx context.Context,
+	stderr io.Writer,
+	isTTY bool,
+	currentID string,
+	refresh bool,
+) (*modelPickerState, error) {
+	showLoading := refresh
+	if !showLoading {
+		_, _, ok := readSavedModelCatalogs()
+		showLoading = !ok
+	}
+	if showLoading {
+		fmt.Fprint(stderr, "Loading models...")
+	}
+	picker, err := loadModelPicker(ctx, currentID, refresh)
+	if showLoading {
+		if isTTY {
+			fmt.Fprint(stderr, "\r\x1b[2K")
+		} else {
+			fmt.Fprintln(stderr)
+		}
+	}
+	return picker, err
 }
 
 func loadModelPicker(ctx context.Context, currentID string, refresh bool) (*modelPickerState, error) {

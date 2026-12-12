@@ -75,7 +75,10 @@ func modelLabTitle(row modelRow) string {
 // modelSearchText is the model's own name and ID slug, without the lab, so a
 // query like "anthropic" doesn't match every Anthropic model.
 func modelSearchText(row modelRow) string {
-	_, slug, _ := strings.Cut(row.id, "/")
+	slug := strings.TrimSpace(row.id)
+	if _, after, found := strings.Cut(slug, "/"); found {
+		slug = after
+	}
 	name := strings.TrimSpace(row.name)
 	if _, model, found := strings.Cut(name, ": "); found {
 		name = model
@@ -83,11 +86,22 @@ func modelSearchText(row modelRow) string {
 	return strings.ToLower(name + " " + slug)
 }
 
-// filterModelRows keeps options whose model name or ID slug contains the query
-// (case-insensitive) plus the headers above surviving options.
+func modelMatchesTokens(row modelRow, tokens []string) bool {
+	searchText := modelSearchText(row)
+	for _, token := range tokens {
+		if !strings.Contains(searchText, token) {
+			return false
+		}
+	}
+	return true
+}
+
+// filterModelRows keeps options whose model name or ID slug matches every
+// whitespace-separated token in the query (case-insensitive), plus the headers
+// above surviving options.
 func filterModelRows(rows []modelRow, query string) []modelRow {
-	query = strings.ToLower(strings.TrimSpace(query))
-	if query == "" {
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(tokens) == 0 {
 		return rows
 	}
 	var filtered []modelRow
@@ -104,7 +118,7 @@ func filterModelRows(rows []modelRow, query string) []modelRow {
 			pendingHeader = &header
 			continue
 		}
-		if row.kind == modelRowOption && strings.Contains(modelSearchText(row), query) {
+		if row.kind == modelRowOption && modelMatchesTokens(row, tokens) {
 			flushHeader()
 			filtered = append(filtered, row)
 		}
@@ -175,8 +189,12 @@ func renderModelScreenCore(
 	if len(selectable) > 0 {
 		selected = min(max(0, selected), len(selectable)-1)
 		anchor := selectable[selected]
-		if anchor < scroll {
-			scroll = anchor
+		topAnchor := anchor
+		if bodyHeight >= 2 && topAnchor > 0 && visible[topAnchor-1].kind == modelRowHeader {
+			topAnchor--
+		}
+		if topAnchor < scroll {
+			scroll = topAnchor
 		} else if anchor >= scroll+bodyHeight {
 			scroll = anchor - bodyHeight + 1
 		}
@@ -236,6 +254,14 @@ func renderModelScreenCore(
 
 	end := min(len(visible), scroll+bodyHeight)
 	shown := 0
+	if len(visible) == 0 && bodyHeight > 0 {
+		emptyMessage := "No models match."
+		if trimmed := strings.TrimSpace(filter); trimmed != "" {
+			emptyMessage = fmt.Sprintf("No models match %q. Press Esc or Ctrl-U to clear.", dashboardText(trimmed))
+		}
+		fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, dashboardTruncate("  "+emptyMessage, width)))
+		shown++
+	}
 	for index := scroll; index < end; index++ {
 		row := visible[index]
 		if row.kind == modelRowHeader {
@@ -543,7 +569,7 @@ func (state *modelPickerState) applyActionAt(action string, now time.Time) bool 
 	action = state.wheel.filter(action, now)
 	count := len(selectableModelIndexes(state.visible))
 	switch action {
-	case "previous", "scroll_up":
+	case "previous", "previous_field", "scroll_up":
 		state.selected--
 	case "next", "scroll_down":
 		state.selected++
@@ -628,11 +654,7 @@ func (state *modelPickerState) handleKey(character rune) (string, bool) {
 }
 
 func (state *modelPickerState) screen(width, height int, color bool) modelScreen {
-	notice := state.notice
-	if len(state.visible) == 0 {
-		notice = "No models match."
-	}
-	screen := renderModelPickerScreen(state, notice, width, height, color)
+	screen := renderModelPickerScreen(state, state.notice, width, height, color)
 	state.bodyHeight, state.scroll = screen.BodyHeight, screen.Scroll
 	return screen
 }

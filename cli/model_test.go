@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -267,7 +268,7 @@ func TestModelListPrintsEveryLab(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d", code)
 	}
-	for _, want := range []string{"Current: opus", "Anthropic", "* opus  Opus 5.5", "OpenAI", "gpt-6.1-sol", "Google", "gemini-3.8-flash-high"} {
+	for _, want := range []string{"Current: opus", "Anthropic", "* opus   Opus 5.5", "  haiku  Haiku 5.5", "OpenAI", "gpt-6.1-sol", "Google", "gemini-3.8-flash-high"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("missing %q:\n%s", want, output)
 		}
@@ -609,5 +610,163 @@ func TestModelCacheUpdateSavesAndSkipsWhenAnotherIsRunning(t *testing.T) {
 	}
 	if _, _, ok := readSavedModelCatalogs(); !ok {
 		t.Fatal("the update didn't save the list")
+	}
+}
+
+func TestModelUsageErrorsExplainFlagsAndPositionalArgs(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"model", "--bogus"}, want: `unknown flag "--bogus"`},
+		{args: []string{"model", "opus"}, want: `unexpected argument "opus"; did you mean: pearl model --set opus`},
+		{args: []string{"model", "--set"}, want: "--set requires a model ID"},
+		{args: []string{"model", "--set="}, want: "Model ID cannot be empty"},
+	} {
+		stderr, code := captureTestStderr(t, func() int { return Run(test.args) })
+		if code != 2 || !strings.Contains(stderr, test.want) {
+			t.Errorf("Run(%v): code=%d stderr=%q, want %q", test.args, code, stderr, test.want)
+		}
+	}
+}
+
+func TestModelSetSuggestsClosestModelsOnMismatch(t *testing.T) {
+	writeModelTestSettings(t, `{"provider":"chatgpt","chatgpt_model":"gpt-6.1-sol"}`)
+	useTestModelCatalogs(t, testModelCatalogs())
+	for _, test := range []struct {
+		input string
+		want  string
+	}{
+		{input: "Opus 5.5", want: `did you mean "opus" (Opus 5.5)`},
+		{input: "gpt-6.1", want: `did you mean "gpt-6.1-sol" (GPT-6.1 Sol)`},
+		{input: "haikku", want: `did you mean "haiku" (Haiku 5.5)`},
+		{input: "opsu", want: `did you mean "opus" (Opus 5.5)`},
+		{input: "gemini high", want: `did you mean "gemini-3.8-flash-high" (Gemini 3.8 Flash (High))`},
+	} {
+		stderr, code := captureTestStderr(t, func() int { return setModel(test.input) })
+		if code == 0 || !strings.Contains(stderr, test.want) {
+			t.Errorf("setModel(%q): code=%d stderr=%q, want %q", test.input, code, stderr, test.want)
+		}
+	}
+	stderr, code := captureTestStderr(t, func() int { return setModel("completely-unrelated-xyz") })
+	if code == 0 || strings.Contains(stderr, "did you mean") {
+		t.Errorf("unrelated query suggested a match: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestModelZeroAccountsNoticeSaysSignInToSeeModels(t *testing.T) {
+	writeModelTestSettings(t, `{}`)
+	catalogs := testModelCatalogs()
+	for index := range catalogs {
+		catalogs[index].connected, catalogs[index].models, catalogs[index].err = false, nil, nil
+	}
+	useTestModelCatalogs(t, catalogs)
+	_, err := loadModelPicker(context.Background(), "", true)
+	if err == nil || !strings.Contains(err.Error(), "Sign in to see models: pearl auth login claude|chatgpt|antigravity") {
+		t.Fatalf("zero-account error = %v", err)
+	}
+	if strings.Contains(err.Error(), "more models") {
+		t.Fatalf("zero-account error still says more models: %v", err)
+	}
+}
+
+func TestModelListAlignmentCurrentScopingAndColor(t *testing.T) {
+	rows := []modelRow{
+		{kind: modelRowHeader, provider: "anthropic"},
+		{kind: modelRowOption, provider: "anthropic", connection: "claude", id: "shared", name: "Claude Shared", current: false},
+		{kind: modelRowOption, provider: "anthropic", connection: "claude", id: "claude-long-model", name: "Claude Long", context: "200k"},
+		{kind: modelRowHeader, provider: "openai"},
+		{kind: modelRowOption, provider: "openai", connection: "chatgpt", id: "shared", name: "OpenAI Shared", current: true},
+		{kind: modelRowOption, provider: "openai", connection: "chatgpt", id: "gpt-nameless"},
+		{kind: modelRowOption, provider: "openai", connection: "chatgpt", id: "gpt-6.1-sol", name: "GPT-6.1 Sol"},
+	}
+	var plain bytes.Buffer
+	writeGroupedModels(&plain, rows, false)
+	plainText := plain.String()
+	if strings.Contains(plainText, "\x1b") {
+		t.Fatalf("plain list contained ANSI codes: %q", plainText)
+	}
+	for _, want := range []string{
+		"★ Anthropic\n",
+		"  shared             Claude Shared\n",
+		"  claude-long-model  Claude Long  (200k ctx)\n",
+		"★ OpenAI\n",
+		"* shared        OpenAI Shared\n",
+		"  gpt-nameless\n",
+		"  gpt-6.1-sol   GPT-6.1 Sol\n",
+	} {
+		if !strings.Contains(plainText, want) {
+			t.Fatalf("plain list missing %q:\n%s", want, plainText)
+		}
+	}
+	if strings.Contains(plainText, "* shared             Claude Shared") {
+		t.Fatalf("wrong provider row marked current:\n%s", plainText)
+	}
+
+	var colored bytes.Buffer
+	writeGroupedModels(&colored, rows, true)
+	coloredText := colored.String()
+	for _, want := range []string{
+		ansiBold + ansiCyan + "★ Anthropic" + ansiReset,
+		ansiDim + "Claude Shared" + ansiReset,
+		ansiGreen + "* shared        OpenAI Shared" + ansiReset,
+		ansiDim + "GPT-6.1 Sol" + ansiReset,
+	} {
+		if !strings.Contains(coloredText, want) {
+			t.Fatalf("colored list missing %q:\n%q", want, coloredText)
+		}
+	}
+	stripped := stripModelTestANSI(coloredText)
+	if stripped != plainText {
+		t.Fatalf("colored alignment diverged from plain:\ncolored(stripped):\n%s\nplain:\n%s", stripped, plainText)
+	}
+}
+
+func stripModelTestANSI(value string) string {
+	var out strings.Builder
+	for i := 0; i < len(value); i++ {
+		if value[i] == '\x1b' && i+1 < len(value) && value[i+1] == '[' {
+			for i += 2; i < len(value) && value[i] != 'm'; i++ {
+			}
+			continue
+		}
+		out.WriteByte(value[i])
+	}
+	return out.String()
+}
+
+func TestLoadModelPickerWithFeedbackOnlyShowsLoadingWhenFetching(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	stubModelCatalogRefresh(t)
+	saveTestModelCatalogs(t, time.Minute)
+	failIfModelsLoad(t)
+
+	var stderr bytes.Buffer
+	if _, err := loadModelPickerWithFeedback(context.Background(), &stderr, true, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if stderr.String() != "" {
+		t.Fatalf("warm cache printed loading message: %q", stderr.String())
+	}
+
+	// Force refresh prints and clears the transient loading line on a TTY.
+	useTestModelCatalogs(t, testModelCatalogs())
+	stderr.Reset()
+	if _, err := loadModelPickerWithFeedback(context.Background(), &stderr, true, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := stderr.String(); got != "Loading models...\r\x1b[2K" {
+		t.Fatalf("refresh TTY feedback = %q", got)
+	}
+
+	// Missing cache also shows and clears the transient loading line, even on error.
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	useTestModelCatalogs(t, nil)
+	stderr.Reset()
+	if _, err := loadModelPickerWithFeedback(context.Background(), &stderr, true, "", false); err == nil {
+		t.Fatal("expected error with empty catalogs")
+	}
+	if got := stderr.String(); got != "Loading models...\r\x1b[2K" {
+		t.Fatalf("missing cache error feedback = %q", got)
 	}
 }
