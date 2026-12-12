@@ -582,6 +582,16 @@ func listJobs(showAll bool) int {
 		return printError("Jobs", err)
 	}
 	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+		refresh := func() ([]store.Job, []store.Folder, error) {
+			requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			refreshed, refreshErr := client.jobs(requestContext)
+			if refreshErr != nil {
+				return nil, nil, refreshErr
+			}
+			folders, _ := client.folders(requestContext)
+			return refreshed, folders, nil
+		}
 		mode := jobsListMode{
 			title: "Pearl", allowActions: true, workspace: currentWorkspace(),
 			archiveJob: func(jobID string) error {
@@ -589,6 +599,7 @@ func listJobs(showAll bool) int {
 				defer cancel()
 				return client.archiveJob(requestContext, jobID)
 			},
+			refreshJobs: refresh,
 			moveFolder: func(name, directory string) (store.Folder, error) {
 				requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -602,20 +613,30 @@ func listJobs(showAll bool) int {
 		requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		mode.folders, _ = client.folders(requestContext)
 		cancel()
-		selection, err := runJobsListTUIWithMode(os.Stdin, os.Stdout, jobs, mode)
-		if err != nil {
-			return printError("Jobs", err)
-		}
-		if selection.Preload != "" {
-			if err := preloadTerminalInput(os.Stdin, "pearl "+selection.Preload); err != nil {
-				return printError("Preload", err)
+		state := newJobsListState(jobs, mode)
+		for {
+			selection, err := runJobsListTUIWithState(os.Stdin, os.Stdout, state)
+			if err != nil {
+				return printError("Jobs", err)
 			}
-			return 0
+			if selection.Preload != "" {
+				if err := preloadTerminalInput(os.Stdin, "pearl "+selection.Preload); err != nil {
+					return printError("Preload", err)
+				}
+				return 0
+			}
+			if selection.JobID == "" {
+				return 0
+			}
+			if err := viewJobInteractiveWithClient(client, selection.JobID, "Esc back"); err != nil {
+				state.notice = "View failed: " + dashboardText(err.Error())
+			} else {
+				state.notice = ""
+			}
+			if refreshed, folders, refreshErr := refresh(); refreshErr == nil {
+				state.setJobs(refreshed, folders)
+			}
 		}
-		if selection.JobID != "" {
-			return viewJob(selection.JobID)
-		}
-		return 0
 	}
 	if !showAll {
 		jobs = filterJobsForWorkspace(jobs, currentWorkspace())
@@ -658,22 +679,45 @@ func listArchivedJobs(showAll bool) int {
 	if err != nil {
 		return printError("Archive", err)
 	}
+	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+		refresh := func() ([]store.Job, []store.Folder, error) {
+			requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			refreshed, refreshErr := client.archivedJobs(requestContext)
+			if refreshErr != nil {
+				return nil, nil, refreshErr
+			}
+			return refreshed, nil, nil
+		}
+		mode := jobsListMode{
+			title:       "Pearl archive",
+			workspace:   currentWorkspace(),
+			refreshJobs: refresh,
+		}
+		if showAll {
+			mode.title, mode.showWorkspace, mode.workspace = "Pearl archive · all workspaces", true, ""
+		}
+		state := newJobsListState(jobs, mode)
+		for {
+			selection, err := runJobsListTUIWithState(os.Stdin, os.Stdout, state)
+			if err != nil {
+				return printError("Archive", err)
+			}
+			if selection.JobID == "" {
+				return 0
+			}
+			if err := viewJobInteractiveWithClient(client, selection.JobID, "Esc back"); err != nil {
+				state.notice = "View failed: " + dashboardText(err.Error())
+			} else {
+				state.notice = ""
+			}
+			if refreshed, _, refreshErr := refresh(); refreshErr == nil {
+				state.setJobs(refreshed, nil)
+			}
+		}
+	}
 	if !showAll {
 		jobs = filterJobsForWorkspace(jobs, currentWorkspace())
-	}
-	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
-		listTUI := runArchivedJobsListTUI
-		if showAll {
-			listTUI = runArchivedJobsListTUIShowingWorkspace
-		}
-		selection, err := listTUI(os.Stdin, os.Stdout, jobs)
-		if err != nil {
-			return printError("Archive", err)
-		}
-		if selection.JobID != "" {
-			return viewJob(selection.JobID)
-		}
-		return 0
 	}
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
 		term.IsTerminal(int(os.Stdout.Fd()))

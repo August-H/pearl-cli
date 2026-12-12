@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -179,5 +180,170 @@ func TestListWheelNavigationAcceleratesDuringSustainedScrolling(t *testing.T) {
 	}
 	if wheel.filter("scroll_down", now.Add(2*time.Second+20*time.Millisecond)) != "" {
 		t.Fatal("isolated tick repeated at the accelerated rate")
+	}
+}
+
+func TestJobsListFilterAndEscapeClearOrder(t *testing.T) {
+	now := time.Now()
+	jobs := []store.Job{
+		{ID: "alpha-job", Status: store.JobCompleted, Verification: "failed", Prompt: "refactor parser", WorkspaceRoot: "/work/app", CreatedAt: now},
+		{ID: "beta-job", Status: store.JobWaitingInput, Prompt: "pick database", WorkspaceRoot: "/work/api", CreatedAt: now},
+		{ID: "gamma-job", Status: store.JobRunning, Prompt: "run tests", WorkspaceRoot: "/work/app", Folder: "docs", CreatedAt: now},
+	}
+	folders := []store.Folder{{Name: "docs", WorkspaceRoot: "/work/app", CreatedAt: now}}
+	state := newJobsListState(jobs, jobsListMode{
+		title: "Pearl", allowActions: true, showWorkspace: true, folders: folders,
+	})
+
+	// Press / and type "waiting api" -> matches only beta-job.
+	state.handle('/', "", now)
+	for _, ch := range "waiting api" {
+		state.handle(ch, "", now)
+	}
+	if len(state.entries) != 1 || state.entries[0].job.ID != "beta-job" {
+		t.Fatalf("filtered entries = %+v, want only beta-job", state.entries)
+	}
+	// Lock filter with Enter.
+	state.handle('\r', "", now)
+	if state.filtering || state.filter != "waiting api" {
+		t.Fatalf("after Enter filtering=%v filter=%q", state.filtering, state.filter)
+	}
+	frame := state.screen(80, 10, false).Frame
+	if !strings.Contains(frame, "Pearl · /waiting api") || !strings.Contains(frame, "Esc clear") {
+		t.Fatalf("locked filter frame missing indicators:\n%s", frame)
+	}
+
+	// First Esc clears filter instead of exiting.
+	if _, done, redraw := state.handle(escapeKey, "", now); done || !redraw || state.filter != "" {
+		t.Fatalf("Esc should clear filter first: done=%v redraw=%v filter=%q", done, redraw, state.filter)
+	}
+	if len(state.entries) != 3 {
+		t.Fatalf("entries after clearing filter = %d, want 3", len(state.entries))
+	}
+
+	// Filter with no matches displays actionable empty message.
+	state.handle('/', "", now)
+	for _, ch := range "zzzzz" {
+		state.handle(ch, "", now)
+	}
+	emptyFrame := state.screen(80, 10, false).Frame
+	if !strings.Contains(emptyFrame, `No matches for "zzzzz"`) {
+		t.Fatalf("missing no-match empty state:\n%s", emptyFrame)
+	}
+}
+
+func TestJobsListRefreshShiftTabAndSetJobsPreservesSelection(t *testing.T) {
+	now := time.Now()
+	jobs := []store.Job{
+		{ID: "job-a", Status: store.JobRunning, Prompt: "first", CreatedAt: now},
+		{ID: "job-b", Status: store.JobPending, Prompt: "second", CreatedAt: now},
+		{ID: "job-c", Status: store.JobCompleted, Prompt: "third", CreatedAt: now},
+	}
+	refreshCalls := 0
+	var refreshErr error
+	updated := []store.Job{
+		{ID: "job-new", Status: store.JobQueued, Prompt: "newest", CreatedAt: now},
+		{ID: "job-a", Status: store.JobCompleted, Prompt: "first", CreatedAt: now},
+		{ID: "job-b", Status: store.JobRunning, Prompt: "second", CreatedAt: now},
+		{ID: "job-c", Status: store.JobCompleted, Prompt: "third", CreatedAt: now},
+	}
+	state := newJobsListState(jobs, jobsListMode{
+		title:        "Pearl",
+		allowActions: true,
+		refreshJobs: func() ([]store.Job, []store.Folder, error) {
+			refreshCalls++
+			if refreshErr != nil {
+				return nil, nil, refreshErr
+			}
+			return updated, nil, nil
+		},
+	})
+	// Move down twice to job-c, then Shift+Tab back to job-b.
+	state.handle('j', "", now)
+	state.handle('j', "", now)
+	if entry, _ := state.current(); entry.job.ID != "job-c" {
+		t.Fatalf("selected = %q, want job-c", entry.job.ID)
+	}
+	state.handle(0, "previous_field", now)
+	if entry, _ := state.current(); entry.job.ID != "job-b" {
+		t.Fatalf("after Shift+Tab selected = %q, want job-b", entry.job.ID)
+	}
+
+	// Press r to refresh: job-b should remain selected even after job-new is inserted above it.
+	state.handle('r', "", now)
+	if refreshCalls != 1 || state.notice != "Refreshed" {
+		t.Fatalf("refresh calls=%d notice=%q", refreshCalls, state.notice)
+	}
+	if entry, _ := state.current(); entry.job.ID != "job-b" {
+		t.Fatalf("after refresh selected = %q, want job-b", entry.job.ID)
+	}
+
+	// Refresh failure reports an error notice without losing current entries.
+	refreshErr = errors.New("daemon unavailable")
+	state.handle('r', "", now)
+	if !strings.Contains(state.notice, "Refresh failed: daemon unavailable") {
+		t.Fatalf("error notice = %q", state.notice)
+	}
+}
+
+func TestJobsListFooterReservesPositionAt80ColumnsAndShowsEmptyHints(t *testing.T) {
+	now := time.Now()
+	jobs := []store.Job{
+		{ID: "alpha", Status: store.JobWaitingInput, Prompt: "answer me", WorkspaceRoot: "/work/repo", CreatedAt: now},
+		{ID: "beta", Status: store.JobPending, Prompt: "next", WorkspaceRoot: "/work/repo", CreatedAt: now},
+	}
+	state := newJobsListState(jobs, jobsListMode{
+		title:        "Pearl",
+		allowActions: true,
+		workspace:    "/work/repo",
+		refreshJobs:  func() ([]store.Job, []store.Folder, error) { return jobs, nil, nil },
+	})
+	state.notice = "Archived previous-long-job-id"
+	frame := state.screen(80, 10, false).Frame
+	lines := strings.Split(strings.TrimSuffix(frame, "\n"), "\n")
+	footer := lines[len(lines)-1]
+	if !strings.HasSuffix(footer, "1/2") {
+		t.Fatalf("80-col footer dropped position counter: %q", footer)
+	}
+	if len([]rune(footer)) > 80 {
+		t.Fatalf("80-col footer overflowed (%d runes): %q", len([]rune(footer)), footer)
+	}
+
+	emptyLocal := newJobsListState(nil, jobsListMode{title: "Pearl", allowActions: true, workspace: "/work/repo"}).screen(80, 10, false).Frame
+	if !strings.Contains(emptyLocal, "pearl jobs --all") || !strings.Contains(emptyLocal, `pearl job "..."`) {
+		t.Fatalf("workspace empty hint missing:\n%s", emptyLocal)
+	}
+	emptyArchive := newJobsListState(nil, jobsListMode{title: "Pearl archive", workspace: "/work/repo"}).screen(80, 10, false).Frame
+	if !strings.Contains(emptyArchive, "pearl archive --all") {
+		t.Fatalf("archive empty hint missing:\n%s", emptyArchive)
+	}
+}
+
+func TestJobsListMarksCompletedJobsWithFailedTests(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 17, 30, 0, 0, time.Local)
+	jobs := []store.Job{
+		{ID: "broken-tests", Status: store.JobCompleted, Verification: "failed", Prompt: "update handler", CreatedAt: now},
+		{ID: "green-tests", Status: store.JobCompleted, Verification: "passed", Prompt: "clean refactor", CreatedAt: now},
+	}
+	colored := renderJobsListScreen(jobs, 90, 8, 0, 0, true).Frame
+	if !strings.Contains(colored, ansiGreen+"completed"+ansiReset+" "+ansiRed+"!"+ansiReset) {
+		t.Fatalf("missing red ! marker on completed job with failed tests:\n%q", colored)
+	}
+	if !strings.Contains(colored, ansiRed+"tests failed · "+ansiReset) {
+		t.Fatalf("missing red tests failed prompt prefix:\n%q", colored)
+	}
+
+	plain := renderJobsListScreen(jobs, 90, 8, 0, 0, false).Frame
+	if strings.Contains(plain, "\x1b[") {
+		t.Fatalf("plain jobs list leaked ANSI escapes:\n%q", plain)
+	}
+	if !strings.Contains(plain, "completed !") || !strings.Contains(plain, "tests failed · update handler") {
+		t.Fatalf("plain jobs list missing failed-tests marker:\n%s", plain)
+	}
+	// Passing job must not get the failed-tests marker.
+	for _, line := range strings.Split(plain, "\n") {
+		if strings.Contains(line, "green-tests") && strings.Contains(line, "tests failed") {
+			t.Fatalf("passing job was marked tests failed: %q", line)
+		}
 	}
 }
