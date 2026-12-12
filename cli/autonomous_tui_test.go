@@ -300,4 +300,198 @@ func TestScreenShowsGoalSettingsAndSummary(t *testing.T) {
 	if strings.Contains(output, "x stop") {
 		t.Error("a finished session still offers to stop")
 	}
+	if !strings.Contains(output, "r refresh") {
+		t.Errorf("footer hint is missing r refresh:\n%s", output)
+	}
+}
+
+func TestAutonomousOutcomeBannerWrapsAndAppearsInReasoningView(t *testing.T) {
+	longError := "orchestrator failed because the upstream provider returned 503 after three retries while scheduling final verification jobs"
+	details := autonomousTestDetails()
+	details.Session.Status = store.AutonomousFailed
+	details.Session.Error = longError
+
+	for _, size := range [][2]int{{80, 24}, {80, 12}, {32, 16}} {
+		output := renderAutonomousScreen(details, nil, size[0], size[1], false, autonomousTestTime)
+		lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+		if len(lines) != size[1] {
+			t.Fatalf("%v: got %d lines, want %d", size, len(lines), size[1])
+		}
+		footer := lines[len(lines)-1]
+		if !strings.Contains(footer, "Esc detach") || strings.Contains(footer, "upstream provider") {
+			t.Fatalf("%v: footer mixed hint and error: %q", size, footer)
+		}
+	}
+
+	colored := renderAutonomousScreen(details, nil, 80, 24, true, autonomousTestTime)
+	if !strings.Contains(colored, ansiBold+ansiRed+"Error:") || !strings.Contains(colored, "final verification jobs") {
+		t.Fatalf("error banner not wrapped and red:\n%s", colored)
+	}
+
+	var scroll dashboardBodyScroll
+	reasoning := renderAutonomousReasoningAt(details, &scroll, 80, 24, false, autonomousTestTime)
+	if !strings.Contains(reasoning, "Session error") || !strings.Contains(reasoning, "final verification jobs") {
+		t.Fatalf("full reasoning view omitted session error:\n%s", reasoning)
+	}
+
+	details.Session.Status = store.AutonomousCompleted
+	details.Session.Error = ""
+	details.Session.Summary = "Implemented the full feature set and verified every test suite across packages."
+	summaryColored := renderAutonomousScreen(details, nil, 80, 24, true, autonomousTestTime)
+	if !strings.Contains(summaryColored, ansiBold+ansiGreen+"Summary:") || !strings.Contains(summaryColored, "every test suite") {
+		t.Fatalf("summary banner not wrapped and green/bold:\n%s", summaryColored)
+	}
+	scroll = dashboardBodyScroll{}
+	summaryReasoning := renderAutonomousReasoningAt(details, &scroll, 80, 24, false, autonomousTestTime)
+	if !strings.Contains(summaryReasoning, "Session summary") || !strings.Contains(summaryReasoning, "every test suite") {
+		t.Fatalf("full reasoning view omitted session summary:\n%s", summaryReasoning)
+	}
+}
+
+func TestAutonomousJobsOverflowCountAndPausedQuestion(t *testing.T) {
+	details := autonomousTestDetails()
+	details.Session.Status = store.AutonomousWaitingInput
+	for index := range 12 {
+		status := store.JobCompleted
+		question := ""
+		if index == 11 {
+			status = store.JobWaitingInput
+			question = "Should we keep the legacy flag?\nMore details."
+		}
+		details.Jobs = append(details.Jobs, store.Job{
+			ID:       "job-" + string(rune('a'+index)),
+			Status:   status,
+			Prompt:   "work item",
+			Question: question,
+		})
+	}
+	output := renderAutonomousScreen(details, nil, 100, 24, false, autonomousTestTime)
+	if !strings.Contains(output, "JOBS (showing ") || !strings.Contains(output, " of 12)") {
+		t.Fatalf("missing jobs overflow count:\n%s", output)
+	}
+	if !strings.Contains(output, `Paused: job-l asks "Should we keep the legacy flag? More details."`) {
+		t.Fatalf("paused status missing waiting job ID and question:\n%s", output)
+	}
+	if !strings.Contains(output, "asks: Should we keep the legacy flag?") {
+		t.Fatalf("waiting job row missing question:\n%s", output)
+	}
+}
+
+func TestAutonomousReasoningVimScrollRedrawsLocally(t *testing.T) {
+	screen := autonomousScreen{details: autonomousTestDetails(), showReasoning: true}
+	screen.details.Turns = []store.AutonomousTurn{
+		{Turn: 1, StartedAt: autonomousTestTime, Reasoning: strings.Repeat("word ", 400)},
+	}
+	screen.frame("Esc detach", 80, 24, false, autonomousTestTime)
+	for _, key := range []rune{'k', 'j', 'g', 'G'} {
+		if result := screen.handleKey(key); result != autonomousScreenRedraw {
+			t.Fatalf("reasoning key %q returned %v, want autonomousScreenRedraw", key, result)
+		}
+	}
+}
+
+func TestAutonomousJobSelectionAndInlineSubViews(t *testing.T) {
+	details := autonomousTestDetails()
+	details.Jobs = []store.Job{
+		{ID: "job-one", Status: store.JobRunning, Prompt: "first task"},
+		{ID: "job-two", Status: store.JobWaitingInput, Prompt: "second task", Question: "Which branch?"},
+	}
+	screen := autonomousScreen{details: details, allowJobActions: true}
+
+	firstFrame := screen.frame("Esc detach", 100, 24, false, autonomousTestTime)
+	if !strings.Contains(firstFrame, "› job-one") || !strings.Contains(firstFrame, "Enter view") || strings.Contains(firstFrame, "Space answer") {
+		t.Fatalf("initial selection frame wrong:\n%s", firstFrame)
+	}
+	if result := screen.handleKey(' '); result != autonomousScreenStay {
+		t.Fatalf("Space on running job = %v, want stay", result)
+	}
+
+	// Move down to waiting job with j and verify Space answer appears.
+	if result := screen.handleKey('j'); result != autonomousScreenRedraw {
+		t.Fatalf("j = %v, want redraw", result)
+	}
+	secondFrame := screen.frame("Esc detach", 100, 24, false, autonomousTestTime)
+	if !strings.Contains(secondFrame, "› job-two") || !strings.Contains(secondFrame, "Space answer") {
+		t.Fatalf("waiting job selection frame wrong:\n%s", secondFrame)
+	}
+	if result := screen.handleKey('\r'); result != autonomousScreenViewJob {
+		t.Fatalf("Enter = %v, want autonomousScreenViewJob", result)
+	}
+	if result := screen.handleKey(' '); result != autonomousScreenRespondJob {
+		t.Fatalf("Space on waiting job = %v, want autonomousScreenRespondJob", result)
+	}
+
+	// Inline job details sub-view.
+	sections, err := buildJobViewSections(jobDetails{Job: details.Jobs[1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen.jobView = &autonomousJobDetailsView{job: details.Jobs[1], sections: sections, keepSelected: true}
+	jobFrame := screen.frame("Esc detach", 80, 24, false, autonomousTestTime)
+	if !strings.Contains(jobFrame, "Pearl job: job-two") || !strings.Contains(jobFrame, "Esc back") {
+		t.Fatalf("inline job view frame wrong:\n%s", jobFrame)
+	}
+	if result := screen.handleKey(escapeKey); result != autonomousScreenRefresh || screen.jobView != nil {
+		t.Fatalf("Esc from job view = %v, jobView=%v", result, screen.jobView)
+	}
+
+	// Inline response editor sub-view.
+	screen.responseView = &responseEditor{job: details.Jobs[1]}
+	respFrame := screen.frame("Esc detach", 80, 24, false, autonomousTestTime)
+	if !strings.Contains(respFrame, "Respond to job-two") || !strings.Contains(respFrame, "Which branch?") {
+		t.Fatalf("inline response view frame wrong:\n%s", respFrame)
+	}
+	for _, key := range "main" {
+		if result := screen.handleKey(key); result != autonomousScreenRedraw {
+			t.Fatalf("typing %q in response view = %v", key, result)
+		}
+	}
+	if result := screen.handleKey('\r'); result != autonomousScreenSubmitResponse || screen.responseView.answer.text != "main" {
+		t.Fatalf("Enter in response view = %v, text=%q", result, screen.responseView.answer.text)
+	}
+	if result := screen.handleKey(escapeKey); result != autonomousScreenRefresh || screen.responseView != nil {
+		t.Fatalf("Esc in response view = %v, responseView=%v", result, screen.responseView)
+	}
+}
+
+func TestAutonomousPasteBufferTerminatesEvenWhenOversized(t *testing.T) {
+	var paste autonomousPasteBuffer
+	paste.start()
+	var got string
+	var tooBig, done bool
+	for _, ch := range "hello\nworld\x1b[201~" {
+		got, tooBig, done = paste.push(ch)
+	}
+	if !done || tooBig || got != "hello\nworld" || paste.active {
+		t.Fatalf("normal paste: got=%q tooBig=%v done=%v active=%v", got, tooBig, done, paste.active)
+	}
+
+	paste.start()
+	for range dashboardDraftLimit + 100 {
+		if _, _, done = paste.push('a'); done {
+			t.Fatal("oversized paste terminated prematurely")
+		}
+	}
+	for _, ch := range "\x1b[201~" {
+		got, tooBig, done = paste.push(ch)
+	}
+	if !done || !tooBig || got != "" || paste.active {
+		t.Fatalf("oversized paste: got=%q tooBig=%v done=%v active=%v", got, tooBig, done, paste.active)
+	}
+
+	// Split escape sequence across a bufio.Reader chunk boundary arrives as escapeKey (-1) + "[201~".
+	paste.start()
+	for _, ch := range "chunked" {
+		got, tooBig, done = paste.push(ch)
+	}
+	got, tooBig, done = paste.push(escapeKey)
+	if done {
+		t.Fatal("paste ended on lone escapeKey")
+	}
+	for _, ch := range "[201~" {
+		got, tooBig, done = paste.push(ch)
+	}
+	if !done || tooBig || got != "chunked" || paste.active {
+		t.Fatalf("split-boundary paste: got=%q tooBig=%v done=%v active=%v", got, tooBig, done, paste.active)
+	}
 }

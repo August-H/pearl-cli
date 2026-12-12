@@ -29,11 +29,151 @@ type autonomousActivity struct {
 
 // autonomousScreen is what both the dashboard and `pearl autonomous` show.
 type autonomousScreen struct {
-	details       store.AutonomousDetails
-	loadErr       error
-	confirmStop   bool
-	showReasoning bool
-	scroll        dashboardBodyScroll
+	details         store.AutonomousDetails
+	loadErr         error
+	confirmStop     bool
+	showReasoning   bool
+	scroll          dashboardBodyScroll
+	allowJobActions bool
+	selectedJobID   string
+	visibleJobs     []store.Job
+	jobView         *autonomousJobDetailsView
+	responseView    *responseEditor
+}
+
+type autonomousJobDetailsView struct {
+	job             store.Job
+	sections        []jobViewSection
+	selected        int
+	scroll          int
+	bodyHeight      int
+	totalLines      int
+	headerPositions []int
+	keepSelected    bool
+}
+
+func (view *autonomousJobDetailsView) handleKey(key rune) (closeView, redraw bool) {
+	switch key {
+	case 3, 4, escapeKey:
+		return true, true
+	case '\r', '\n', ' ':
+		if len(view.sections) > 0 && view.selected >= 0 && view.selected < len(view.sections) {
+			view.sections[view.selected].Expanded = !view.sections[view.selected].Expanded
+			view.keepSelected = true
+			return false, true
+		}
+	case '\t':
+		return false, view.applyAction("next")
+	case 'j':
+		return false, view.applyAction("scroll_down")
+	case 'k':
+		return false, view.applyAction("scroll_up")
+	case 'a', 'A':
+		for index := range view.sections {
+			view.sections[index].Expanded = true
+		}
+		view.keepSelected = true
+		return false, true
+	case 'c', 'C':
+		for index := range view.sections {
+			view.sections[index].Expanded = false
+		}
+		view.keepSelected = true
+		return false, true
+	case 'g':
+		return false, view.applyAction("home")
+	case 'G':
+		return false, view.applyAction("end")
+	}
+	return false, false
+}
+
+func (view *autonomousJobDetailsView) applyAction(action string) bool {
+	maxScroll := max(0, view.totalLines-view.bodyHeight)
+	switch action {
+	case "previous", "previous_field":
+		if view.selected > 0 {
+			view.selected--
+			view.keepSelected = true
+			return true
+		}
+		if view.scroll > 0 {
+			view.scroll--
+			return true
+		}
+		return false
+	case "next":
+		if view.selected < len(view.sections)-1 {
+			view.selected++
+			view.keepSelected = true
+			return true
+		}
+		if view.scroll < maxScroll {
+			view.scroll++
+			return true
+		}
+		return false
+	case "expand":
+		if view.selected >= 0 && view.selected < len(view.sections) {
+			view.sections[view.selected].Expanded = true
+			view.keepSelected = true
+			return true
+		}
+	case "collapse":
+		if view.selected >= 0 && view.selected < len(view.sections) {
+			view.sections[view.selected].Expanded = false
+			view.keepSelected = true
+			return true
+		}
+	case "scroll_up":
+		if view.scroll == 0 {
+			return false
+		}
+		view.scroll = max(0, view.scroll-1)
+		return true
+	case "scroll_down":
+		if view.scroll >= maxScroll {
+			return false
+		}
+		view.scroll = min(maxScroll, view.scroll+1)
+		return true
+	case "page_up":
+		view.scroll = max(0, view.scroll-max(1, view.bodyHeight-1))
+		return true
+	case "page_down":
+		view.scroll = min(maxScroll, view.scroll+max(1, view.bodyHeight-1))
+		return true
+	case "home":
+		view.scroll = 0
+		return true
+	case "end":
+		view.scroll = maxScroll
+		return true
+	}
+	return false
+}
+
+func (view *autonomousJobDetailsView) render(width, height int, color bool) string {
+	screen := renderJobViewScreenWithQuitLabel(
+		view.job, view.sections, width, height, view.selected, view.scroll, color, "Esc back",
+	)
+	if view.keepSelected && view.selected >= 0 && view.selected < len(screen.HeaderPositions) {
+		header := screen.HeaderPositions[view.selected]
+		if header < view.scroll {
+			view.scroll = header
+		} else if header >= view.scroll+screen.BodyHeight {
+			view.scroll = header - screen.BodyHeight + 1
+		}
+		screen = renderJobViewScreenWithQuitLabel(
+			view.job, view.sections, width, height, view.selected, view.scroll, color, "Esc back",
+		)
+	}
+	view.scroll = min(max(0, view.scroll), max(0, screen.TotalLines-screen.BodyHeight))
+	view.bodyHeight = screen.BodyHeight
+	view.totalLines = screen.TotalLines
+	view.headerPositions = screen.HeaderPositions
+	view.keepSelected = false
+	return screen.Frame
 }
 
 type autonomousScreenResult int
@@ -43,10 +183,86 @@ const (
 	autonomousScreenLeave
 	autonomousScreenRefresh
 	autonomousScreenStop
+	autonomousScreenRedraw
+	autonomousScreenViewJob
+	autonomousScreenRespondJob
+	autonomousScreenSubmitResponse
 )
+
+func (screen *autonomousScreen) selectableJobs() []store.Job {
+	if len(screen.visibleJobs) > 0 {
+		return screen.visibleJobs
+	}
+	return screen.details.Jobs
+}
+
+func (screen *autonomousScreen) selectedJob() (store.Job, bool) {
+	jobs := screen.selectableJobs()
+	if len(jobs) == 0 {
+		return store.Job{}, false
+	}
+	for _, job := range jobs {
+		if job.ID == screen.selectedJobID {
+			return job, true
+		}
+	}
+	return jobs[0], true
+}
+
+func (screen *autonomousScreen) selectJobDelta(delta int) bool {
+	jobs := screen.selectableJobs()
+	if len(jobs) == 0 {
+		return false
+	}
+	current := 0
+	for index, job := range jobs {
+		if job.ID == screen.selectedJobID {
+			current = index
+			break
+		}
+	}
+	next := min(max(0, current+delta), len(jobs)-1)
+	changed := screen.selectedJobID != jobs[next].ID
+	screen.selectedJobID = jobs[next].ID
+	return changed
+}
+
+func (screen *autonomousScreen) selectJobAt(index int) bool {
+	jobs := screen.selectableJobs()
+	if len(jobs) == 0 {
+		return false
+	}
+	index = min(max(0, index), len(jobs)-1)
+	changed := screen.selectedJobID != jobs[index].ID
+	screen.selectedJobID = jobs[index].ID
+	return changed
+}
 
 // handleKey takes one key press and says what the caller should do.
 func (screen *autonomousScreen) handleKey(key rune) autonomousScreenResult {
+	if screen.responseView != nil {
+		submit, cancel := screen.responseView.handleKey(key)
+		switch {
+		case cancel:
+			screen.responseView = nil
+			return autonomousScreenRefresh
+		case submit:
+			return autonomousScreenSubmitResponse
+		default:
+			return autonomousScreenRedraw
+		}
+	}
+	if screen.jobView != nil {
+		closeView, redraw := screen.jobView.handleKey(key)
+		if closeView {
+			screen.jobView = nil
+			return autonomousScreenRefresh
+		}
+		if redraw {
+			return autonomousScreenRedraw
+		}
+		return autonomousScreenStay
+	}
 	if screen.showReasoning {
 		switch key {
 		case 3, 4:
@@ -65,7 +281,7 @@ func (screen *autonomousScreen) handleKey(key rune) autonomousScreenResult {
 		default:
 			return autonomousScreenStay
 		}
-		return autonomousScreenRefresh
+		return autonomousScreenRedraw
 	}
 	switch key {
 	case 3, 4, escapeKey:
@@ -88,6 +304,38 @@ func (screen *autonomousScreen) handleKey(key rune) autonomousScreenResult {
 		}
 		return autonomousScreenRefresh
 	}
+	if screen.allowJobActions {
+		wasConfirm := screen.confirmStop
+		switch key {
+		case 'j':
+			screen.confirmStop = false
+			if screen.selectJobDelta(1) || wasConfirm {
+				return autonomousScreenRedraw
+			}
+			return autonomousScreenStay
+		case 'k':
+			screen.confirmStop = false
+			if screen.selectJobDelta(-1) || wasConfirm {
+				return autonomousScreenRedraw
+			}
+			return autonomousScreenStay
+		case '\r', '\n':
+			screen.confirmStop = false
+			if _, ok := screen.selectedJob(); ok {
+				return autonomousScreenViewJob
+			}
+		case ' ':
+			screen.confirmStop = false
+			if job, ok := screen.selectedJob(); ok && job.Status == store.JobWaitingInput {
+				return autonomousScreenRespondJob
+			}
+		}
+		if wasConfirm {
+			screen.confirmStop = false
+			return autonomousScreenRefresh
+		}
+		return autonomousScreenStay
+	}
 	if screen.confirmStop {
 		screen.confirmStop = false
 		return autonomousScreenRefresh
@@ -97,33 +345,75 @@ func (screen *autonomousScreen) handleKey(key rune) autonomousScreenResult {
 
 // applyAction takes an arrow key or the wheel. It returns whether to redraw.
 func (screen *autonomousScreen) applyAction(action string) bool {
-	if !screen.showReasoning {
+	return screen.applyActionAtWidth(action, 80)
+}
+
+func (screen *autonomousScreen) applyActionAtWidth(action string, width int) bool {
+	if screen.responseView != nil {
+		screen.responseView.applyAction(action, max(20, width))
+		return true
+	}
+	if screen.jobView != nil {
+		return screen.jobView.applyAction(action)
+	}
+	if screen.showReasoning {
+		switch action {
+		case "previous":
+			screen.scroll.offset++
+			action = "clamp"
+		case "next":
+			screen.scroll.offset--
+			action = "clamp"
+		}
+		if action == "clamp" {
+			screen.scroll.offset = min(max(0, screen.scroll.offset), max(0, screen.scroll.total-screen.scroll.visible))
+			return true
+		}
+		return screen.scroll.apply(action)
+	}
+	if !screen.allowJobActions {
 		return false
 	}
 	switch action {
 	case "previous":
-		screen.scroll.offset++
-		action = "clamp"
+		screen.confirmStop = false
+		return screen.selectJobDelta(-1)
 	case "next":
-		screen.scroll.offset--
-		action = "clamp"
+		screen.confirmStop = false
+		return screen.selectJobDelta(1)
+	case "home":
+		screen.confirmStop = false
+		return screen.selectJobAt(0)
+	case "end":
+		screen.confirmStop = false
+		return screen.selectJobAt(len(screen.selectableJobs()) - 1)
 	}
-	if action == "clamp" {
-		screen.scroll.offset = min(max(0, screen.scroll.offset), max(0, screen.scroll.total-screen.scroll.visible))
-		return true
-	}
-	return screen.scroll.apply(action)
+	return false
 }
 
 // frame draws the whole screen.
 func (screen *autonomousScreen) frame(leave string, width, height int, color bool, now time.Time) string {
+	if screen.responseView != nil {
+		return fitAutonomousFrame(screen.responseView.render(width, height, color), height)
+	}
+	if screen.jobView != nil {
+		return fitAutonomousFrame(screen.jobView.render(width, height, color), height)
+	}
 	if screen.showReasoning {
 		return renderAutonomousReasoningAt(screen.details, &screen.scroll, width, height, color, now)
 	}
-	return renderAutonomousScreenAt(
+	frame, visible, selectedID := renderAutonomousScreenCore(
 		screen.details, screen.loadErr, width, height, color,
-		autonomousScreenHint(leave, screen.details.Session, screen.confirmStop), now,
+		func(selected *store.Job) string {
+			return autonomousScreenHintWithJob(leave, screen.details.Session, screen.confirmStop, screen.allowJobActions, selected)
+		},
+		screen.allowJobActions, screen.selectedJobID, now,
 	)
+	screen.visibleJobs = visible
+	if screen.allowJobActions {
+		screen.selectedJobID = selectedID
+	}
+	return frame
 }
 
 func runAutonomous(args []string) int {
@@ -221,6 +511,7 @@ func runAutonomousForm(
 	defer fmt.Fprint(output, jobsListMouseDisable, dashboardKeyboardDisable, "\x1b[?2004l\x1b[?25h\x1b[?1049l")
 
 	form := newAutonomousForm(goal, workspace)
+	form.canReloadModels = true
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 	var lock sync.Mutex
 	closed := false
@@ -246,15 +537,18 @@ func runAutonomousForm(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() {
-		models, current, notice, err := loadAutonomousModels(ctx)
-		lock.Lock()
-		defer lock.Unlock()
-		if !closed {
-			form.setModels(models, current, notice, err)
-			draw()
-		}
-	}()
+	startModelLoad := func() {
+		go func() {
+			models, current, notice, err := loadAutonomousModels(ctx)
+			lock.Lock()
+			defer lock.Unlock()
+			if !closed {
+				form.setModels(models, current, notice, err)
+				draw()
+			}
+		}()
+	}
+	startModelLoad()
 
 	reader := bufio.NewReader(input)
 	sequence := ""
@@ -283,7 +577,7 @@ func runAutonomousForm(
 			}
 			decoded, report := composerKeyFromSequence(sequence)
 			if !report {
-				action, complete := jobViewEscapeAction(sequence)
+				action, complete := dashboardEscapeAction(sequence)
 				if !complete {
 					continue
 				}
@@ -317,6 +611,9 @@ func runAutonomousForm(
 		case autonomousFormCancelled, autonomousFormOpenLatest:
 			lock.Unlock()
 			return "", result, nil
+		case autonomousFormReloadModels:
+			form.startModelReload()
+			startModelLoad()
 		case autonomousFormBrowse:
 			start := form.browseStart()
 			lock.Unlock()
@@ -345,6 +642,53 @@ func runAutonomousForm(
 	}
 }
 
+type autonomousPasteBuffer struct {
+	active  bool
+	buf     strings.Builder
+	matched int
+	tooBig  bool
+}
+
+func (paste *autonomousPasteBuffer) start() {
+	paste.active = true
+	paste.buf.Reset()
+	paste.matched = 0
+	paste.tooBig = false
+}
+
+// push feeds one rune of a bracketed paste and reports when the paste ends.
+func (paste *autonomousPasteBuffer) push(character rune) (text string, tooBig, done bool) {
+	const end = "\x1b[201~"
+	if character == escapeKey {
+		character = '\x1b'
+	}
+	if paste.buf.Len() < dashboardDraftLimit+len(end) {
+		paste.buf.WriteRune(character)
+	} else {
+		paste.tooBig = true
+	}
+	if character == rune(end[paste.matched]) {
+		paste.matched++
+	} else if character == rune(end[0]) {
+		paste.matched = 1
+	} else {
+		paste.matched = 0
+	}
+	if paste.matched < len(end) {
+		return "", false, false
+	}
+	paste.active = false
+	overLimit := paste.tooBig
+	result := ""
+	if !overLimit {
+		result = strings.TrimSuffix(paste.buf.String(), end)
+	}
+	paste.buf.Reset()
+	paste.matched = 0
+	paste.tooBig = false
+	return result, overLimit, true
+}
+
 func autonomousTUILoop(
 	ctx context.Context,
 	input, output *os.File,
@@ -360,15 +704,32 @@ func autonomousTUILoop(
 
 	fmt.Fprint(output, "\x1b[?1049h\x1b[?25l")
 	mouse := false
+	keyboard := false
 	defer func() {
+		if keyboard {
+			fmt.Fprint(output, dashboardKeyboardDisable, "\x1b[?2004l")
+		}
 		if mouse {
 			fmt.Fprint(output, jobsListMouseDisable)
 		}
 		fmt.Fprint(output, "\x1b[?25h\x1b[?1049l")
 	}()
 
-	screen := autonomousScreen{}
+	screen := autonomousScreen{allowJobActions: true}
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	ticker := time.NewTicker(refresh)
+	defer ticker.Stop()
+	polling := true
+	currentSize := func() (int, int) {
+		width, height, sizeErr := term.GetSize(int(output.Fd()))
+		if sizeErr != nil || width <= 0 {
+			width = 80
+		}
+		if sizeErr != nil || height <= 0 {
+			height = 24
+		}
+		return width, height
+	}
 	draw := func(load bool) {
 		if load {
 			requestContext, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -377,32 +738,45 @@ func autonomousTUILoop(
 			screen.loadErr = err
 			if err == nil {
 				screen.details = loaded
+				if loaded.Session.ID != "" {
+					if loaded.Session.Terminal() && polling {
+						ticker.Stop()
+						polling = false
+					} else if !loaded.Session.Terminal() && !polling {
+						ticker.Reset(refresh)
+						polling = true
+					}
+				}
 			}
 		}
-		// Only the full reasoning view scrolls, and mouse reporting would stop the
-		// main screen's text from being selected.
-		if screen.showReasoning != mouse {
-			mouse = screen.showReasoning
+		// Only scrollable sub-views enable mouse reporting so main screen text stays selectable.
+		wantMouse := screen.showReasoning || screen.jobView != nil
+		if wantMouse != mouse {
+			mouse = wantMouse
 			if mouse {
 				fmt.Fprint(output, jobsListMouseEnable)
 			} else {
 				fmt.Fprint(output, jobsListMouseDisable)
 			}
 		}
-		width, height, sizeErr := term.GetSize(int(output.Fd()))
-		if sizeErr != nil || width <= 0 {
-			width = 80
+		wantKeyboard := screen.responseView != nil
+		if wantKeyboard != keyboard {
+			keyboard = wantKeyboard
+			if keyboard {
+				fmt.Fprint(output, "\x1b[?2004h", dashboardKeyboardEnable)
+			} else {
+				fmt.Fprint(output, dashboardKeyboardDisable, "\x1b[?2004l")
+			}
 		}
-		if sizeErr != nil || height <= 0 {
-			height = 24
-		}
+		width, height := currentSize()
 		frame := screen.frame("Esc detach", width, height, color, time.Now())
 		fmt.Fprint(output, "\x1b[H", listTerminalFrame(frame))
 	}
 	draw(true)
 
-	ticker := time.NewTicker(refresh)
-	defer ticker.Stop()
+	resize, stopResize := watchDashboardResize()
+	defer stopResize()
+
 	type inputResult struct {
 		character rune
 		err       error
@@ -424,33 +798,78 @@ func autonomousTUILoop(
 	}()
 
 	sequence := ""
+	var paste autonomousPasteBuffer
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-resize:
+			draw(false)
 		case result := <-inputReady:
 			if result.err != nil {
 				return result.err
 			}
-			if sequence != "" {
-				sequence += string(result.character)
-				action, complete := jobViewEscapeAction(sequence)
-				if !complete {
-					continue
-				}
-				sequence = ""
-				if screen.applyAction(action) {
-					draw(false)
+			if paste.active {
+				if text, tooBig, done := paste.push(result.character); done {
+					if screen.responseView != nil {
+						if tooBig {
+							screen.responseView.notice = "Answer exceeds 1 MB; text was not added."
+						} else {
+							screen.responseView.addText(text)
+						}
+						draw(false)
+					}
 				}
 				continue
 			}
-			if result.character == '\x1b' {
+			key := result.character
+			if sequence != "" {
+				sequence += string(key)
+				if screen.responseView != nil {
+					if isComposerEscapePrefix(sequence) {
+						continue
+					}
+					if sequence == "\x1b[200~" {
+						sequence = ""
+						paste.start()
+						continue
+					}
+					if decoded, ok := composerKeyFromSequence(sequence); ok {
+						sequence = ""
+						key = decoded
+					} else {
+						action, complete := dashboardEscapeAction(sequence)
+						if !complete {
+							continue
+						}
+						sequence = ""
+						width, _ := currentSize()
+						if screen.applyActionAtWidth(action, width) {
+							draw(false)
+						}
+						continue
+					}
+				} else {
+					action, complete := jobViewEscapeAction(sequence)
+					if !complete {
+						continue
+					}
+					sequence = ""
+					width, _ := currentSize()
+					if screen.applyActionAtWidth(action, width) {
+						draw(false)
+					}
+					continue
+				}
+			} else if key == '\x1b' {
 				sequence = "\x1b"
 				continue
 			}
-			switch screen.handleKey(result.character) {
+			switch screen.handleKey(key) {
 			case autonomousScreenLeave:
 				return nil
+			case autonomousScreenRedraw:
+				draw(false)
 			case autonomousScreenRefresh:
 				draw(true)
 			case autonomousScreenStop:
@@ -460,9 +879,69 @@ func autonomousTUILoop(
 				}
 				cancel()
 				draw(true)
+			case autonomousScreenViewJob:
+				job, ok := screen.selectedJob()
+				if !ok {
+					break
+				}
+				requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
+				details, err := client.jobDetails(requestContext, job.ID)
+				cancel()
+				if err != nil {
+					screen.loadErr = err
+					draw(false)
+					break
+				}
+				sections, err := buildJobViewSections(details)
+				if err != nil {
+					screen.loadErr = err
+					draw(false)
+					break
+				}
+				screen.loadErr = nil
+				screen.jobView = &autonomousJobDetailsView{job: details.Job, sections: sections, keepSelected: true}
+				draw(false)
+			case autonomousScreenRespondJob:
+				job, ok := screen.selectedJob()
+				if !ok || job.Status != store.JobWaitingInput {
+					break
+				}
+				requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
+				fresh, err := client.job(requestContext, job.ID)
+				cancel()
+				if err == nil {
+					job = fresh
+				}
+				if err := validateRespondJob(job); err != nil {
+					screen.loadErr = err
+					draw(false)
+					break
+				}
+				screen.loadErr = nil
+				screen.responseView = &responseEditor{job: job}
+				draw(false)
+			case autonomousScreenSubmitResponse:
+				if screen.responseView == nil {
+					break
+				}
+				targetID := screen.responseView.job.ID
+				answer := screen.responseView.answer.text
+				requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_, _, err := client.respondToJob(requestContext, targetID, answer)
+				cancel()
+				if err != nil {
+					screen.responseView.notice = dashboardText(err.Error())
+					draw(false)
+					break
+				}
+				screen.responseView = nil
+				screen.loadErr = nil
+				draw(true)
 			}
 		case <-ticker.C:
-			draw(true)
+			if screen.jobView == nil && screen.responseView == nil {
+				draw(true)
+			}
 		}
 	}
 }
@@ -525,13 +1004,33 @@ func renderAutonomousScreen(
 
 // autonomousScreenHint names the keys that work right now.
 func autonomousScreenHint(leave string, session store.AutonomousSession, confirmStop bool) string {
+	return autonomousScreenHintWithJob(leave, session, confirmStop, false, nil)
+}
+
+func autonomousScreenHintWithJob(
+	leave string,
+	session store.AutonomousSession,
+	confirmStop, allowJobActions bool,
+	selected *store.Job,
+) string {
 	if confirmStop {
 		return "Press x again to stop this session and its jobs · any other key keeps it going"
 	}
-	if session.Terminal() {
-		return leave + " · t full reasoning"
+	parts := []string{leave}
+	if allowJobActions && selected != nil {
+		parts = append(parts, "Enter view")
+		if selected.Status == store.JobWaitingInput {
+			parts = append(parts, "Space answer")
+		}
 	}
-	return leave + " · t full reasoning · x stop · work continues in daemon"
+	parts = append(parts, "t full reasoning", "r refresh")
+	if !session.Terminal() {
+		parts = append(parts, "x stop")
+		if !allowJobActions || selected == nil {
+			parts = append(parts, "work continues in daemon")
+		}
+	}
+	return strings.Join(parts, " · ")
 }
 
 // autonomousSessionSettings is the screen's line about what the user chose.
@@ -652,6 +1151,14 @@ func autonomousOrchestratorStatus(details store.AutonomousDetails, now time.Time
 	}
 	switch session.Status {
 	case store.AutonomousWaitingInput:
+		for _, job := range details.Jobs {
+			if job.Status == store.JobWaitingInput {
+				if question := jobViewOneLine(job.Question); question != "" {
+					return fmt.Sprintf("Paused: %s asks %q", jobViewText(job.ID), question)
+				}
+				return fmt.Sprintf("Paused: %s needs your answer", jobViewText(job.ID))
+			}
+		}
 		return "Paused: a job needs your answer"
 	case store.AutonomousCompleted, store.AutonomousFailed, store.AutonomousCancelled:
 		return "Session " + session.Status
@@ -734,6 +1241,36 @@ func autonomousVisibleJobs(jobs []store.Job, rows int) []store.Job {
 	return visible
 }
 
+func autonomousOutcomeLines(session store.AutonomousSession, width, maxLines int, color bool) []string {
+	var text, style string
+	if errText := strings.TrimSpace(session.Error); errText != "" {
+		text = "Error: " + errText
+		style = ansiBold + ansiRed
+	} else if summary := strings.TrimSpace(session.Summary); summary != "" {
+		text = "Summary: " + summary
+		style = ansiBold + ansiGreen
+	} else {
+		return nil
+	}
+	wrapped := wrapAutonomousText(text, width)
+	if len(wrapped) == 0 {
+		return nil
+	}
+	maxLines = max(1, maxLines)
+	if len(wrapped) > maxLines {
+		wrapped = wrapped[:maxLines]
+		last := wrapped[maxLines-1]
+		if width > 3 {
+			wrapped[maxLines-1] = dashboardTruncate(last, width-3) + "..."
+		}
+	}
+	lines := make([]string, 0, len(wrapped))
+	for _, line := range wrapped {
+		lines = append(lines, dashboardPaint(color, style, dashboardTruncate(line, width)))
+	}
+	return lines
+}
+
 func renderAutonomousScreenAt(
 	details store.AutonomousDetails,
 	loadErr error,
@@ -742,6 +1279,24 @@ func renderAutonomousScreenAt(
 	hint string,
 	now time.Time,
 ) string {
+	frame, _, _ := renderAutonomousScreenCore(
+		details, loadErr, width, height, color,
+		func(*store.Job) string { return hint },
+		false, "", now,
+	)
+	return frame
+}
+
+func renderAutonomousScreenCore(
+	details store.AutonomousDetails,
+	loadErr error,
+	width, height int,
+	color bool,
+	hintFn func(*store.Job) string,
+	allowJobActions bool,
+	selectedJobID string,
+	now time.Time,
+) (string, []store.Job, string) {
 	width = max(32, width)
 	height = max(12, height)
 	var head []string
@@ -775,9 +1330,15 @@ func renderAutonomousScreenAt(
 		}
 	}
 
-	// Three section titles and the footer's two lines are fixed, and the rest is
-	// shared. Reasoning gets whatever the other sections don't need.
-	room := max(3, height-len(head)-5)
+	maxOutcome := max(1, min(4, height/4))
+	if avail := height - len(head) - 8; avail < maxOutcome {
+		maxOutcome = max(1, avail)
+	}
+	outcome := autonomousOutcomeLines(details.Session, width, maxOutcome, color)
+
+	// Three section titles, any outcome banner, and the footer's two lines are fixed,
+	// and the rest is shared. Reasoning gets whatever the other sections don't need.
+	room := max(3, height-len(head)-len(outcome)-5)
 	jobRows := min(max(1, len(details.Jobs)), max(1, room/2))
 	activity := buildAutonomousActivity(details)
 	if details.Session.ID == "" {
@@ -795,12 +1356,33 @@ func renderAutonomousScreenAt(
 		body = append(body, "")
 	}
 
-	body = append(body, dashboardPaint(color, ansiBold, "JOBS"))
+	visibleJobs := autonomousVisibleJobs(details.Jobs, jobRows)
+	jobsTitle := "JOBS"
+	if len(visibleJobs) < len(details.Jobs) {
+		jobsTitle = fmt.Sprintf("JOBS (showing %d of %d)", len(visibleJobs), len(details.Jobs))
+	}
+	body = append(body, dashboardPaint(color, ansiBold, dashboardTruncate(jobsTitle, width)))
+	var selectedJob *store.Job
+	resolvedSelectedID := ""
 	if len(details.Jobs) == 0 {
 		body = append(body, dashboardPaint(color, ansiDim, dashboardTruncate("  The orchestrator hasn't started any yet.", width)))
 	} else {
-		for _, job := range autonomousVisibleJobs(details.Jobs, jobRows) {
-			body = append(body, renderAutonomousJob(job, details.JobActivity[job.ID], width, color, now))
+		if allowJobActions && len(visibleJobs) > 0 {
+			for index := range visibleJobs {
+				if visibleJobs[index].ID == selectedJobID {
+					selectedJob = &visibleJobs[index]
+					resolvedSelectedID = visibleJobs[index].ID
+					break
+				}
+			}
+			if selectedJob == nil {
+				selectedJob = &visibleJobs[0]
+				resolvedSelectedID = visibleJobs[0].ID
+			}
+		}
+		for _, job := range visibleJobs {
+			selected := allowJobActions && resolvedSelectedID != "" && job.ID == resolvedSelectedID
+			body = append(body, renderAutonomousJobRow(job, details.JobActivity[job.ID], width, selected, color, now))
 		}
 	}
 
@@ -810,31 +1392,26 @@ func renderAutonomousScreenAt(
 		body = append(body, dashboardPaint(color, jobStatusColor(entry.Status), dashboardTruncate(line, width)))
 	}
 
-	message := details.Session.Summary
-	if details.Session.Error != "" {
-		message = "Error: " + details.Session.Error
+	footerHint := ""
+	if hintFn != nil {
+		footerHint = hintFn(selectedJob)
 	}
-	if hint != "" {
-		if message == "" {
-			message = hint
-		} else {
-			message = hint + " · " + message
-		}
+	if footerHint == "" {
+		footerHint = "Session active"
 	}
-	if message == "" {
-		message = "Session active"
+	bodyLimit := max(1, height-2-len(outcome))
+	if len(body) > bodyLimit {
+		body = body[:bodyLimit]
 	}
-	if len(body) > height-2 {
-		body = body[:height-2]
-	}
-	for len(body) < height-2 {
+	for len(body) < bodyLimit {
 		body = append(body, "")
 	}
+	body = append(body, outcome...)
 	body = append(body,
 		dashboardPaint(color, ansiDim, strings.Repeat("─", width)),
-		dashboardTruncate(dashboardText(message), width),
+		dashboardPaint(color, ansiDim, dashboardTruncate(dashboardText(footerHint), width)),
 	)
-	return strings.Join(body, "\n") + "\n"
+	return strings.Join(body, "\n") + "\n", visibleJobs, resolvedSelectedID
 }
 
 // renderAutonomousReasoningAt is the full, scrollable account of the session.
@@ -886,19 +1463,43 @@ func renderAutonomousReasoningAt(
 		}
 		lines = append(lines, "")
 	}
+	if errText := strings.TrimSpace(details.Session.Error); errText != "" {
+		lines = append(lines, dashboardPaint(color, ansiBold+ansiRed, "Session error"))
+		for _, line := range wrapAutonomousText(errText, width-2) {
+			lines = append(lines, dashboardPaint(color, ansiRed, "  "+line))
+		}
+		lines = append(lines, "")
+	} else if summary := strings.TrimSpace(details.Session.Summary); summary != "" {
+		lines = append(lines, dashboardPaint(color, ansiBold+ansiGreen, "Session summary"))
+		for _, line := range wrapAutonomousText(summary, width-2) {
+			lines = append(lines, dashboardPaint(color, ansiGreen, "  "+line))
+		}
+		lines = append(lines, "")
+	}
 	footer := dashboardPaint(color, ansiDim, dashboardTruncate("t or Esc back · ↑/↓ PgUp/PgDn or scroll to read", width)) + "\n"
 	return fitAutonomousFrame(scroll.fit(strings.Join(lines, "\n")+"\n", footer, width, height, color)+"\n", height)
 }
 
 // renderAutonomousJob shows who is doing what, and for how long.
 func renderAutonomousJob(job store.Job, activity string, width int, color bool, now time.Time) string {
+	return renderAutonomousJobRow(job, activity, width, false, color, now)
+}
+
+func renderAutonomousJobRow(job store.Job, activity string, width int, selected, color bool, now time.Time) string {
 	const statusWidth = 13
 	const timeWidth = 7
 	idWidth := min(20, max(8, width-statusWidth-4))
-	line := fmt.Sprintf("  %-*s  %s", idWidth,
-		dashboardTruncate(job.ID, idWidth),
-		dashboardPaint(color, jobStatusColor(job.Status), fmt.Sprintf("%-*s", statusWidth, job.Status)),
-	)
+	prefix := "  "
+	if selected {
+		prefix = "› "
+	}
+	idText := fmt.Sprintf("%-*s", idWidth, dashboardTruncate(job.ID, idWidth))
+	if selected {
+		prefix = dashboardPaint(color, ansiBold+ansiCyan, prefix)
+		idText = dashboardPaint(color, ansiBold+ansiCyan, idText)
+	}
+	line := prefix + idText + "  " +
+		dashboardPaint(color, jobStatusColor(job.Status), fmt.Sprintf("%-*s", statusWidth, job.Status))
 	used := 2 + idWidth + 2 + statusWidth
 	if job.StartedAt != nil && width-used > timeWidth+2 {
 		end := now
@@ -932,6 +1533,8 @@ func renderAutonomousJob(job store.Job, activity string, width int, color bool, 
 	// While it runs, what it's doing says more than what it was asked.
 	if job.Status == store.JobRunning && strings.TrimSpace(activity) != "" {
 		details = append(details, strings.TrimSpace(activity))
+	} else if job.Status == store.JobWaitingInput && strings.TrimSpace(job.Question) != "" {
+		details = append(details, "asks: "+jobViewOneLine(job.Question))
 	} else {
 		details = append(details, strings.TrimSpace(strings.SplitN(job.Prompt, "\n", 2)[0]))
 	}

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
@@ -36,6 +38,8 @@ const (
 	autonomousFormOpenLatest
 	// autonomousFormBrowse asks the caller to open the system's folder picker.
 	autonomousFormBrowse
+	// autonomousFormReloadModels asks the caller to retry loading models.
+	autonomousFormReloadModels
 )
 
 // chooseAutonomousRepository opens the system's folder picker. Tests replace it.
@@ -43,36 +47,44 @@ var chooseAutonomousRepository = chooseJobDirectory
 
 // autonomousForm is the box for starting a session.
 type autonomousForm struct {
-	focus        int
-	goal         string
-	repository   string
-	models       []store.AutonomousModel
-	loaded       bool
-	orchestrator int
-	allModels    bool
-	allowed      map[string]bool
-	maxText      string
-	notice       string
-	picker       *autonomousModelPicker
+	focus           int
+	goal            composerBuffer
+	repository      composerBuffer
+	goalWidth       int
+	models          []store.AutonomousModel
+	loaded          bool
+	loadErr         error
+	canReloadModels bool
+	orchestrator    int
+	allModels       bool
+	allowed         map[string]bool
+	maxText         string
+	notice          string
+	picker          *autonomousModelPicker
 }
 
 // autonomousModelPicker chooses from the models, one for the orchestrator or any
 // number for the subagents.
 type autonomousModelPicker struct {
-	multiple bool
-	filter   string
-	selected int
-	scroll   int
+	multiple      bool
+	filter        string
+	selected      int
+	scroll        int
+	prevAllModels bool
+	prevAllowed   map[string]bool
 }
 
 // newAutonomousForm starts with the goal, if any, and the folder to work in, which
 // is the current directory unless the user named another.
 func newAutonomousForm(goal, repository string) *autonomousForm {
-	return &autonomousForm{
-		goal: strings.TrimSpace(goal), repository: displayJobDirectory(repository),
+	form := &autonomousForm{
+		goalWidth: 77,
 		allModels: true, allowed: map[string]bool{},
 		maxText: strconv.Itoa(autonomousDefaultSubagents),
 	}
+	form.goal.set(strings.TrimSpace(goal))
+	form.repository.set(displayJobDirectory(repository))
+	return form
 }
 
 // expandHome turns a leading ~ into the home folder, as a shell would.
@@ -89,7 +101,7 @@ func expandHome(path string) string {
 
 // repositoryPath resolves what's typed in Repository.
 func (form *autonomousForm) repositoryPath() (string, error) {
-	typed := strings.TrimSpace(form.repository)
+	typed := strings.TrimSpace(form.repository.text)
 	if typed == "" {
 		return "", errors.New("Enter a repository folder.")
 	}
@@ -115,7 +127,7 @@ func (form *autonomousForm) finishBrowse(path string, err error) {
 	case err != nil:
 		form.notice = "Repository: " + dashboardText(err.Error()) + ". Type the path instead."
 	default:
-		form.repository = displayJobDirectory(resolveWorkspacePath(path))
+		form.repository.set(displayJobDirectory(resolveWorkspacePath(path)))
 		form.notice = ""
 	}
 }
@@ -171,11 +183,18 @@ func loadAutonomousModels(ctx context.Context) ([]store.AutonomousModel, int, st
 
 func (form *autonomousForm) setModels(models []store.AutonomousModel, current int, notice string, err error) {
 	form.loaded = true
+	form.loadErr = err
 	form.models, form.orchestrator = models, current
 	if err != nil {
 		notice = "Models: " + err.Error()
 	}
 	form.notice = dashboardText(notice)
+}
+
+func (form *autonomousForm) startModelReload() {
+	form.loaded = false
+	form.loadErr = nil
+	form.notice = "Reloading models..."
 }
 
 func (form *autonomousForm) subagentsSummary() string {
@@ -212,7 +231,7 @@ func (form *autonomousForm) orchestratorSummary() string {
 
 // config checks the form and returns what to start.
 func (form *autonomousForm) config() (store.AutonomousConfig, error) {
-	if strings.TrimSpace(form.goal) == "" {
+	if strings.TrimSpace(form.goal.text) == "" {
 		form.focus = autonomousFieldGoal
 		return store.AutonomousConfig{}, errors.New("Enter a goal.")
 	}
@@ -246,7 +265,7 @@ func (form *autonomousForm) config() (store.AutonomousConfig, error) {
 		}
 	}
 	return store.AutonomousConfig{
-		Goal: strings.TrimSpace(form.goal), WorkspaceRoot: workspace,
+		Goal: strings.TrimSpace(form.goal.text), WorkspaceRoot: workspace,
 		Orchestrator:  form.models[form.orchestrator],
 		AllowedModels: allowed, AllModels: form.allModels, MaxSubagents: maxSubagents,
 	}, nil
@@ -256,28 +275,54 @@ func (form *autonomousForm) moveFocus(delta int) {
 	form.focus = (form.focus + delta + autonomousFieldCount) % autonomousFieldCount
 }
 
+func deleteWordBeforeCursor(buffer *composerBuffer) {
+	if buffer.cursor == 0 {
+		return
+	}
+	pos := buffer.cursor
+	for pos > 0 {
+		r, size := utf8.DecodeLastRuneInString(buffer.text[:pos])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		pos -= size
+	}
+	for pos > 0 {
+		r, size := utf8.DecodeLastRuneInString(buffer.text[:pos])
+		if unicode.IsSpace(r) {
+			break
+		}
+		pos -= size
+	}
+	buffer.text = buffer.text[:pos] + buffer.text[buffer.cursor:]
+	buffer.cursor = pos
+}
+
 // addText adds pasted text or a new line to the goal, or a pasted path to Repository.
 func (form *autonomousForm) addText(text string) {
 	if form.picker != nil {
 		return
 	}
 	if form.focus == autonomousFieldRepository {
-		form.repository += strings.TrimSpace(strings.Map(func(r rune) rune {
+		cleaned := strings.TrimSpace(strings.Map(func(r rune) rune {
 			if r == '\n' || r == '\r' {
 				return -1
 			}
 			return r
 		}, text))
+		if len(form.repository.text)+len(cleaned) > 4096 {
+			form.notice = "Repository path exceeds limit; paste was not added."
+			return
+		}
+		form.repository.insert(cleaned)
 		return
 	}
 	if form.focus != autonomousFieldGoal {
 		form.focus = autonomousFieldGoal
 	}
-	if len(form.goal)+len(text) > dashboardDraftLimit {
+	if !form.goal.insert(text) {
 		form.notice = "Goal exceeds 1 MB; paste was not added."
-		return
 	}
-	form.goal += text
 }
 
 // handleKey takes one key press.
@@ -302,18 +347,24 @@ func (form *autonomousForm) handleKey(key rune) autonomousFormResult {
 	case autonomousFieldGoal:
 		switch {
 		case key == '\r':
-			var continued bool
-			if form.goal, continued = composerContinueLine(form.goal); !continued {
+			if strings.HasSuffix(form.goal.text[:form.goal.cursor], "\\") {
+				form.goal.backspace()
+				form.goal.insert("\n")
+			} else {
 				form.moveFocus(1)
 			}
 		case key == 127 || key == 8:
-			if runes := []rune(form.goal); len(runes) > 0 {
-				form.goal = string(runes[:len(runes)-1])
-			}
+			form.goal.backspace()
 		case key == 21: // Ctrl+U
-			form.goal = ""
-		case key >= 32 && key != 127 && len(form.goal) < dashboardDraftLimit:
-			form.goal += string(key)
+			form.goal.set("")
+		case key == 23: // Ctrl+W
+			deleteWordBeforeCursor(&form.goal)
+		case key == 1: // Ctrl+A
+			form.goal.move("home", max(1, form.goalWidth))
+		case key == 5: // Ctrl+E
+			form.goal.move("end", max(1, form.goalWidth))
+		case key >= 32 && key != 127:
+			form.goal.insert(string(key))
 		}
 	case autonomousFieldRepository:
 		switch {
@@ -322,17 +373,35 @@ func (form *autonomousForm) handleKey(key rune) autonomousFormResult {
 		case key == 6: // Ctrl+F
 			return autonomousFormBrowse
 		case key == 127 || key == 8:
-			if runes := []rune(form.repository); len(runes) > 0 {
-				form.repository = string(runes[:len(runes)-1])
-			}
+			form.repository.backspace()
 		case key == 21: // Ctrl+U
-			form.repository = ""
-		case key >= 32 && key != 127 && len(form.repository) < 4096:
-			form.repository += string(key)
+			form.repository.set("")
+		case key == 23: // Ctrl+W
+			deleteWordBeforeCursor(&form.repository)
+		case key == 1: // Ctrl+A
+			form.repository.move("home", max(1, form.goalWidth))
+		case key == 5: // Ctrl+E
+			form.repository.move("end", max(1, form.goalWidth))
+		case key >= 32 && key != 127 && len(form.repository.text) < 4096:
+			form.repository.insert(string(key))
 		}
 	case autonomousFieldOrchestrator, autonomousFieldSubagents:
-		if (key == '\r' || key == ' ') && form.loaded && len(form.models) > 0 {
-			form.openPicker(form.focus == autonomousFieldSubagents)
+		switch {
+		case key == '\r' || key == ' ':
+			switch {
+			case !form.loaded:
+				form.notice = "Models are still loading..."
+			case len(form.models) == 0 && form.loadErr != nil && form.canReloadModels:
+				form.notice = "Models failed to load. Press r to retry."
+			case len(form.models) == 0 && form.loadErr != nil:
+				form.notice = "Models: " + dashboardText(form.loadErr.Error())
+			case len(form.models) == 0:
+				form.notice = "No models available. Sign in with `pearl auth login`."
+			default:
+				form.openPicker(form.focus == autonomousFieldSubagents)
+			}
+		case (key == 'r' || key == 'R') && form.canReloadModels && form.loaded && (form.loadErr != nil || len(form.models) == 0):
+			return autonomousFormReloadModels
 		}
 	case autonomousFieldMax:
 		switch {
@@ -359,24 +428,53 @@ func (form *autonomousForm) applyAction(action string) bool {
 		return form.pickerAction(action)
 	}
 	switch action {
-	case "previous", "previous_field":
+	case "previous_field":
+		form.moveFocus(-1)
+	case "previous":
+		if form.focus == autonomousFieldGoal {
+			width := max(1, form.goalWidth)
+			rows, row, _ := composerLayout(form.goal.text, form.goal.cursor, width)
+			if len(rows) > 1 && row > 0 {
+				form.goal.move("previous", width)
+				form.notice = ""
+				return true
+			}
+		}
 		form.moveFocus(-1)
 	case "next":
+		if form.focus == autonomousFieldGoal {
+			width := max(1, form.goalWidth)
+			rows, row, _ := composerLayout(form.goal.text, form.goal.cursor, width)
+			if len(rows) > 1 && row < len(rows)-1 {
+				form.goal.move("next", width)
+				form.notice = ""
+				return true
+			}
+		}
 		form.moveFocus(1)
-	case "expand", "collapse":
-		if form.focus != autonomousFieldMax {
+	case "expand", "collapse", "home", "end", "delete":
+		switch form.focus {
+		case autonomousFieldGoal:
+			form.goal.move(action, max(1, form.goalWidth))
+		case autonomousFieldRepository:
+			form.repository.move(action, max(1, form.goalWidth))
+		case autonomousFieldMax:
+			if action != "expand" && action != "collapse" {
+				return false
+			}
+			delta := 1
+			if action == "collapse" {
+				delta = -1
+			}
+			value, err := strconv.Atoi(form.maxText)
+			if err != nil {
+				value = autonomousDefaultSubagents
+				delta = 0
+			}
+			form.maxText = strconv.Itoa(min(max(1, value+delta), daemon.AutonomousMaxSubagents))
+		default:
 			return false
 		}
-		delta := 1
-		if action == "collapse" {
-			delta = -1
-		}
-		value, err := strconv.Atoi(form.maxText)
-		if err != nil {
-			value = autonomousDefaultSubagents
-			delta = 0
-		}
-		form.maxText = strconv.Itoa(min(max(1, value+delta), daemon.AutonomousMaxSubagents))
 	default:
 		return false
 	}
@@ -386,7 +484,15 @@ func (form *autonomousForm) applyAction(action string) bool {
 
 func (form *autonomousForm) openPicker(multiple bool) {
 	form.notice = ""
-	form.picker = &autonomousModelPicker{multiple: multiple}
+	snapshot := make(map[string]bool, len(form.allowed))
+	for key, enabled := range form.allowed {
+		snapshot[key] = enabled
+	}
+	form.picker = &autonomousModelPicker{
+		multiple:      multiple,
+		prevAllModels: form.allModels,
+		prevAllowed:   snapshot,
+	}
 	if !multiple {
 		form.picker.selected = form.orchestrator
 	}
@@ -394,11 +500,18 @@ func (form *autonomousForm) openPicker(multiple bool) {
 
 // pickerRows returns the indexes of the models that match the search.
 func (form *autonomousForm) pickerRows() []int {
-	filter := strings.ToLower(form.picker.filter)
+	tokens := strings.Fields(strings.ToLower(form.picker.filter))
 	rows := make([]int, 0, len(form.models))
 	for index, model := range form.models {
 		text := strings.ToLower(autonomousModelName(model) + " " + model.ID + " " + autonomousProviderName(model.Provider))
-		if strings.Contains(text, filter) {
+		matched := true
+		for _, token := range tokens {
+			if !strings.Contains(text, token) {
+				matched = false
+				break
+			}
+		}
+		if matched {
 			rows = append(rows, index)
 		}
 	}
@@ -423,6 +536,10 @@ func (form *autonomousForm) pickerKey(key rune) {
 			picker.filter, picker.selected, picker.scroll = "", 0, 0
 			return
 		}
+		if picker.multiple {
+			form.allModels = picker.prevAllModels
+			form.allowed = picker.prevAllowed
+		}
 		form.picker = nil
 	case '\r':
 		if !picker.multiple {
@@ -437,7 +554,18 @@ func (form *autonomousForm) pickerKey(key rune) {
 	case ' ':
 		if picker.multiple {
 			form.toggleRow(rows)
+		} else {
+			picker.filter += " "
+			picker.selected, picker.scroll = 0, 0
 		}
+	case 21: // Ctrl+U
+		picker.filter, picker.selected, picker.scroll = "", 0, 0
+	case 23: // Ctrl+W
+		var buf composerBuffer
+		buf.set(picker.filter)
+		deleteWordBeforeCursor(&buf)
+		picker.filter = buf.text
+		picker.selected, picker.scroll = 0, 0
 	case 127, 8:
 		if runes := []rune(picker.filter); len(runes) > 0 {
 			picker.filter = string(runes[:len(runes)-1])
@@ -571,26 +699,32 @@ func (form *autonomousForm) renderFields(
 	}
 	label(autonomousFieldGoal, "Goal")
 	goalRows := max(1, min(autonomousGoalRows, height-18))
-	rows := composerRows(form.goal, inner-3, goalRows)
-	for index, row := range rows {
-		if form.focus == autonomousFieldGoal && index == len(rows)-1 {
-			row += "█"
-		}
-		add("  " + row)
-	}
-	if strings.TrimSpace(form.goal) == "" && form.focus != autonomousFieldGoal {
+	goalWidth := max(1, inner-3)
+	form.goalWidth = goalWidth
+	switch {
+	case strings.TrimSpace(form.goal.text) == "" && form.focus != autonomousFieldGoal:
 		addStyled(ansiDim, "  What should the team get done?")
+	case form.focus == autonomousFieldGoal:
+		for _, row := range composerRowsAtCursor(form.goal.text, form.goal.cursor, goalWidth, goalRows) {
+			add("  " + row)
+		}
+	default:
+		for _, row := range composerRows(form.goal.text, goalWidth, goalRows) {
+			add("  " + row)
+		}
 	}
 	add("")
 	label(autonomousFieldRepository, "Repository")
-	repository := form.repository
-	room := inner - 3
-	if runes := []rune(repository); len(runes) > room && room > 3 {
-		// The end of a path is the part that tells folders apart.
-		repository = "..." + string(runes[len(runes)-room+3:])
-	}
+	room := max(1, inner-3)
+	var repository string
 	if form.focus == autonomousFieldRepository {
-		repository += "█"
+		repository = renderRepositoryCursorLine(form.repository, room)
+	} else {
+		repository = form.repository.text
+		if runes := []rune(repository); len(runes) > room && room > 3 {
+			// The end of a path is the part that tells folders apart.
+			repository = "..." + string(runes[len(runes)-room+3:])
+		}
 	}
 	add("  " + repository)
 	add("")
@@ -618,11 +752,42 @@ func (form *autonomousForm) renderFields(
 	case autonomousFieldRepository:
 		return "Type a path, or Ctrl+F to browse · Enter next · Ctrl+S start · Esc cancel"
 	case autonomousFieldOrchestrator, autonomousFieldSubagents:
+		if form.canReloadModels && form.loaded && (form.loadErr != nil || len(form.models) == 0) {
+			return "r retry models · ↑/↓ move · Esc cancel"
+		}
 		return "Enter choose · ↑/↓ move · Ctrl+S start · Esc cancel"
 	case autonomousFieldMax:
 		return fmt.Sprintf("Concurrency ceiling, 1 to %d; shared folders run one at a time · ←/→ change · Enter next", daemon.AutonomousMaxSubagents)
 	}
 	return "Enter start · ↑/↓ move · Esc cancel"
+}
+
+func renderRepositoryCursorLine(buffer composerBuffer, room int) string {
+	runes := []rune(buffer.text)
+	cursor := len([]rune(buffer.text[:buffer.cursor]))
+	withCursor := make([]rune, 0, len(runes)+1)
+	withCursor = append(withCursor, runes[:cursor]...)
+	withCursor = append(withCursor, '█')
+	withCursor = append(withCursor, runes[cursor:]...)
+	limit := room + 1
+	if len(withCursor) <= limit {
+		return string(withCursor)
+	}
+	if limit <= 4 {
+		return string(withCursor[max(0, cursor-limit+1):min(len(withCursor), max(limit, cursor+1))])
+	}
+	span := limit - 3
+	if cursor >= len(withCursor)-span {
+		return "..." + string(withCursor[len(withCursor)-span:])
+	}
+	if cursor < span {
+		return string(withCursor[:span]) + "..."
+	}
+	middle := max(1, limit-6)
+	start := max(0, cursor-middle/2)
+	end := min(len(withCursor), start+middle)
+	start = max(0, end-middle)
+	return "..." + string(withCursor[start:end]) + "..."
 }
 
 func (form *autonomousForm) renderPicker(
@@ -635,8 +800,12 @@ func (form *autonomousForm) renderPicker(
 		title = "Subagent Models Allowed"
 	}
 	addStyled(ansiBold, title)
-	search := "Search: " + picker.filter
-	addStyled(ansiDim, dashboardTruncate(search, inner))
+	search := "Search: " + picker.filter + "█"
+	if picker.filter == "" {
+		addStyled(ansiDim, dashboardTruncate(search, inner))
+	} else {
+		add(dashboardTruncate(search, inner))
+	}
 	add("")
 
 	length := form.pickerLength()
