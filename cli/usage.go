@@ -12,6 +12,7 @@ import (
 
 	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
+	"golang.org/x/term"
 )
 
 const (
@@ -26,25 +27,67 @@ var (
 	readAntigravityUsage = daemon.AntigravityUsage
 )
 
+func normalizeUsageProvider(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case agent.ProviderChatGPT, "openai", "codex":
+		return agent.ProviderChatGPT, true
+	case agent.ProviderClaude, "anthropic":
+		return agent.ProviderClaude, true
+	case agent.ProviderAntigravity, "gemini":
+		return agent.ProviderAntigravity, true
+	default:
+		return "", false
+	}
+}
+
 func runUsage(args []string) int {
-	provider := currentProvider()
-	switch {
-	case len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help"):
-		fmt.Println(usageCommandHelp)
-		fmt.Println()
-		fmt.Println("  Shows your plan's limits. With no name, shows the plan for the selected model.")
-		return 0
-	case len(args) == 1:
-		provider = strings.ToLower(strings.TrimSpace(args[0]))
-		if provider == "gemini" {
-			provider = agent.ProviderAntigravity
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			printUsageHelp()
+			return 0
 		}
-	case len(args) > 1:
-		fmt.Fprintln(os.Stderr, usageCommandHelp)
+	}
+	if len(args) == 1 && args[0] == "help" {
+		printUsageHelp()
+		return 0
+	}
+	if len(args) > 1 {
+		fmt.Fprintf(os.Stderr, "Unexpected argument %q.\n%s\n", args[1], usageCommandHelp)
 		return 2
 	}
+
+	provider := ""
+	if len(args) == 1 {
+		normalized, ok := normalizeUsageProvider(args[0])
+		if !ok {
+			if suggestion := suggestClosestOption(args[0], []string{"chatgpt", "claude", "antigravity", "gemini", "openai", "codex", "anthropic"}); suggestion != "" {
+				fmt.Fprintf(os.Stderr, "Unknown provider %q. Did you mean %q?\n%s\n", args[0], suggestion, usageCommandHelp)
+			} else {
+				fmt.Fprintf(os.Stderr, "Unknown provider %q. Supported providers: chatgpt, claude, antigravity (or gemini).\n%s\n", args[0], usageCommandHelp)
+			}
+			return 2
+		}
+		provider = normalized
+	} else {
+		settings, _ := agent.LoadAgentSettings()
+		selectedProvider := strings.TrimSpace(settings.Provider)
+		if selectedProvider == "" && agent.AgentModel(settings) == "" {
+			fmt.Fprintln(os.Stderr, `No model is selected yet. Run "pearl auth login chatgpt|claude|antigravity" and "pearl model", or specify a provider: pearl usage <chatgpt|claude|antigravity>.`)
+			return 1
+		}
+		provider = agent.AgentProvider(settings)
+		if normalized, ok := normalizeUsageProvider(provider); ok {
+			provider = normalized
+		} else {
+			fmt.Fprintln(os.Stderr, `No model is selected yet. Run "pearl auth login chatgpt|claude|antigravity" and "pearl model", or specify a provider: pearl usage <chatgpt|claude|antigravity>.`)
+			return 1
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	clearStatus := showUsageTTYStatus(os.Stderr, "Checking usage...")
+	defer clearStatus()
 	var (
 		usage daemon.Usage
 		err   error
@@ -57,12 +100,15 @@ func runUsage(args []string) int {
 	case agent.ProviderAntigravity:
 		usage, err = readAntigravityUsage(ctx)
 	default:
+		clearStatus()
 		fmt.Fprintln(os.Stderr, usageCommandHelp)
 		return 2
 	}
+	clearStatus()
 	if errors.Is(err, daemon.ErrNoPlanLimits) {
-		fmt.Println("API")
-		fmt.Println("  Billed per token, so there are no plan limits to show.")
+		color := usageWriterSupportsColor(os.Stdout)
+		fmt.Println(dashboardPaint(color, ansiBold, "API"))
+		fmt.Println(dashboardPaint(color, ansiDim, "  Billed per token, so there are no plan limits to show."))
 		return 0
 	}
 	if err != nil {
@@ -75,9 +121,20 @@ func runUsage(args []string) int {
 	return 0
 }
 
+func printUsageHelp() {
+	fmt.Println(usageCommandHelp)
+	fmt.Println()
+	fmt.Println("  Shows your plan's limits. With no name, shows the plan for the selected model.")
+	fmt.Println("  Aliases: openai/codex (chatgpt), anthropic (claude), gemini (antigravity).")
+}
+
 func printUsage(output io.Writer, provider string, usage daemon.Usage, now time.Time) {
-	fmt.Fprintln(output, usageTitle(provider, usage))
-	printUsageWindows(output, usage, now)
+	printUsageWithColor(output, provider, usage, now, usageWriterSupportsColor(output))
+}
+
+func printUsageWithColor(output io.Writer, provider string, usage daemon.Usage, now time.Time, color bool) {
+	fmt.Fprintln(output, dashboardPaint(color, ansiBold, usageTitle(provider, usage)))
+	printUsageWindowsWithColor(output, usage, now, color)
 }
 
 func usageTitle(provider string, usage daemon.Usage) string {
@@ -89,8 +146,12 @@ func usageTitle(provider string, usage daemon.Usage) string {
 }
 
 func printUsageWindows(output io.Writer, usage daemon.Usage, now time.Time) {
+	printUsageWindowsWithColor(output, usage, now, usageWriterSupportsColor(output))
+}
+
+func printUsageWindowsWithColor(output io.Writer, usage daemon.Usage, now time.Time, color bool) {
 	if len(usage.Windows) == 0 {
-		fmt.Fprintln(output, "  No limits reported.")
+		fmt.Fprintln(output, dashboardPaint(color, ansiDim, "  No limits reported."))
 		return
 	}
 	width := 0
@@ -98,11 +159,64 @@ func printUsageWindows(output io.Writer, usage daemon.Usage, now time.Time) {
 		width = max(width, len([]rune(window.Label)))
 	}
 	for _, window := range usage.Windows {
-		line := fmt.Sprintf("  %-*s  %s  %3.0f%% used", width, window.Label, usageBar(window.UsedPercent), window.UsedPercent)
+		barColor := usageBarColor(window.UsedPercent)
+		bar := dashboardPaint(color, barColor, usageBar(window.UsedPercent))
+		pct := fmt.Sprintf("%3.0f%% used", window.UsedPercent)
+		if window.UsedPercent >= 70 {
+			pct = dashboardPaint(color, barColor, pct)
+		}
+		line := fmt.Sprintf("  %-*s  %s  %s", width, window.Label, bar, pct)
 		if reset := usageResetText(window.ResetsAt, now); reset != "" {
-			line += "  " + reset
+			line += "  " + dashboardPaint(color, ansiDim, reset)
 		}
 		fmt.Fprintln(output, line)
+	}
+}
+
+func usageBarColor(usedPercent float64) string {
+	switch {
+	case usedPercent >= 90:
+		return ansiRed
+	case usedPercent >= 70:
+		return ansiYellow
+	default:
+		return ansiGreen
+	}
+}
+
+func usageWriterSupportsColor(output io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	file, ok := output.(*os.File)
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(int(file.Fd()))
+}
+
+// showUsageTTYStatus prints a transient status line to output when it is a
+// terminal and returns an idempotent cleanup function that clears that line.
+func showUsageTTYStatus(output io.Writer, message string) func() {
+	if os.Getenv("TERM") == "dumb" {
+		return func() {}
+	}
+	file, ok := output.(*os.File)
+	if !ok || !term.IsTerminal(int(file.Fd())) {
+		return func() {}
+	}
+	return startUsageTransientStatus(output, message)
+}
+
+func startUsageTransientStatus(output io.Writer, message string) func() {
+	fmt.Fprint(output, message)
+	cleared := false
+	return func() {
+		if cleared {
+			return
+		}
+		cleared = true
+		fmt.Fprint(output, "\r\x1b[2K")
 	}
 }
 

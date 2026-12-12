@@ -38,13 +38,27 @@ func runAccounts(args []string) int {
 		fmt.Println()
 		fmt.Println("  Shows every account you're signed in to and how much of its limits you've")
 		fmt.Println("  used. It asks each provider directly and uses no tokens.")
+		fmt.Println("  Use \"pearl usage <provider>\" for one provider, or \"pearl auth status\" to manage sign-ins.")
 		return 0
 	default:
+		if len(args) == 1 {
+			if _, ok := normalizeUsageProvider(args[0]); ok {
+				fmt.Fprintf(os.Stderr, "Unexpected argument %q. Did you mean \"pearl usage %s\"?\n", args[0], strings.ToLower(strings.TrimSpace(args[0])))
+			} else if suggestion := suggestClosestOption(args[0], []string{"chatgpt", "claude", "antigravity", "gemini", "openai", "codex", "anthropic"}); suggestion != "" {
+				fmt.Fprintf(os.Stderr, "Unexpected argument %q. Did you mean \"pearl usage %s\"?\n", args[0], suggestion)
+			} else {
+				fmt.Fprintf(os.Stderr, "Unexpected argument %q.\n", args[0])
+			}
+		} else {
+			fmt.Fprintln(os.Stderr, "Unexpected arguments.")
+		}
 		fmt.Fprintln(os.Stderr, accountsUsage)
 		return 2
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	clearStatus := showUsageTTYStatus(os.Stderr, "Checking accounts...")
+	defer clearStatus()
 	selected := currentProvider()
 	// Ask every provider at once, then show them in a fixed order as they're ready.
 	readers := []func(context.Context, string) []accountEntry{
@@ -58,6 +72,7 @@ func runAccounts(args []string) int {
 	shown := 0
 	for _, result := range results {
 		for _, entry := range <-result {
+			clearStatus()
 			if shown > 0 {
 				fmt.Println()
 			}
@@ -65,6 +80,7 @@ func runAccounts(args []string) int {
 			shown++
 		}
 	}
+	clearStatus()
 	if shown == 0 {
 		fmt.Println("No accounts are signed in. Run `pearl auth login chatgpt`, `claude` or `antigravity`.")
 	}
@@ -72,20 +88,31 @@ func runAccounts(args []string) int {
 }
 
 func printAccountEntry(output io.Writer, entry accountEntry, now time.Time) {
-	parts := []string{entry.title}
+	printAccountEntryWithColor(output, entry, now, usageWriterSupportsColor(output))
+}
+
+func printAccountEntryWithColor(output io.Writer, entry accountEntry, now time.Time, color bool) {
+	parts := []string{dashboardPaint(color, ansiBold, entry.title)}
 	if entry.usage.Account != "" {
 		parts = append(parts, dashboardText(entry.usage.Account))
 	}
-	parts = append(parts, entry.tags...)
+	for _, tag := range entry.tags {
+		parts = append(parts, dashboardPaint(color, ansiDim, tag))
+	}
 	if entry.inUse {
-		parts = append(parts, "in use")
+		parts = append(parts, dashboardPaint(color, ansiGreen, "in use"))
 	}
 	fmt.Fprintln(output, strings.Join(parts, " · "))
 	if entry.note != "" {
-		fmt.Fprintln(output, "  "+dashboardText(entry.note))
+		note := "  " + dashboardText(entry.note)
+		if strings.HasPrefix(entry.note, limitsUnavailable) {
+			fmt.Fprintln(output, dashboardPaint(color, ansiYellow, note))
+		} else {
+			fmt.Fprintln(output, dashboardPaint(color, ansiDim, note))
+		}
 		return
 	}
-	printUsageWindows(output, entry.usage, now)
+	printUsageWindowsWithColor(output, entry.usage, now, color)
 }
 
 // accountEntryFromUsage covers a provider with one sign-in.

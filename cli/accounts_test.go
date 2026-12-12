@@ -197,3 +197,64 @@ func TestAuthStatusChecksCodexConnection(t *testing.T) {
 		t.Errorf("exit=%d output=%q", exitCode, output)
 	}
 }
+
+func TestAccountsSuggestsUsageForProviderArgument(t *testing.T) {
+	stubAccounts(t)
+	stderr, code := captureTestStderr(t, func() int { return runAccounts([]string{"claude"}) })
+	if code != 2 || !strings.Contains(stderr, `Did you mean "pearl usage claude"?`) || !strings.Contains(stderr, accountsUsage) {
+		t.Fatalf("accounts claude: code=%d stderr=%q", code, stderr)
+	}
+	stderr, code = captureTestStderr(t, func() int { return runAccounts([]string{"claud"}) })
+	if code != 2 || !strings.Contains(stderr, `Did you mean "pearl usage claude"?`) {
+		t.Fatalf("accounts typo: code=%d stderr=%q", code, stderr)
+	}
+	stderr, code = captureTestStderr(t, func() int { return runAccounts([]string{"bogus"}) })
+	if code != 2 || !strings.Contains(stderr, `Unexpected argument "bogus".`) || strings.Contains(stderr, "Did you mean") {
+		t.Fatalf("accounts bogus: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestPrintAccountEntryColorStyling(t *testing.T) {
+	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	var colored bytes.Buffer
+	printAccountEntryWithColor(&colored, accountEntry{
+		title: "Claude subscription (Pro)",
+		usage: daemon.Usage{
+			Account: "claude@example.com",
+			Windows: []daemon.UsageWindow{{Label: "Weekly", UsedPercent: 92, ResetsAt: now.Add(2 * time.Hour)}},
+		},
+		tags:  []string{"Codex sign-in only"},
+		inUse: true,
+	}, now, true)
+	out := colored.String()
+	for _, want := range []string{
+		ansiBold + "Claude subscription (Pro)" + ansiReset,
+		ansiDim + "Codex sign-in only" + ansiReset,
+		ansiGreen + "in use" + ansiReset,
+		ansiRed + usageBar(92) + ansiReset,
+		ansiDim + "resets in 2h 0m" + ansiReset,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("colored account entry missing %q:\n%q", want, out)
+		}
+	}
+
+	var noteBuf bytes.Buffer
+	printAccountEntryWithColor(&noteBuf, accountEntry{
+		title: "ChatGPT subscription",
+		note:  limitsUnavailable + "codex signed out",
+	}, now, true)
+	if !strings.Contains(noteBuf.String(), ansiYellow+"  Limits unavailable: codex signed out"+ansiReset) {
+		t.Errorf("unavailable note not highlighted yellow: %q", noteBuf.String())
+	}
+
+	var plain bytes.Buffer
+	printAccountEntryWithColor(&plain, accountEntry{
+		title: "Claude subscription (Pro)",
+		usage: daemon.Usage{Account: "claude@example.com", Windows: []daemon.UsageWindow{{Label: "Weekly", UsedPercent: 92}}},
+		inUse: true,
+	}, now, false)
+	if strings.Contains(plain.String(), "\x1b") {
+		t.Fatalf("plain account entry contained ANSI codes: %q", plain.String())
+	}
+}
