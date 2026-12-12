@@ -65,28 +65,135 @@ func (buffer *composerBuffer) delete() {
 	}
 }
 
+func isComposerWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func (buffer *composerBuffer) wordLeftOffset() int {
+	pos := buffer.cursor
+	for pos > 0 {
+		r, size := utf8.DecodeLastRuneInString(buffer.text[:pos])
+		if isComposerWordRune(r) {
+			break
+		}
+		pos -= size
+	}
+	for pos > 0 {
+		r, size := utf8.DecodeLastRuneInString(buffer.text[:pos])
+		if !isComposerWordRune(r) {
+			break
+		}
+		pos -= size
+	}
+	return pos
+}
+
+func (buffer *composerBuffer) wordRightOffset() int {
+	pos := buffer.cursor
+	for pos < len(buffer.text) {
+		r, size := utf8.DecodeRuneInString(buffer.text[pos:])
+		if isComposerWordRune(r) {
+			break
+		}
+		pos += size
+	}
+	for pos < len(buffer.text) {
+		r, size := utf8.DecodeRuneInString(buffer.text[pos:])
+		if !isComposerWordRune(r) {
+			break
+		}
+		pos += size
+	}
+	return pos
+}
+
+func (buffer *composerBuffer) deleteWordBackward() {
+	if buffer.cursor == 0 {
+		return
+	}
+	start := buffer.wordLeftOffset()
+	buffer.text = buffer.text[:start] + buffer.text[buffer.cursor:]
+	buffer.cursor = start
+}
+
+func (buffer *composerBuffer) killToLineStart() {
+	if buffer.cursor == 0 {
+		return
+	}
+	lineStart := strings.LastIndexByte(buffer.text[:buffer.cursor], '\n') + 1
+	if buffer.cursor > lineStart {
+		buffer.text = buffer.text[:lineStart] + buffer.text[buffer.cursor:]
+		buffer.cursor = lineStart
+	}
+}
+
+func (buffer *composerBuffer) killToLineEnd() {
+	if buffer.cursor >= len(buffer.text) {
+		return
+	}
+	if buffer.text[buffer.cursor] == '\n' {
+		buffer.text = buffer.text[:buffer.cursor] + buffer.text[buffer.cursor+1:]
+		return
+	}
+	if end := strings.IndexByte(buffer.text[buffer.cursor:], '\n'); end >= 0 {
+		buffer.text = buffer.text[:buffer.cursor] + buffer.text[buffer.cursor+end:]
+		return
+	}
+	buffer.text = buffer.text[:buffer.cursor]
+}
+
 func (buffer *composerBuffer) move(action string, width int) bool {
 	switch action {
 	case "collapse": // Left arrow.
+		if buffer.text == "" {
+			return false
+		}
 		if buffer.cursor > 0 {
 			_, size := utf8.DecodeLastRuneInString(buffer.text[:buffer.cursor])
 			buffer.cursor -= size
 		}
 	case "expand": // Right arrow.
+		if buffer.text == "" {
+			return false
+		}
 		if buffer.cursor < len(buffer.text) {
 			_, size := utf8.DecodeRuneInString(buffer.text[buffer.cursor:])
 			buffer.cursor += size
 		}
 	case "home":
+		if buffer.text == "" {
+			return false
+		}
 		buffer.cursor = strings.LastIndex(buffer.text[:buffer.cursor], "\n") + 1
 	case "end":
+		if buffer.text == "" {
+			return false
+		}
 		if end := strings.IndexByte(buffer.text[buffer.cursor:], '\n'); end >= 0 {
 			buffer.cursor += end
 		} else {
 			buffer.cursor = len(buffer.text)
 		}
 	case "delete":
+		if buffer.text == "" {
+			return false
+		}
 		buffer.delete()
+	case "word_left":
+		if buffer.text == "" {
+			return false
+		}
+		buffer.cursor = buffer.wordLeftOffset()
+	case "word_right":
+		if buffer.text == "" {
+			return false
+		}
+		buffer.cursor = buffer.wordRightOffset()
+	case "delete_word_backward":
+		if buffer.text == "" {
+			return false
+		}
+		buffer.deleteWordBackward()
 	case "previous", "next":
 		// Single-line drafts keep Up/Down for history and suggestions.
 		rows, row, column := composerLayout(buffer.text, buffer.cursor, width)
@@ -97,18 +204,19 @@ func (buffer *composerBuffer) move(action string, width int) bool {
 		if action == "next" {
 			target = row + 1
 		}
-		if target >= 0 && target < len(rows) {
-			buffer.cursor = rows[target].start
-			lastColumn := len(rows[target].text)
-			if target+1 < len(rows) && buffer.text[rows[target+1].start-1] != '\n' {
-				// At a soft wrap, the position after the last character is
-				// the start of the next row.
-				lastColumn--
-			}
-			for count := 0; count < min(column, lastColumn); count++ {
-				_, size := utf8.DecodeRuneInString(buffer.text[buffer.cursor:])
-				buffer.cursor += size
-			}
+		if target < 0 || target >= len(rows) {
+			return false
+		}
+		buffer.cursor = rows[target].start
+		lastColumn := len(rows[target].text)
+		if target+1 < len(rows) && buffer.text[rows[target+1].start-1] != '\n' {
+			// At a soft wrap, the position after the last character is
+			// the start of the next row.
+			lastColumn--
+		}
+		for count := 0; count < min(column, lastColumn); count++ {
+			_, size := utf8.DecodeRuneInString(buffer.text[buffer.cursor:])
+			buffer.cursor += size
 		}
 	default:
 		return false
@@ -151,7 +259,7 @@ func composerLayout(text string, cursor, width int) ([]composerRow, int, int) {
 	return rows, cursorRow, cursorColumn
 }
 
-func composerRowsAtCursor(text string, cursor, width, limit int) []string {
+func composerViewportAtCursor(text string, cursor, width, limit int) (visible []string, hiddenAbove, hiddenBelow bool) {
 	rows, cursorRow, cursorColumn := composerLayout(text, cursor, width)
 	limit = max(1, limit)
 	start := max(0, len(rows)-limit)
@@ -159,7 +267,7 @@ func composerRowsAtCursor(text string, cursor, width, limit int) []string {
 		start = cursorRow
 	}
 	end := min(len(rows), start+limit)
-	visible := make([]string, 0, end-start)
+	visible = make([]string, 0, end-start)
 	for index := start; index < end; index++ {
 		row := rows[index].text
 		value := string(row)
@@ -168,13 +276,39 @@ func composerRowsAtCursor(text string, cursor, width, limit int) []string {
 		}
 		visible = append(visible, value)
 	}
+	return visible, start > 0, end < len(rows)
+}
+
+func composerRowsAtCursor(text string, cursor, width, limit int) []string {
+	visible, _, _ := composerViewportAtCursor(text, cursor, width, limit)
 	return visible
 }
 
+func normalizeComposerEscape(sequence string) string {
+	parameters, found := strings.CutPrefix(sequence, "\x1b[")
+	if !found || len(parameters) < 2 || !strings.ContainsRune(parameters, ':') {
+		return sequence
+	}
+	final := parameters[len(parameters)-1]
+	fields := strings.Split(parameters[:len(parameters)-1], ";")
+	for index, field := range fields {
+		fields[index], _, _ = strings.Cut(field, ":")
+	}
+	return "\x1b[" + strings.Join(fields, ";") + string(final)
+}
+
 func dashboardEscapeAction(sequence string) (string, bool) {
-	switch sequence {
+	switch normalizeComposerEscape(sequence) {
 	case "\x1b[3~", "\x1b[57349u":
 		return "delete", true
+	case "\x1b\x7f", "\x1b\x08", "\x1b[127;3u", "\x1b[127;5u", "\x1b[27;3;127~", "\x1b[27;5;127~":
+		return "delete_word_backward", true
+	case "\x1bb", "\x1b[1;3D", "\x1b[1;5D", "\x1b[1;9D", "\x1b[98;3u",
+		"\x1b[57350;3u", "\x1b[57350;5u", "\x1b[57350;9u":
+		return "word_left", true
+	case "\x1bf", "\x1b[1;3C", "\x1b[1;5C", "\x1b[1;9C", "\x1b[102;3u",
+		"\x1b[57351;3u", "\x1b[57351;5u", "\x1b[57351;9u":
+		return "word_right", true
 	case "\x1bOQ", "\x1b[12~", "\x1b[57365u":
 		return "mouse_toggle", true
 	case "\x1b[57350u":
@@ -381,6 +515,9 @@ func composerKeyFromSequence(sequence string) (rune, bool) {
 	case 9:
 		return '\t', true
 	case 127:
+		if bits&(alt|ctrl) != 0 {
+			return 0, false
+		}
 		return 127, true
 	}
 	if bits&ctrl != 0 && code >= 'a' && code <= 'z' {

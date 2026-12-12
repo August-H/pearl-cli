@@ -73,10 +73,16 @@ type dashboardHistory struct {
 	entries  []string
 	index    int
 	browsing bool
+	draft    string
+}
+
+func (history *dashboardHistory) reset() {
+	history.browsing = false
+	history.draft = ""
 }
 
 func (history *dashboardHistory) add(command string) {
-	history.browsing = false
+	history.reset()
 	command = strings.TrimSpace(command)
 	if command == "" || len(history.entries) > 0 && history.entries[len(history.entries)-1] == command {
 		return
@@ -87,20 +93,25 @@ func (history *dashboardHistory) add(command string) {
 	}
 }
 
-// previous returns the next older command, staying on the oldest.
-func (history *dashboardHistory) previous() (string, bool) {
+// previousFrom returns the next older command, saving draft when entering history.
+func (history *dashboardHistory) previousFrom(draft string) (string, bool) {
 	if len(history.entries) == 0 {
 		return "", false
 	}
 	if !history.browsing {
-		history.browsing, history.index = true, len(history.entries)-1
+		history.browsing, history.index, history.draft = true, len(history.entries)-1, draft
 	} else if history.index > 0 {
 		history.index--
 	}
 	return history.entries[history.index], true
 }
 
-// next returns the next newer command, or an empty prompt past the newest.
+// previous returns the next older command, staying on the oldest.
+func (history *dashboardHistory) previous() (string, bool) {
+	return history.previousFrom("")
+}
+
+// next returns the next newer command, or the saved draft past the newest.
 func (history *dashboardHistory) next() (string, bool) {
 	if !history.browsing {
 		return "", false
@@ -109,8 +120,139 @@ func (history *dashboardHistory) next() (string, bool) {
 		history.index++
 		return history.entries[history.index], true
 	}
-	history.browsing = false
-	return "", true
+	draft := history.draft
+	history.reset()
+	return draft, true
+}
+
+// cancel exits history browsing and restores the saved draft.
+func (history *dashboardHistory) cancel() (string, bool) {
+	if !history.browsing {
+		return "", false
+	}
+	draft := history.draft
+	history.reset()
+	return draft, true
+}
+
+func dashboardApplyComposerAction(
+	action string,
+	width int,
+	input *composerBuffer,
+	history *dashboardHistory,
+	bodyScroll *dashboardBodyScroll,
+	selectedSuggestion *int,
+	notice *string,
+	suggestionJobs []store.Job,
+) {
+	switch {
+	case (action == "previous" || action == "next") && history.browsing:
+		var recalled string
+		var ok bool
+		if action == "previous" {
+			recalled, ok = history.previousFrom(input.text)
+		} else {
+			recalled, ok = history.next()
+		}
+		if ok {
+			input.set(recalled)
+			*selectedSuggestion = 0
+		}
+	case input.move(action, width):
+		history.reset()
+		if action == "delete" || action == "delete_word_backward" {
+			*notice = ""
+			*selectedSuggestion = 0
+		}
+	case bodyScroll.apply(action):
+	case (action == "previous" || action == "next") &&
+		(input.text == "" || len(dashboardCommandSuggestionsWithJobs(input.text, suggestionJobs)) == 0):
+		if action == "previous" {
+			if recalled, ok := history.previousFrom(input.text); ok {
+				input.set(recalled)
+				*selectedSuggestion = 0
+			}
+		}
+	case action == "previous" || action == "next":
+		direction := 1
+		if action == "previous" {
+			direction = -1
+		}
+		*selectedSuggestion = dashboardMoveSuggestionWithJobs(
+			input.text, *selectedSuggestion, direction, suggestionJobs,
+		)
+	}
+}
+
+func dashboardHandleEscape(
+	input *composerBuffer,
+	history *dashboardHistory,
+	commandView *dashboardCommandView,
+	selectedSuggestion *int,
+	notice *string,
+) {
+	*notice = ""
+	if draft, ok := history.cancel(); ok {
+		input.set(draft)
+		*selectedSuggestion = 0
+		return
+	}
+	if input.text != "" {
+		input.set("")
+		*selectedSuggestion = 0
+		return
+	}
+	if commandView.command != "" && !commandView.running {
+		*commandView = dashboardCommandView{}
+	}
+}
+
+func dashboardValidateCommand(text string, running bool) (parsed []string, notice string, clearInput, accepted bool) {
+	if running {
+		return nil, "Wait for the running command or press Ctrl-C to cancel it.", false, false
+	}
+	parsed, parseErr := parseDashboardCommand(text)
+	if parseErr != nil {
+		return nil, parseErr.Error(), false, false
+	}
+	if len(parsed) == 0 {
+		return nil, "", false, false
+	}
+	parsed = stripDashboardPearlPrefix(parsed)
+	if len(parsed) == 0 {
+		return nil, "The dashboard is already open.", true, false
+	}
+	switch parsed[0] {
+	case "exit", "quit":
+		return parsed, "", false, true
+	case "dashboard":
+		return nil, "The dashboard is already open.", true, false
+	case "respond":
+		if len(parsed) != 2 {
+			return nil, "Usage: respond <job-id>", false, false
+		}
+	case "autonomous":
+		if _, commandErr := parseDashboardAutonomousCommand(parsed[1:]); commandErr != nil {
+			return nil, commandErr.Error(), false, false
+		}
+	case "archive":
+		if _, rest := parseShowAllFlag(parsed[1:]); len(rest) != 0 {
+			return nil, "Usage: archive [--all]", false, false
+		}
+	case "jobs":
+		valid := len(parsed) == 1 ||
+			(len(parsed) == 2 && (parsed[1] == "--all" || parsed[1] == "-a")) ||
+			(len(parsed) == 3 && parsed[1] == "view")
+		if !valid {
+			return nil, dashboardInvalidCommandNotice(strings.Join(parsed, " ")), false, false
+		}
+	case "model":
+	default:
+		if _, known := dashboardCommandDescriptions[parsed[0]]; !known {
+			return nil, dashboardInvalidCommandNotice(strings.Join(parsed, " ")), false, false
+		}
+	}
+	return parsed, "", false, true
 }
 
 type dashboardJobsView struct {
@@ -690,7 +832,7 @@ func dashboardLoop(
 					notice = "Draft exceeds 1 MB; paste was not added."
 				} else {
 					commandInput.insert(pasted)
-					history.browsing = false
+					history.reset()
 					notice = ""
 					selectedSuggestion = 0
 				}
@@ -746,25 +888,10 @@ func dashboardLoop(
 				}
 			case action == "mouse_toggle":
 				mouseScroll = !mouseScroll
-			case commandInput.move(action, max(1, readWidth()-7)):
-			case bodyScroll.apply(action):
-			case (action == "previous" || action == "next") &&
-				(history.browsing || commandInput.text == ""):
-				recall := history.next
-				if action == "previous" {
-					recall = history.previous
-				}
-				if recalled, ok := recall(); ok {
-					commandInput.set(recalled)
-					selectedSuggestion = 0
-				}
-			case action == "previous" || action == "next":
-				direction := 1
-				if action == "previous" {
-					direction = -1
-				}
-				selectedSuggestion = dashboardMoveSuggestionWithJobs(
-					commandInput.text, selectedSuggestion, direction, suggestionJobs,
+			default:
+				dashboardApplyComposerAction(
+					action, max(1, readWidth()-7),
+					&commandInput, &history, &bodyScroll, &selectedSuggestion, &notice, suggestionJobs,
 				)
 			}
 			inputLock.Unlock()
@@ -787,6 +914,7 @@ func dashboardLoop(
 				}
 			}
 			if continued {
+				history.reset()
 				selectedSuggestion = 0
 			}
 			inputLock.Unlock()
@@ -814,6 +942,7 @@ func dashboardLoop(
 				!jobsView.open
 			if composing && len(commandInput.text) < dashboardDraftLimit {
 				commandInput.insert("\n")
+				history.reset()
 				selectedSuggestion = 0
 			}
 			inputLock.Unlock()
@@ -1181,8 +1310,14 @@ func dashboardLoop(
 			draw(refreshAfterToggle)
 			continue
 		}
+		if character == escapeKey {
+			dashboardHandleEscape(&commandInput, &history, &commandView, &selectedSuggestion, &notice)
+			inputLock.Unlock()
+			draw(false)
+			continue
+		}
 		notice = ""
-		history.browsing = false
+		history.reset()
 		switch character {
 		case 5:
 			original := commandInput.text
@@ -1215,7 +1350,6 @@ func dashboardLoop(
 			inputLock.Unlock()
 			draw(false)
 			continue
-		case escapeKey:
 		case 3:
 			if commandView.running {
 				cancel := commandCancel
@@ -1249,68 +1383,53 @@ func dashboardLoop(
 		case 8, 127:
 			commandInput.backspace()
 			selectedSuggestion = 0
+		case 11:
+			commandInput.killToLineEnd()
+			selectedSuggestion = 0
 		case '\t':
 			commandInput.set(dashboardFillSuggestionWithJobs(
 				commandInput.text, selectedSuggestion, suggestionJobs,
 			))
 			selectedSuggestion = 0
 		case 21:
-			commandInput.set("")
+			commandInput.killToLineStart()
+			selectedSuggestion = 0
+		case 23:
+			commandInput.deleteWordBackward()
 			selectedSuggestion = 0
 		case '\r', '\n':
-			history.add(commandInput.text)
-			if commandView.running {
-				notice = "Wait for the running command or press Ctrl-C to cancel it."
-				selectedSuggestion = 0
-				inputLock.Unlock()
-				draw(false)
-				continue
-			}
-			parsed, parseErr := parseDashboardCommand(commandInput.text)
-			if parseErr != nil {
-				notice = parseErr.Error()
-				selectedSuggestion = 0
-				inputLock.Unlock()
-				draw(false)
-				continue
-			}
-			if len(parsed) == 0 {
-				inputLock.Unlock()
-				draw(false)
-				continue
-			}
-			parsed = stripDashboardPearlPrefix(parsed)
-			if len(parsed) == 0 {
-				notice = "The dashboard is already open."
-				commandInput.set("")
-				selectedSuggestion = 0
-				inputLock.Unlock()
-				draw(false)
-				continue
-			}
-			if parsed[0] == "respond" {
-				if len(parsed) != 2 {
-					notice = "Usage: respond <job-id>"
-					inputLock.Unlock()
-				} else {
-					inputLock.Unlock()
-					requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
-					job, respondErr := client.job(requestContext, parsed[1])
-					cancel()
-					if respondErr == nil {
-						respondErr = validateRespondJob(job)
-					}
-					inputLock.Lock()
-					if respondErr != nil {
-						notice = "Respond: " + respondErr.Error()
-					} else {
-						responseView = &responseEditor{job: job}
-						commandInput.set("")
-						selectedSuggestion = 0
-						commandView = dashboardCommandView{}
-					}
-					inputLock.Unlock()
+			parsed, validationNotice, clearInput, accepted := dashboardValidateCommand(
+				commandInput.text, commandView.running,
+			)
+			if !accepted {
+				notice = validationNotice
+				if clearInput {
+					commandInput.set("")
 				}
+				selectedSuggestion = 0
+				inputLock.Unlock()
+				draw(false)
+				continue
+			}
+			history.add(commandInput.text)
+			if parsed[0] == "respond" {
+				inputLock.Unlock()
+				requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
+				job, respondErr := client.job(requestContext, parsed[1])
+				cancel()
+				if respondErr == nil {
+					respondErr = validateRespondJob(job)
+				}
+				inputLock.Lock()
+				if respondErr != nil {
+					notice = "Respond: " + respondErr.Error()
+				} else {
+					responseView = &responseEditor{job: job}
+					commandInput.set("")
+					selectedSuggestion = 0
+					commandView = dashboardCommandView{}
+				}
+				inputLock.Unlock()
 				draw(false)
 				continue
 			}
@@ -1318,14 +1437,8 @@ func dashboardLoop(
 			case "exit", "quit":
 				inputLock.Unlock()
 				return true, nil
-			case "dashboard":
-				notice = "The dashboard is already open."
 			case "autonomous":
-				autonomousCommand, commandErr := parseDashboardAutonomousCommand(parsed[1:])
-				if commandErr != nil {
-					notice = commandErr.Error()
-					break
-				}
+				autonomousCommand, _ := parseDashboardAutonomousCommand(parsed[1:])
 				commandInput.set("")
 				selectedSuggestion = 0
 				commandView = dashboardCommandView{}
@@ -1371,11 +1484,7 @@ func dashboardLoop(
 				draw(true)
 				continue
 			case "archive":
-				showAll, rest := parseShowAllFlag(parsed[1:])
-				if len(rest) != 0 {
-					notice = "Usage: archive [--all]"
-					break
-				}
+				showAll, _ := parseShowAllFlag(parsed[1:])
 				commandInput.set("")
 				selectedSuggestion = 0
 				commandView = dashboardCommandView{}
@@ -1427,10 +1536,6 @@ func dashboardLoop(
 					inputLock.Unlock()
 					draw(false)
 					continue
-				default:
-					notice = dashboardInvalidCommandNotice(strings.Join(parsed, " "))
-					commandInput.set("")
-					selectedSuggestion = 0
 				}
 			case "model":
 				if interactive, refresh := dashboardModelPickerCommand(parsed[1:]); interactive {
@@ -1471,19 +1576,10 @@ func dashboardLoop(
 				}
 				fallthrough
 			default:
-				if _, known := dashboardCommandDescriptions[parsed[0]]; !known {
-					notice = dashboardInvalidCommandNotice(strings.Join(parsed, " "))
-					commandInput.set("")
-					selectedSuggestion = 0
-					break
-				}
 				inputLock.Unlock()
 				startCommand(parsed)
 				continue
 			}
-			// Accepted commands continue above; anything left was rejected.
-			commandInput.set("")
-			selectedSuggestion = 0
 		default:
 			if !unicode.IsControl(character) && len(commandInput.text) < dashboardDraftLimit {
 				commandInput.insert(string(character))
@@ -2741,15 +2837,23 @@ func renderDashboardComposerAtCursor(
 		if inputCursor != nil {
 			cursor = *inputCursor
 		}
-		rows := composerRowsAtCursor(displayText, cursor, max(1, innerWidth-3), 6)
+		rows, hiddenAbove, hiddenBelow := composerViewportAtCursor(displayText, cursor, max(1, innerWidth-3), 6)
 		for index, row := range rows {
-			prefix := "  "
-			if index == 0 {
-				prefix = indicator
+			plainPrefix := "  "
+			styledPrefix := plainPrefix
+			switch {
+			case index == 0 && hiddenAbove:
+				plainPrefix = "↑ "
+				styledPrefix = dashboardPaint(color, ansiDim, plainPrefix)
+			case index == 0:
+				plainPrefix = indicator
+				styledPrefix = indicator
+			case index == len(rows)-1 && hiddenBelow:
+				plainPrefix = "↓ "
+				styledPrefix = dashboardPaint(color, ansiDim, plainPrefix)
 			}
-			value := prefix + row
-			padding := strings.Repeat(" ", max(0, innerWidth-len([]rune(value))))
-			fmt.Fprintf(&composer, "%s %s%s %s\n", dashboardPaint(color, ansiDim, "│"), value, padding, dashboardPaint(color, ansiDim, "│"))
+			padding := strings.Repeat(" ", max(0, innerWidth-len([]rune(plainPrefix+row))))
+			fmt.Fprintf(&composer, "%s %s%s%s %s\n", dashboardPaint(color, ansiDim, "│"), styledPrefix, row, padding, dashboardPaint(color, ansiDim, "│"))
 		}
 	}
 	if commandText == "" {

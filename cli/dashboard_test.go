@@ -1289,3 +1289,151 @@ func TestDashboardSuggestionsAndFillWorkWithPearlPrefix(t *testing.T) {
 		t.Fatalf("dashboard with bare pearl is missing suggestions:\n%s", bareOutput)
 	}
 }
+
+func TestDashboardHistorySavesDraftAndStepsAcrossWrappedMultilineEntries(t *testing.T) {
+	var history dashboardHistory
+	history.add("status")
+	history.add("job \"line one\nline two that wraps past narrow width\"")
+	history.add("jobs")
+
+	var input composerBuffer
+	input.set("wip draft")
+	var scroll dashboardBodyScroll
+	selected := 0
+	notice := ""
+
+	apply := func(action string) {
+		dashboardApplyComposerAction(action, 20, &input, &history, &scroll, &selected, &notice, nil)
+	}
+
+	// Entering history from a non-empty draft with no suggestions saves it.
+	apply("previous")
+	if input.text != "jobs" || !history.browsing {
+		t.Fatalf("first previous = %q browsing=%v", input.text, history.browsing)
+	}
+	// Stepping onto a multiline/wrapped entry must not trap Up/Down.
+	apply("previous")
+	if !strings.HasPrefix(input.text, "job \"line one\n") || !history.browsing {
+		t.Fatalf("second previous = %q browsing=%v", input.text, history.browsing)
+	}
+	apply("previous")
+	if input.text != "status" || !history.browsing {
+		t.Fatalf("third previous was trapped by multiline entry: %q", input.text)
+	}
+	// Stepping down past newest restores the saved draft.
+	apply("next")
+	apply("next")
+	apply("next")
+	if input.text != "wip draft" || history.browsing {
+		t.Fatalf("next past newest did not restore draft: %q browsing=%v", input.text, history.browsing)
+	}
+
+	// Moving cursor left exits history browsing so edits apply to the recalled command.
+	apply("previous")
+	apply("collapse")
+	if history.browsing || input.text != "jobs" || input.cursor != 3 {
+		t.Fatalf("cursor edit did not exit history browsing: %#v browsing=%v", input, history.browsing)
+	}
+}
+
+func TestDashboardEmptyComposerDelegatesHomeAndEndToBodyScroll(t *testing.T) {
+	var scroll dashboardBodyScroll
+	scroll.fit(numberedBody(30), "input\nstatus\n", 80, 10, false)
+	var input composerBuffer
+	var history dashboardHistory
+	selected := 0
+	notice := ""
+
+	dashboardApplyComposerAction("home", 73, &input, &history, &scroll, &selected, &notice, nil)
+	if scroll.offset != 23 {
+		t.Fatalf("empty composer Home did not scroll body to top: offset=%d", scroll.offset)
+	}
+	dashboardApplyComposerAction("end", 73, &input, &history, &scroll, &selected, &notice, nil)
+	if scroll.offset != 0 {
+		t.Fatalf("empty composer End did not scroll body to bottom: offset=%d", scroll.offset)
+	}
+
+	// Non-empty composer keeps Home/End for cursor navigation.
+	input.set("status")
+	dashboardApplyComposerAction("home", 73, &input, &history, &scroll, &selected, &notice, nil)
+	if input.cursor != 0 || scroll.offset != 0 {
+		t.Fatalf("non-empty Home moved scroll instead of cursor: cursor=%d offset=%d", input.cursor, scroll.offset)
+	}
+}
+
+func TestDashboardEscapeTiers(t *testing.T) {
+	var history dashboardHistory
+	history.add("jobs")
+	var input composerBuffer
+	input.set("draft in progress")
+	commandView := dashboardCommandView{command: "status", output: "ok\n"}
+	selected := 2
+	notice := "some notice"
+
+	// Tier 1: while browsing history, Esc restores the saved draft.
+	recalled, ok := history.previousFrom(input.text)
+	if !ok {
+		t.Fatal("expected history recall")
+	}
+	input.set(recalled)
+	dashboardHandleEscape(&input, &history, &commandView, &selected, &notice)
+	if input.text != "draft in progress" || history.browsing || selected != 0 || notice != "" {
+		t.Fatalf("tier 1 Esc failed: text=%q browsing=%v selected=%d notice=%q", input.text, history.browsing, selected, notice)
+	}
+	if commandView.command == "" {
+		t.Fatal("tier 1 Esc prematurely dismissed command output")
+	}
+
+	// Tier 2: with non-empty draft, Esc clears the draft.
+	dashboardHandleEscape(&input, &history, &commandView, &selected, &notice)
+	if input.text != "" || commandView.command == "" {
+		t.Fatalf("tier 2 Esc failed: text=%q command=%q", input.text, commandView.command)
+	}
+
+	// Tier 3: with empty draft and completed command output, Esc dismisses output.
+	dashboardHandleEscape(&input, &history, &commandView, &selected, &notice)
+	if commandView.command != "" {
+		t.Fatalf("tier 3 Esc did not dismiss completed output: %#v", commandView)
+	}
+
+	// Running command output must not be dismissed by Esc.
+	runningView := dashboardCommandView{command: "run docs", running: true}
+	dashboardHandleEscape(&input, &history, &runningView, &selected, &notice)
+	if runningView.command == "" || !runningView.running {
+		t.Fatalf("Esc dismissed running command output: %#v", runningView)
+	}
+}
+
+func TestDashboardValidateCommandPreservesDraftOnRejection(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		input      string
+		running    bool
+		wantAccept bool
+		wantClear  bool
+		wantNotice string
+	}{
+		{name: "blocked while running", input: "status", running: true, wantNotice: "Wait for the running command"},
+		{name: "parse error", input: `job "unclosed`, wantNotice: "missing closing"},
+		{name: "unknown command", input: `jbo "long prompt"`, wantNotice: "Invalid command"},
+		{name: "invalid jobs subcommand", input: "jobs bad", wantNotice: "Invalid command"},
+		{name: "invalid archive flag", input: "archive --nope", wantNotice: "Usage: archive [--all]"},
+		{name: "invalid autonomous flag", input: "autonomous --nope", wantNotice: "Usage: autonomous"},
+		{name: "invalid respond args", input: "respond", wantNotice: "Usage: respond <job-id>"},
+		{name: "bare pearl clears", input: "pearl", wantClear: true, wantNotice: "already open"},
+		{name: "dashboard clears", input: "dashboard", wantClear: true, wantNotice: "already open"},
+		{name: "valid status accepted", input: "status", wantAccept: true},
+		{name: "valid jobs --all accepted", input: "jobs --all", wantAccept: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, notice, clearInput, accepted := dashboardValidateCommand(test.input, test.running)
+			if accepted != test.wantAccept || clearInput != test.wantClear {
+				t.Fatalf("validate(%q, running=%v) = accept:%v clear:%v notice:%q",
+					test.input, test.running, accepted, clearInput, notice)
+			}
+			if test.wantNotice != "" && !strings.Contains(notice, test.wantNotice) {
+				t.Fatalf("notice = %q, want substring %q", notice, test.wantNotice)
+			}
+		})
+	}
+}

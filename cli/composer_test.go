@@ -124,7 +124,9 @@ func TestComposerKeyFromSequence(t *testing.T) {
 		"\x1b[99;5u":    3,  // Ctrl+C
 		"\x1b[100;5u":   4,  // Ctrl+D
 		"\x1b[101;5u":   5,  // Ctrl+E
+		"\x1b[107;5u":   11, // Ctrl+K
 		"\x1b[117;5u":   21, // Ctrl+U
+		"\x1b[119;5u":   23, // Ctrl+W
 		"\x1b[32;5u":    0,  // Ctrl+Space, Kitty's standard
 		"\x1b[27;5;32~": 0,  // Ctrl+Space, the older standard
 		"\x1b[9u":       '\t',
@@ -137,7 +139,8 @@ func TestComposerKeyFromSequence(t *testing.T) {
 	}
 	for _, sequence := range []string{
 		"\x1b[A", "\x1b[5~", "\x1b[200~", "\x1b[<64;1;1M", "\x1b[1;2A",
-		"\x1b[57441;2;5u", "\x1b[120;3u", "\x1b[u", "\x1b[x;2u", "\x1b[13;xu", "\x1b[0u",
+		"\x1b[57441;2;5u", "\x1b[120;3u", "\x1b[127;3u", "\x1b[127;5u", "\x1b[27;3;127~",
+		"\x1b[u", "\x1b[x;2u", "\x1b[13;xu", "\x1b[0u",
 	} {
 		if got, ok := composerKeyFromSequence(sequence); ok {
 			t.Errorf("%q decoded as %d", sequence, got)
