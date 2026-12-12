@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -131,4 +134,109 @@ func (transport testDaemonTransport) RoundTrip(request *http.Request) (*http.Res
 	request.URL.Scheme = "http"
 	request.URL.Host = transport.server[len("http://"):]
 	return http.DefaultTransport.RoundTrip(request)
+}
+
+func TestDaemonHelpTypoSuggestionsAndTrailingArgs(t *testing.T) {
+	stdout, stderr, code := captureUpdateOutput(t, func() int { return Run([]string{"daemon", "help"}) })
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "Usage: pearl daemon <command>") || !strings.Contains(stdout, "Start the daemon in the background") {
+		t.Fatalf("daemon help: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	stdout, stderr, code = captureUpdateOutput(t, func() int { return Run([]string{"daemon", "help", "start"}) })
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "Usage: pearl daemon start") || !strings.Contains(stdout, "Start the daemon in the background") {
+		t.Fatalf("daemon help start: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	stdout, stderr, code = captureUpdateOutput(t, func() int { return Run([]string{"daemon", "stauts"}) })
+	if code != 2 || stdout != "" || !strings.Contains(stderr, `Did you mean "pearl daemon status"?`) {
+		t.Fatalf("daemon typo: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	stdout, stderr, code = captureUpdateOutput(t, func() int { return Run([]string{"daemon", "status", "extra"}) })
+	if code != 2 || stdout != "" || !strings.Contains(stderr, `Unexpected argument "extra"`) {
+		t.Fatalf("daemon trailing arg: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestStopDaemonWaitsUntilDaemonExits(t *testing.T) {
+	var stopped atomic.Bool
+	var statusChecks atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/status":
+			if stopped.Load() && statusChecks.Add(1) >= 2 {
+				http.Error(w, "gone", http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `{"status":"running"}`)
+		case "/v1/shutdown":
+			stopped.Store(true)
+			fmt.Fprint(w, `{"status":"stopping"}`)
+		}
+	}))
+	defer server.Close()
+	client := &daemonClient{http: &http.Client{Transport: testDaemonTransport{server: server.URL}}}
+	stdout, stderr, code := captureUpdateOutput(t, func() int {
+		return stopDaemonWithClient(client, 2*time.Second)
+	})
+	if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "Pearl daemon stopped" {
+		t.Fatalf("stopDaemonWithClient: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestDaemonStatusFormattingAndStoppedHint(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	stdout, _, code := captureUpdateOutput(t, printDaemonStatus)
+	if code != 1 || !strings.Contains(stdout, "Pearl daemon is stopped") || !strings.Contains(stdout, `Run "pearl daemon start"`) {
+		t.Fatalf("stopped status: code=%d stdout=%q", code, stdout)
+	}
+
+	var output bytes.Buffer
+	status := map[string]any{
+		"resources": map[string]any{
+			"limits": map[string]any{"max_concurrency": float64(2)},
+			"usage":  map[string]any{"tokens": float64(12450), "cost_usd": float64(0)},
+		},
+		"queued_jobs": float64(1),
+	}
+	writeDaemonStatus(&output, status, []string{"job-42"}, 1, nil)
+	got := output.String()
+	for _, want := range []string{
+		"Recorded usage: 12,450 tokens\n",
+		"Waiting for input: job-42\n",
+		`Run "pearl respond job-42" or open "pearl" to answer.`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("status missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "$0.000000") {
+		t.Fatalf("zero cost leaked noisy decimals:\n%s", got)
+	}
+
+	if got := formatRecordedUsage(1, 0.0025); got != "1 token, $0.0025" {
+		t.Fatalf("formatRecordedUsage(1, 0.0025) = %q", got)
+	}
+	if got := formatRecordedUsage(1234567, 1.5); got != "1,234,567 tokens, $1.50" {
+		t.Fatalf("formatRecordedUsage(1234567, 1.5) = %q", got)
+	}
+
+	// If a waiting job finished between status() and jobs(), omit empty waiting line.
+	output.Reset()
+	writeDaemonStatus(&output, status, nil, 1, nil)
+	if strings.Contains(output.String(), "Waiting for input:") {
+		t.Fatalf("unexpected empty Waiting for input line:\n%s", output.String())
+	}
+}
+
+func TestDaemonStartFailureSurfacesLastLogLine(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "daemon.log")
+	if err := os.WriteFile(logPath, []byte("booting\nfailed to bind socket: permission denied\n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := daemonStartFailureError(logPath)
+	if !strings.Contains(err.Error(), "failed to bind socket: permission denied") || !strings.Contains(err.Error(), logPath) {
+		t.Fatalf("daemonStartFailureError = %q", err.Error())
+	}
+	emptyErr := daemonStartFailureError(filepath.Join(t.TempDir(), "missing.log"))
+	if !strings.HasPrefix(emptyErr.Error(), "did not start; inspect ") {
+		t.Fatalf("missing log error = %q", emptyErr.Error())
+	}
 }

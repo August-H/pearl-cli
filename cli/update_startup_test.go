@@ -332,6 +332,9 @@ func TestUpdatePromptKeyboard(t *testing.T) {
 		{name: "vim up wraps", keys: "k\r", expected: updateSkipVersion},
 		{name: "wrap down", keys: "jjj\r", expected: updateNow},
 		{name: "tab", keys: "\t\r", expected: updateLater},
+		{name: "shift tab wraps", keys: "\x1b[Z\r", expected: updateSkipVersion},
+		{name: "q installs later", keys: "q", expected: updateLater},
+		{name: "Q installs later", keys: "Q", expected: updateLater},
 		{name: "escape", keys: "\x1b", expected: updateLater},
 		{name: "ctrl c", keys: "\x03", expected: updateLater},
 		{name: "ctrl d", keys: "\x04", expected: updateLater},
@@ -360,7 +363,8 @@ func TestRenderUpdatePrompt(t *testing.T) {
 	plain := renderUpdatePrompt("v0.1.0", "v0.2.0", updateLater, false)
 	for _, text := range []string{
 		"Update available · 0.1.0 → 0.2.0", "https://github.com/August-H/pearl-cli/releases/latest",
-		"Update now (runs `pearl update`)", "> 2. Install later", "3. Skip this version", "Enter continue", "Esc install later",
+		"Update now (runs `pearl update`)", "> 2. Install later", "3. Skip this version",
+		"Enter continue", "Esc install later", "PEARL_NO_UPDATE_CHECK=1",
 	} {
 		if !strings.Contains(plain, text) {
 			t.Fatalf("prompt is missing %q: %q", text, plain)

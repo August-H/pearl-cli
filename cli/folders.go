@@ -32,51 +32,102 @@ func runFolderWithPicker(args []string, pickDirectory func(string) (string, erro
 		fmt.Println(folderUsage)
 		return 0
 	case "list", "ls":
+		if len(args) == 2 && isHelpArg(args[1]) {
+			fmt.Println(folderUsage)
+			return 0
+		}
 		if len(args) != 1 {
-			fmt.Fprintln(os.Stderr, folderUsage)
+			fmt.Fprintf(os.Stderr, "Unexpected argument %q for pearl folder list\n%s\n", args[1], folderUsage)
 			return 2
 		}
 		return listFolders()
 	case "create", "new", "edit":
 		return saveFolder(args[0] == "edit", args[1:], pickDirectory)
 	case "remove", "rm", "delete":
-		name := strings.TrimSpace(strings.Join(args[1:], " "))
-		if name == "" {
-			fmt.Fprintln(os.Stderr, folderUsage)
-			return 2
-		}
-		return removeFolder(name)
+		return runRemoveFolder(args[1:])
 	default:
-		fmt.Fprintln(os.Stderr, folderUsage)
+		if suggestion := closestSuggestion(args[0], []string{"list", "create", "edit", "remove"}); suggestion != "" {
+			fmt.Fprintf(os.Stderr, "Unknown folder command %q. Did you mean \"pearl folder %s\"?\n%s\n",
+				args[0], suggestion, folderUsage)
+		} else {
+			fmt.Fprintf(os.Stderr, "Unknown folder command %q.\n%s\n", args[0], folderUsage)
+		}
 		return 2
 	}
+}
+
+func runRemoveFolder(args []string) int {
+	endOfFlags := false
+	var nameParts []string
+	for _, argument := range args {
+		if !endOfFlags {
+			switch {
+			case argument == "--":
+				endOfFlags = true
+				continue
+			case isHelpFlag(argument):
+				fmt.Println(folderUsage)
+				return 0
+			case strings.HasPrefix(argument, "-") && argument != "-":
+				fmt.Fprintf(os.Stderr, "Unknown flag %q\n%s\n", argument, folderUsage)
+				return 2
+			}
+		}
+		nameParts = append(nameParts, argument)
+	}
+	name := strings.TrimSpace(strings.Join(nameParts, " "))
+	if name == "" {
+		fmt.Fprintf(os.Stderr, "Missing folder name\n%s\n", folderUsage)
+		return 2
+	}
+	return removeFolder(name)
 }
 
 // saveFolder creates a folder, or with edit set, moves an existing one.
 func saveFolder(edit bool, args []string, pickDirectory func(string) (string, error)) int {
 	chooseDirectory := false
 	workspacePath := ""
+	endOfFlags := false
 	var nameParts []string
 	for index := 0; index < len(args); index++ {
 		argument := args[index]
-		switch {
-		case argument == "-d" || argument == "--directory":
-			chooseDirectory = true
-		case argument == "--workspace" && index+1 < len(args):
-			index++
-			workspacePath = args[index]
-		case strings.HasPrefix(argument, "--workspace="):
-			workspacePath = strings.TrimPrefix(argument, "--workspace=")
-		case argument == "-h" || argument == "--help":
-			fmt.Println(folderUsage)
-			return 0
-		default:
-			nameParts = append(nameParts, argument)
+		if !endOfFlags {
+			switch {
+			case argument == "--":
+				endOfFlags = true
+				continue
+			case isHelpFlag(argument):
+				fmt.Println(folderUsage)
+				return 0
+			case argument == "-d" || argument == "--directory":
+				chooseDirectory = true
+				continue
+			case argument == "--workspace":
+				if index+1 >= len(args) || strings.TrimSpace(args[index+1]) == "" {
+					fmt.Fprintf(os.Stderr, "Missing value for --workspace\n%s\n", folderUsage)
+					return 2
+				}
+				index++
+				workspacePath = args[index]
+				continue
+			case strings.HasPrefix(argument, "--workspace="):
+				value := strings.TrimPrefix(argument, "--workspace=")
+				if strings.TrimSpace(value) == "" {
+					fmt.Fprintf(os.Stderr, "Missing value for --workspace\n%s\n", folderUsage)
+					return 2
+				}
+				workspacePath = value
+				continue
+			case strings.HasPrefix(argument, "-") && argument != "-":
+				fmt.Fprintf(os.Stderr, "Unknown flag %q\n%s\n", argument, folderUsage)
+				return 2
+			}
 		}
+		nameParts = append(nameParts, argument)
 	}
 	name := strings.TrimSpace(strings.Join(nameParts, " "))
 	if name == "" {
-		fmt.Fprintln(os.Stderr, folderUsage)
+		fmt.Fprintf(os.Stderr, "Missing folder name\n%s\n", folderUsage)
 		return 2
 	}
 	if err := store.ValidateFolderName(name); err != nil {
@@ -145,12 +196,83 @@ func findFolder(client *daemonClient, name string) (store.Folder, error) {
 	if err != nil {
 		return store.Folder{}, err
 	}
+	names := make([]string, 0, len(folders))
 	for _, folder := range folders {
 		if folder.Name == name {
 			return folder, nil
 		}
+		names = append(names, folder.Name)
 	}
-	return store.Folder{}, fmt.Errorf("folder %q not found", name)
+	if suggestion := closestSuggestion(name, names); suggestion != "" {
+		return store.Folder{}, fmt.Errorf("folder %q not found; did you mean %q? Run `pearl folder list`", name, suggestion)
+	}
+	if len(folders) > 0 {
+		return store.Folder{}, fmt.Errorf("folder %q not found; run `pearl folder list`", name)
+	}
+	return store.Folder{}, fmt.Errorf("folder %q not found; create one with `pearl folder create <name>`", name)
+}
+
+func isHelpFlag(arg string) bool {
+	return arg == "-h" || arg == "--help" || arg == "-help"
+}
+
+func isHelpArg(arg string) bool {
+	return isHelpFlag(arg) || arg == "help"
+}
+
+// closestSuggestion returns the nearest candidate within a small edit distance,
+// or "" when no candidate is close enough to be a likely typo.
+func closestSuggestion(input string, candidates []string) string {
+	query := strings.ToLower(strings.TrimSpace(input))
+	if query == "" {
+		return ""
+	}
+	best := ""
+	bestDistance := 0
+	for _, candidate := range candidates {
+		target := strings.ToLower(candidate)
+		if target == "" {
+			continue
+		}
+		maxDistance := 2
+		if len([]rune(target)) <= 4 {
+			maxDistance = 1
+		}
+		distance := damerauLevenshtein(query, target)
+		if distance <= maxDistance && (best == "" || distance < bestDistance) {
+			best = candidate
+			bestDistance = distance
+		}
+	}
+	return best
+}
+
+func damerauLevenshtein(left, right string) int {
+	a := []rune(left)
+	b := []rune(right)
+	rows, cols := len(a)+1, len(b)+1
+	matrix := make([][]int, rows)
+	for i := range matrix {
+		matrix[i] = make([]int, cols)
+		matrix[i][0] = i
+	}
+	for j := 0; j < cols; j++ {
+		matrix[0][j] = j
+	}
+	for i := 1; i < rows; i++ {
+		for j := 1; j < cols; j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			best := min(matrix[i-1][j]+1, min(matrix[i][j-1]+1, matrix[i-1][j-1]+cost))
+			if i > 1 && j > 1 && a[i-1] == b[j-2] && a[i-2] == b[j-1] {
+				best = min(best, matrix[i-2][j-2]+1)
+			}
+			matrix[i][j] = best
+		}
+	}
+	return matrix[len(a)][len(b)]
 }
 
 func removeFolder(name string) int {

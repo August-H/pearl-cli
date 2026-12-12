@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -166,5 +167,83 @@ func TestJobFolderFlagCanFollowThePrompt(t *testing.T) {
 		if len(rest) != 1 || trailing.folder != "docs" {
 			t.Fatalf("splitTrailingJobFlags(%q) = %q, %+v", args, rest, trailing)
 		}
+	}
+}
+
+func TestFolderSubcommandsHandleHelpAndRejectBadFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"list", "--help"},
+		{"list", "-h"},
+		{"create", "--help"},
+		{"edit", "--help"},
+		{"remove", "--help"},
+		{"remove", "-h"},
+	} {
+		stdout, stderr, code := captureUpdateOutput(t, func() int {
+			return runFolderWithPicker(args, func(string) (string, error) {
+				t.Fatal("picker should not run on --help")
+				return "", nil
+			})
+		})
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "Usage:") {
+			t.Fatalf("folder %v: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+	}
+
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"create", "docs", "--bogus"}, want: `Unknown flag "--bogus"`},
+		{args: []string{"create", "docs", "--workspace"}, want: "Missing value for --workspace"},
+		{args: []string{"create", "docs", "--workspace="}, want: "Missing value for --workspace"},
+		{args: []string{"remove", "--bogus"}, want: `Unknown flag "--bogus"`},
+		{args: []string{"list", "extra"}, want: `Unexpected argument "extra"`},
+		{args: []string{"creat", "docs"}, want: `Did you mean "pearl folder create"?`},
+		{args: []string{"edti", "docs"}, want: `Did you mean "pearl folder edit"?`},
+		{args: []string{"remov", "docs"}, want: `Did you mean "pearl folder remove"?`},
+	} {
+		stdout, stderr, code := captureUpdateOutput(t, func() int {
+			return runFolderWithPicker(test.args, func(string) (string, error) {
+				t.Fatal("picker should not run on invalid args")
+				return "", nil
+			})
+		})
+		if code != 2 || stdout != "" || !strings.Contains(stderr, test.want) {
+			t.Fatalf("folder %v: code=%d stdout=%q stderr=%q, want %q", test.args, code, stdout, stderr, test.want)
+		}
+	}
+}
+
+func TestFolderDoubleDashStopsFlagParsingAndFindFolderSuggests(t *testing.T) {
+	client := startTestDaemon(t, answerRunner{})
+	workspace := t.TempDir()
+	stdout, stderr, code := captureUpdateOutput(t, func() int {
+		return runFolderWithPicker([]string{"create", "--workspace", workspace, "--", "docs", "--extra"}, nil)
+	})
+	if code != 0 || !strings.Contains(stdout, "Folder: docs --extra") {
+		t.Fatalf("create with -- failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	// Passing a dash-prefixed name after -- reaches folder validation instead of unknown-flag rejection.
+	stdout, stderr, code = captureUpdateOutput(t, func() int {
+		return runFolderWithPicker([]string{"create", "--workspace", workspace, "--", "-dash"}, nil)
+	})
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "hyphen") {
+		t.Fatalf("create -- -dash: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := client.createFolder(context.Background(), "docs", workspace); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findFolder(client, "doc"); err == nil || !strings.Contains(err.Error(), `did you mean "docs"`) {
+		t.Fatalf("findFolder typo err = %v, want suggestion for docs", err)
+	}
+	if _, err := findFolder(client, "completely-different"); err == nil || !strings.Contains(err.Error(), "pearl folder list") {
+		t.Fatalf("findFolder missing err = %v, want list hint", err)
+	}
+	stdout, stderr, code = captureUpdateOutput(t, func() int {
+		return runFolderWithPicker([]string{"remove", "--", "docs", "--extra"}, nil)
+	})
+	if code != 0 || !strings.Contains(stdout, "Removed folder docs --extra") {
+		t.Fatalf("remove with -- failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }

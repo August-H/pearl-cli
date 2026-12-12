@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,13 +10,34 @@ import (
 	"github.com/August-H/pearl-cli/internal/store"
 )
 
+func expandWorkspaceHome(path string) (string, error) {
+	if path != "~" && !strings.HasPrefix(path, "~/") && !strings.HasPrefix(path, "~"+string(filepath.Separator)) {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory for %q: %w", path, err)
+	}
+	if path == "~" {
+		return home, nil
+	}
+	return filepath.Join(home, path[2:]), nil
+}
+
 func explicitWorkspace(path string) (string, error) {
-	absolute, err := filepath.Abs(path)
+	expanded, err := expandWorkspaceHome(path)
+	if err != nil {
+		return "", err
+	}
+	absolute, err := filepath.Abs(expanded)
 	if err != nil {
 		return "", err
 	}
 	info, err := os.Stat(absolute)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("workspace %q does not exist", absolute)
+		}
 		return "", err
 	}
 	if !info.IsDir() {

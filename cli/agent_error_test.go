@@ -18,6 +18,46 @@ func TestFormatAgentErrorHumanizesRateLimitJSON(t *testing.T) {
 	if !strings.Contains(message, "Resets "+wantReset) {
 		t.Fatalf("formatAgentError() = %q, want reset time %q", message, wantReset)
 	}
+	if !strings.Contains(message, `Run "pearl usage"`) {
+		t.Fatalf("formatAgentError() = %q, want usage hint", message)
+	}
+}
+
+func TestFormatAgentErrorHandlesUnixSecondsRetryAfterPrefixedJSONAndAuthHints(t *testing.T) {
+	// Unix seconds (10 digits) must not be treated as milliseconds (1970).
+	unixSecondsPayload := `{"error":{"message":"Rate limit exceeded","code":429,"metadata":{"headers":{"x-ratelimit-reset":"1786320000"}}}}`
+	gotSeconds := formatAgentError(unixSecondsPayload)
+	wantReset := time.Unix(1786320000, 0).Local().Format("January 2 3:04pm MST")
+	if !strings.Contains(gotSeconds, "Resets "+wantReset) || strings.Contains(gotSeconds, "1970") {
+		t.Fatalf("unix seconds reset = %q, want %q", gotSeconds, wantReset)
+	}
+
+	// Retry-After in seconds and prefixed JSON payload.
+	prefixedRetry := `HTTP 429: {"error":{"message":"Too many requests","metadata":{"headers":{"Retry-After":"90"}}}}`
+	gotRetry := formatAgentError(prefixedRetry)
+	if strings.Contains(gotRetry, "{") || !strings.Contains(gotRetry, "Retry after 1m 30s.") || !strings.Contains(gotRetry, `Run "pearl usage"`) {
+		t.Fatalf("prefixed Retry-After = %q", gotRetry)
+	}
+
+	// Parenthesized HTTP status prefix without explicit JSON code.
+	parenPrefixed := `OpenRouter (429): {"error":{"message":"Quota exceeded"}}`
+	gotParen := formatAgentError(parenPrefixed)
+	if strings.Contains(gotParen, "{") || !strings.Contains(gotParen, "Quota exceeded") || !strings.Contains(gotParen, `Run "pearl usage"`) {
+		t.Fatalf("parenthesized prefix = %q", gotParen)
+	}
+
+	// Structured 401/403 auth errors get reconnect hint.
+	for _, payload := range []string{
+		`{"error":{"message":"Invalid API key","code":401}}`,
+		`HTTP 403: {"error":{"message":"Access forbidden"}}`,
+	} {
+		gotAuth := formatAgentError(payload)
+		if strings.Contains(gotAuth, "{") ||
+			!strings.Contains(gotAuth, `pearl auth status`) ||
+			!strings.Contains(gotAuth, `pearl auth login`) {
+			t.Fatalf("auth error(%q) = %q", payload, gotAuth)
+		}
+	}
 }
 
 func TestFormatAgentErrorPassesThroughPlainTextAndOtherJSON(t *testing.T) {

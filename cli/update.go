@@ -61,6 +61,9 @@ func runUpdate(args []string) int {
 	force := flags.Bool("force", false, "install even when not newer or built from source")
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), "Usage: pearl update [--check] [--force]")
+		fmt.Fprintln(flags.Output())
+		fmt.Fprintln(flags.Output(), "Options:")
+		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -86,7 +89,10 @@ func reportLatestRelease() int {
 		return printError("Update", err)
 	}
 	current := normalizeVersion(version)
+	fmt.Println("Current version:", version)
 	fmt.Println("Latest release:", release.TagName)
+	fmt.Printf("Release notes: https://github.com/%s/releases/tag/%s\n",
+		updateRepository, url.PathEscape(release.TagName))
 	if !hasComparableVersion(version) {
 		fmt.Println("This is a development build; it has no version to compare against.")
 		return 0
@@ -105,7 +111,7 @@ func reportLatestRelease() int {
 func installLatestRelease(force bool) int {
 	if !force && !hasComparableVersion(version) {
 		fmt.Fprintln(os.Stderr,
-			"This build has no comparable version; Pearl refuses to replace it blindly. Use --force to install anyway.")
+			"This build has no comparable version; Pearl refuses to replace it blindly. Run \"pearl update --check\" to see the latest release, or use --force to install anyway.")
 		return 1
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)

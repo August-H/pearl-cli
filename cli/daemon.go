@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -23,10 +25,74 @@ import (
 
 const serviceLabel = "com.august.pearl"
 
+const daemonUsage = `Usage: pearl daemon <command>
+
+Commands:
+  run        Run the daemon in the foreground
+  start      Start the daemon in the background
+  stop       Stop the running daemon
+  restart    Restart the daemon
+  status     Show daemon and queue status
+  install    Start the daemon automatically at login
+  uninstall  Remove the login service`
+
+var daemonCommandDescriptions = map[string]string{
+	"run":       "Run the daemon in the foreground",
+	"start":     "Start the daemon in the background",
+	"stop":      "Stop the running daemon",
+	"restart":   "Restart the daemon",
+	"status":    "Show daemon and queue status",
+	"install":   "Start the daemon automatically at login",
+	"uninstall": "Remove the login service",
+}
+
+var daemonSubcommands = []string{"run", "start", "stop", "restart", "status", "install", "uninstall"}
+
+func printDaemonSubcommandHelp(subcommand string) {
+	fmt.Printf("Usage: pearl daemon %s\n", subcommand)
+	if description, ok := daemonCommandDescriptions[subcommand]; ok {
+		fmt.Println()
+		fmt.Println("  " + description)
+	}
+}
+
 func runDaemonCommand(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: pearl daemon <run|start|stop|restart|status|install|uninstall>")
+		fmt.Fprintln(os.Stderr, daemonUsage)
 		return 2
+	}
+	if isHelpArg(args[0]) {
+		switch len(args) {
+		case 1:
+			fmt.Println(daemonUsage)
+			return 0
+		case 2:
+			if _, ok := daemonCommandDescriptions[args[1]]; ok {
+				printDaemonSubcommandHelp(args[1])
+				return 0
+			}
+			if suggestion := closestSuggestion(args[1], daemonSubcommands); suggestion != "" {
+				fmt.Fprintf(os.Stderr, "Unknown daemon command %q. Did you mean \"pearl daemon %s\"?\n%s\n",
+					args[1], suggestion, daemonUsage)
+			} else {
+				fmt.Fprintf(os.Stderr, "Unknown daemon command %q.\n%s\n", args[1], daemonUsage)
+			}
+			return 2
+		default:
+			fmt.Fprintf(os.Stderr, "Unexpected argument %q for pearl daemon help\n%s\n", args[2], daemonUsage)
+			return 2
+		}
+	}
+	if _, ok := daemonCommandDescriptions[args[0]]; ok {
+		if len(args) == 2 && isHelpArg(args[1]) {
+			printDaemonSubcommandHelp(args[0])
+			return 0
+		}
+		if len(args) > 1 {
+			fmt.Fprintf(os.Stderr, "Unexpected argument %q for pearl daemon %s\nUsage: pearl daemon %s\n",
+				args[1], args[0], args[0])
+			return 2
+		}
 	}
 	switch args[0] {
 	case "run":
@@ -67,6 +133,11 @@ func runDaemonCommand(args []string) int {
 		}
 		return 0
 	default:
+		if suggestion := closestSuggestion(args[0], daemonSubcommands); suggestion != "" {
+			fmt.Fprintf(os.Stderr, "Invalid command %q. Did you mean \"pearl daemon %s\"?\n",
+				"daemon "+args[0], suggestion)
+			return 2
+		}
 		return printInvalidCommand("daemon " + args[0])
 	}
 }
@@ -76,6 +147,10 @@ func stopDaemon() int {
 	if err != nil {
 		return printError("Daemon", err)
 	}
+	return stopDaemonWithClient(client, 5*time.Second)
+}
+
+func stopDaemonWithClient(client *daemonClient, waitTimeout time.Duration) int {
 	statusContext, statusCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	_, statusErr := client.status(statusContext)
 	statusCancel()
@@ -84,12 +159,15 @@ func stopDaemon() int {
 		return 0
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	err = client.shutdown(ctx)
+	err := client.shutdown(ctx)
 	cancel()
 	if err != nil {
 		return printError("Daemon", err)
 	}
-	fmt.Println("Pearl daemon is stopping")
+	if err := waitForDaemonStop(client, waitTimeout); err != nil {
+		return printError("Daemon", fmt.Errorf("shutdown requested, but %w", err))
+	}
+	fmt.Println("Pearl daemon stopped")
 	return 0
 }
 
@@ -185,7 +263,43 @@ func startDaemon() int {
 		fmt.Println("Pearl daemon started")
 		return 0
 	}
-	return printError("Daemon", fmt.Errorf("did not start; inspect %s", paths.Log))
+	return printError("Daemon", daemonStartFailureError(paths.Log))
+}
+
+func daemonStartFailureError(logPath string) error {
+	if last := lastMeaningfulLogLine(logPath); last != "" {
+		return fmt.Errorf("did not start (%s); inspect %s", last, logPath)
+	}
+	return fmt.Errorf("did not start; inspect %s", logPath)
+}
+
+func lastMeaningfulLogLine(logPath string) string {
+	file, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	const tailBytes int64 = 8192
+	if info, statErr := file.Stat(); statErr == nil && info.Size() > tailBytes {
+		_, _ = file.Seek(-tailBytes, io.SeekEnd)
+	}
+	content, err := io.ReadAll(io.LimitReader(file, tailBytes))
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(content), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		line := strings.TrimSpace(singleLineTableText(lines[index]))
+		if line == "" {
+			continue
+		}
+		runes := []rune(line)
+		if len(runes) > 200 {
+			return string(runes[:197]) + "..."
+		}
+		return line
+	}
+	return ""
 }
 
 func waitForDaemonStart(ctx context.Context, client *daemonClient) error {
@@ -223,44 +337,68 @@ func printDaemonStatus() int {
 	status, err := client.status(ctx)
 	if err != nil {
 		fmt.Println("Pearl daemon is stopped")
+		fmt.Println("Run \"pearl daemon start\" to start it in the background.")
 		return 1
 	}
-	fmt.Println("Pearl daemon is running")
+	var waitingIDs []string
+	var jobsErr error
+	waitingCount := 0
+	if waiting, ok := status["waiting_input_jobs"].(float64); ok && int(waiting) > 0 {
+		waitingCount = int(waiting)
+		jobs, err := client.jobs(ctx)
+		if err != nil {
+			jobsErr = err
+		} else {
+			for _, job := range jobs {
+				if job.Status == store.JobWaitingInput {
+					waitingIDs = append(waitingIDs, job.ID)
+				}
+			}
+		}
+	}
+	writeDaemonStatus(os.Stdout, status, waitingIDs, waitingCount, jobsErr)
+	return 0
+}
+
+func writeDaemonStatus(
+	output io.Writer,
+	status map[string]any,
+	waitingIDs []string,
+	waitingCount int,
+	jobsErr error,
+) {
+	fmt.Fprintln(output, "Pearl daemon is running")
 	if resources, ok := status["resources"].(map[string]any); ok {
 		if limits, ok := resources["limits"].(map[string]any); ok {
 			if concurrency, ok := limits["max_concurrency"].(float64); ok {
-				fmt.Println("Concurrency limit:", int(concurrency))
+				fmt.Fprintln(output, "Concurrency limit:", int(concurrency))
 			}
 		}
 		if usage, ok := resources["usage"].(map[string]any); ok {
 			tokens, _ := usage["tokens"].(float64)
 			cost, _ := usage["cost_usd"].(float64)
-			fmt.Printf("Recorded usage: %.0f tokens, $%.6f\n", tokens, cost)
+			fmt.Fprintln(output, "Recorded usage:", formatRecordedUsage(tokens, cost))
 		}
 		if reason, _ := resources["exhausted"].(string); reason != "" {
-			fmt.Println("Dispatch paused:", reason)
+			fmt.Fprintln(output, "Dispatch paused:", reason)
 		}
 	}
 	if current, _ := status["current_job_id"].(string); current != "" {
-		fmt.Println("Current job:", current)
+		fmt.Fprintln(output, "Current job:", current)
 	}
 	if queued, ok := status["queued_jobs"].(float64); ok {
-		fmt.Println("Queued jobs:", int(queued))
+		fmt.Fprintln(output, "Queued jobs:", int(queued))
 	}
-	waiting, waitingOk := status["waiting_input_jobs"].(float64)
-	if !waitingOk || int(waiting) == 0 {
-		return 0
+	if waitingCount <= 0 {
+		return
 	}
-	jobs, err := client.jobs(ctx)
-	if err != nil {
-		fmt.Println("Jobs waiting for input:", int(waiting))
-		return 0
+	if jobsErr != nil {
+		fmt.Fprintln(output, "Jobs waiting for input:", waitingCount)
+		fmt.Fprintln(output, "Run \"pearl respond <job-id>\" or open \"pearl\" to answer.")
+		return
 	}
-	var waitingIDs []string
-	for _, job := range jobs {
-		if job.Status == store.JobWaitingInput {
-			waitingIDs = append(waitingIDs, job.ID)
-		}
+	if len(waitingIDs) == 0 {
+		return
 	}
 	const displayLimit = 3
 	displayed := waitingIDs
@@ -269,10 +407,64 @@ func printDaemonStatus() int {
 		displayed = waitingIDs[:displayLimit]
 		suffix = fmt.Sprintf(", and %d more", len(waitingIDs)-displayLimit)
 	}
-	fmt.Println(
-		"Waiting for input:", strings.Join(displayed, ", ")+suffix,
-	)
-	return 0
+	fmt.Fprintln(output, "Waiting for input:", strings.Join(displayed, ", ")+suffix)
+	if len(waitingIDs) == 1 {
+		fmt.Fprintf(output, "Run \"pearl respond %s\" or open \"pearl\" to answer.\n", waitingIDs[0])
+	} else {
+		fmt.Fprintln(output, "Run \"pearl respond <job-id>\" or open \"pearl\" to answer.")
+	}
+}
+
+func formatRecordedUsage(tokens, cost float64) string {
+	tokenCount := int64(math.Round(tokens))
+	unit := "tokens"
+	if tokenCount == 1 {
+		unit = "token"
+	}
+	summary := formatCommaInt(tokenCount) + " " + unit
+	if cost > 0 {
+		summary += ", " + formatUSD(cost)
+	}
+	return summary
+}
+
+func formatCommaInt(value int64) string {
+	negative := value < 0
+	raw := strconv.FormatInt(value, 10)
+	if negative {
+		raw = raw[1:]
+	}
+	if len(raw) <= 3 {
+		if negative {
+			return "-" + raw
+		}
+		return raw
+	}
+	var out strings.Builder
+	if negative {
+		out.WriteByte('-')
+	}
+	rem := len(raw) % 3
+	if rem > 0 {
+		out.WriteString(raw[:rem])
+		if len(raw) > rem {
+			out.WriteByte(',')
+		}
+	}
+	for index := rem; index < len(raw); index += 3 {
+		if index > rem {
+			out.WriteByte(',')
+		}
+		out.WriteString(raw[index : index+3])
+	}
+	return out.String()
+}
+
+func formatUSD(cost float64) string {
+	if cost >= 0.01 {
+		return fmt.Sprintf("$%.2f", cost)
+	}
+	return fmt.Sprintf("$%.4f", cost)
 }
 
 func installService() error {

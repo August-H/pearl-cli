@@ -182,7 +182,7 @@ func updatePromptLoop(input io.Reader, output io.Writer, current, latest string,
 			}
 			escapeSequence = ""
 			switch action {
-			case "previous":
+			case "previous", "previous_field":
 				selected = (selected + 2) % 3
 			case "next":
 				selected = (selected + 1) % 3
@@ -192,7 +192,7 @@ func updatePromptLoop(input io.Reader, output io.Writer, current, latest string,
 		switch character {
 		case '\x1b':
 			escapeSequence = "\x1b"
-		case escapeKey, 3, 4:
+		case escapeKey, 3, 4, 'q', 'Q':
 			return updateLater, nil
 		case '\r', '\n':
 			return selected, nil
@@ -222,6 +222,7 @@ func renderUpdatePrompt(current, latest string, selected updateSelection, color 
 		}
 		frame.WriteString(line + "\n")
 	}
-	frame.WriteString("\n  ↑/↓ choose · Enter continue · Esc install later\n")
+	frame.WriteString("\n  ↑/↓ or 1-3 choose · Enter continue · Esc install later (q)\n")
+	frame.WriteString("  Set PEARL_NO_UPDATE_CHECK=1 to disable startup update checks.\n")
 	return frame.String()
 }

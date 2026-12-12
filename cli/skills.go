@@ -2,15 +2,17 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
-	"text/tabwriter"
+	"strings"
 
 	"github.com/August-H/pearl-cli/agent"
+	"golang.org/x/term"
 )
 
-const skillsUsage = "Usage: pearl skills [list | path]"
+const skillsUsage = "Usage: pearl skills [open | list | path]"
 
 // openFolder shows a folder in the system file manager.
 var openFolder = func(path string) error {
@@ -26,9 +28,29 @@ var openFolder = func(path string) error {
 	return command.Start()
 }
 
+func printSkillsHelp() {
+	fmt.Println(skillsUsage)
+	fmt.Println()
+	fmt.Println("Skills are Markdown files of instructions that every job can use.")
+	fmt.Println("Save one as <name>.md or <name>/SKILL.md in the skills folder.")
+	fmt.Println("Front matter with name: and description: lines is optional.")
+	fmt.Println()
+	fmt.Println("  pearl skills        Open the skills folder and list its skills")
+	fmt.Println("  pearl skills open   Open the skills folder and list its skills")
+	fmt.Println("  pearl skills list   List skills without opening the folder")
+	fmt.Println("  pearl skills path   Print the skills folder path")
+}
+
 func runSkills(args []string) int {
+	if len(args) == 2 && isHelpArg(args[1]) {
+		switch args[0] {
+		case "open", "list", "ls", "path":
+			printSkillsHelp()
+			return 0
+		}
+	}
 	if len(args) > 1 {
-		fmt.Fprintln(os.Stderr, skillsUsage)
+		fmt.Fprintf(os.Stderr, "Unexpected argument %q for pearl skills\n%s\n", args[1], skillsUsage)
 		return 2
 	}
 	action := ""
@@ -37,19 +59,16 @@ func runSkills(args []string) int {
 	}
 	switch action {
 	case "-h", "--help", "help":
-		fmt.Println(skillsUsage)
-		fmt.Println()
-		fmt.Println("Skills are Markdown files of instructions that every job can use.")
-		fmt.Println("Save one as <name>.md or <name>/SKILL.md in the skills folder.")
-		fmt.Println("Front matter with name: and description: lines is optional.")
-		fmt.Println()
-		fmt.Println("  pearl skills        Open the skills folder and list its skills")
-		fmt.Println("  pearl skills list   List skills without opening the folder")
-		fmt.Println("  pearl skills path   Print the skills folder path")
+		printSkillsHelp()
 		return 0
 	case "", "open", "list", "ls", "path":
 	default:
-		fmt.Fprintln(os.Stderr, skillsUsage)
+		if suggestion := closestSuggestion(action, []string{"open", "list", "path"}); suggestion != "" {
+			fmt.Fprintf(os.Stderr, "Unknown skills command %q. Did you mean \"pearl skills %s\"?\n%s\n",
+				action, suggestion, skillsUsage)
+		} else {
+			fmt.Fprintf(os.Stderr, "Unknown skills command %q.\n%s\n", action, skillsUsage)
+		}
 		return 2
 	}
 
@@ -76,14 +95,29 @@ func runSkills(args []string) int {
 	}
 	fmt.Println()
 	if len(skills) == 0 {
-		fmt.Println("No skills yet. Jobs use any skill you add here.")
+		fmt.Println("No skills yet. Add <name>.md or <name>/SKILL.md in the skills folder — jobs use any skill you add here.")
 		return 0
 	}
-	writer := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "SKILL\tDESCRIPTION")
-	for _, skill := range skills {
-		fmt.Fprintf(writer, "%s\t%s\n", skill.Name, skill.Description)
-	}
-	_ = writer.Flush()
+	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
+		term.IsTerminal(int(os.Stdout.Fd()))
+	writeSkillsTable(os.Stdout, skills, color)
 	return 0
+}
+
+func writeSkillsTable(output io.Writer, skills []agent.Skill, color bool) {
+	const columnGap = 2
+	names := make([]string, len(skills))
+	descriptions := make([]string, len(skills))
+	nameWidth := len([]rune("SKILL"))
+	for index, skill := range skills {
+		names[index] = singleLineTableText(skill.Name)
+		descriptions[index] = singleLineTableText(skill.Description)
+		nameWidth = max(nameWidth, len([]rune(names[index])))
+	}
+	header := "SKILL" + strings.Repeat(" ", nameWidth-len([]rune("SKILL"))+columnGap) + "DESCRIPTION"
+	fmt.Fprintln(output, dashboardPaint(color, ansiBold+ansiCyan, header))
+	for index := range skills {
+		padding := strings.Repeat(" ", nameWidth-len([]rune(names[index]))+columnGap)
+		fmt.Fprintf(output, "%s%s%s\n", names[index], padding, descriptions[index])
+	}
 }

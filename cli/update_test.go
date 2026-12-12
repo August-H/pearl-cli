@@ -133,6 +133,26 @@ func TestUpdateCommandRejectsUnknownArguments(t *testing.T) {
 	}
 }
 
+func TestUpdateHelpShowsFlagDescriptions(t *testing.T) {
+	stdout, stderr, code := captureUpdateOutput(t, func() int {
+		return Run([]string{"update", "--help"})
+	})
+	if code != 0 || stderr != "" {
+		t.Fatalf("update --help code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	for _, want := range []string{
+		"Usage: pearl update [--check] [--force]",
+		"-check",
+		"report the latest release without installing it",
+		"-force",
+		"install even when not newer or built from source",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("update --help missing %q:\n%s", want, stdout)
+		}
+	}
+}
+
 func TestInstallRefusesUncomparableVersionsWithoutForce(t *testing.T) {
 	previousVersion := version
 	version = "6939fdf-dirty"
@@ -159,6 +179,10 @@ func TestHasComparableVersion(t *testing.T) {
 }
 
 func TestUpdateCheckReportsLatestRelease(t *testing.T) {
+	previousVersion := version
+	version = "0.1.0"
+	defer func() { version = previousVersion }()
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"tag_name":"v9.9.9","assets":[]}`)
 	}))
@@ -168,8 +192,18 @@ func TestUpdateCheckReportsLatestRelease(t *testing.T) {
 	stdout, _, code := captureUpdateOutput(t, func() int {
 		return Run([]string{"update", "--check"})
 	})
-	if code != 0 || !strings.Contains(stdout, "Latest release: v9.9.9") {
+	if code != 0 {
 		t.Fatalf("update --check code=%d stdout=%q", code, stdout)
+	}
+	for _, want := range []string{
+		"Current version: 0.1.0",
+		"Latest release: v9.9.9",
+		"Release notes: https://github.com/August-H/pearl-cli/releases/tag/v9.9.9",
+		`Run "pearl update" to install it.`,
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("update --check missing %q:\n%s", want, stdout)
+		}
 	}
 }
 
