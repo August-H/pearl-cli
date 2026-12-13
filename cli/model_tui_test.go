@@ -156,7 +156,7 @@ func TestModelPickerSearchAcceptsNavigationLettersAndRecoversFromNoMatches(t *te
 	if id, done := state.handleKey('\r'); id != "" || done {
 		t.Fatalf("empty search selected a model: %q, %v", id, done)
 	}
-	if screen := state.screen(80, 10, false); !strings.Contains(screen.Frame, "No models match.") {
+	if screen := state.screen(80, 10, false); !strings.Contains(screen.Frame, `No models match "qwen-modelx". Press Esc or Ctrl-U to clear.`) {
 		t.Fatalf("missing no-match notice:\n%s", screen.Frame)
 	}
 	state.handleKey(127)
@@ -390,6 +390,115 @@ func TestRenderModelScreenShowsPositionAndFilter(t *testing.T) {
 	for _, unwanted := range []string{"anthropic/claude-fable-5.1", "ctx)"} {
 		if strings.Contains(screen.Frame, unwanted) {
 			t.Fatalf("frame should not show %q:\n%s", unwanted, screen.Frame)
+		}
+	}
+}
+
+func TestFilterModelRowsDirectProviderIDsAndMultiWordQueries(t *testing.T) {
+	rows := []modelRow{
+		{kind: modelRowHeader, provider: "anthropic"},
+		{kind: modelRowOption, provider: "anthropic", id: "claude-fable-5-2", name: "Fable 5.2"},
+		{kind: modelRowOption, provider: "anthropic", id: "opus", name: "Opus 5.5"},
+		{kind: modelRowHeader, provider: "openai"},
+		{kind: modelRowOption, provider: "openai", id: "gpt-6.1-sol", name: "GPT-6.1 Sol"},
+		{kind: modelRowOption, provider: "openai", id: "raw-nameless-id"},
+		{kind: modelRowHeader, provider: "google"},
+		{kind: modelRowOption, provider: "google", id: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)"},
+	}
+	for _, test := range []struct {
+		query string
+		want  []string
+	}{
+		{query: "claude-fable-5-2", want: []string{"claude-fable-5-2"}},
+		{query: "claude", want: []string{"claude-fable-5-2"}},
+		{query: "gpt-6.1-sol", want: []string{"gpt-6.1-sol"}},
+		{query: "raw-nameless-id", want: []string{"raw-nameless-id"}},
+		{query: "gemini high", want: []string{"gemini-3.8-flash-high"}},
+		{query: "flash high", want: []string{"gemini-3.8-flash-high"}},
+		{query: "gpt sol", want: []string{"gpt-6.1-sol"}},
+		{query: "claude 5.2", want: []string{"claude-fable-5-2"}},
+		{query: "gemini opus", want: nil},
+	} {
+		filtered := filterModelRows(rows, test.query)
+		indexes := selectableModelIndexes(filtered)
+		var got []string
+		for _, index := range indexes {
+			got = append(got, filtered[index].id)
+		}
+		if strings.Join(got, ",") != strings.Join(test.want, ",") {
+			t.Errorf("filterModelRows(%q) = %v, want %v", test.query, got, test.want)
+		}
+	}
+}
+
+func TestModelPickerShiftTabMovesSelectionUp(t *testing.T) {
+	action, complete := jobViewEscapeAction("\x1b[Z")
+	if !complete || action != "previous_field" {
+		t.Fatalf("Shift-Tab decoded as %q, complete=%v", action, complete)
+	}
+	state := newModelPickerState(testModelRows(""), "", "")
+	if state.selected != 0 {
+		t.Fatalf("initial selected = %d", state.selected)
+	}
+	state.handleKey('\t')
+	if state.selected != 1 {
+		t.Fatalf("Tab selected = %d, want 1", state.selected)
+	}
+	if !state.applyAction(action) || state.selected != 0 {
+		t.Fatalf("Shift-Tab selected = %d, want 0", state.selected)
+	}
+}
+
+func TestModelPickerScrollUpKeepsGroupHeaderVisible(t *testing.T) {
+	rows := []modelRow{
+		{kind: modelRowHeader, provider: "anthropic"},
+		{kind: modelRowOption, provider: "anthropic", id: "claude-1", name: "Claude 1"},
+		{kind: modelRowOption, provider: "anthropic", id: "claude-2", name: "Claude 2"},
+		{kind: modelRowHeader, provider: "openai"},
+		{kind: modelRowOption, provider: "openai", id: "gpt-1", name: "GPT 1"},
+		{kind: modelRowOption, provider: "openai", id: "gpt-2", name: "GPT 2"},
+	}
+	// Height 10 -> header 5, footer 2, body 3.
+	screen := renderModelScreen(rows, 3, 0, "", "", "", 80, 10, false)
+	// Move up from gpt-2 (selected 3) to gpt-1 (selected 2): header "─ OpenAI ─" must show.
+	screen = renderModelScreen(rows, 2, screen.Scroll, "", "", "", 80, 10, false)
+	if !strings.Contains(screen.Frame, "─ OpenAI ─") || !strings.Contains(screen.Frame, "›   GPT 1") {
+		t.Fatalf("OpenAI header missing on upward scroll:\n%s", screen.Frame)
+	}
+	// Move up to claude-2 (selected 1), then claude-1 (selected 0): header "─ Anthropic ─" must show.
+	screen = renderModelScreen(rows, 1, screen.Scroll, "", "", "", 80, 10, false)
+	screen = renderModelScreen(rows, 0, screen.Scroll, "", "", "", 80, 10, false)
+	if screen.Scroll != 0 || !strings.Contains(screen.Frame, "─ Anthropic ─") || !strings.Contains(screen.Frame, "›   Claude 1") {
+		t.Fatalf("Anthropic header missing on upward scroll (scroll=%d):\n%s", screen.Scroll, screen.Frame)
+	}
+	// With bodyHeight == 1, the selected option must still stay visible.
+	tiny := renderModelScreen(rows, 0, 2, "", "", "", 40, 8, false)
+	if !strings.Contains(tiny.Frame, "Claude 1") {
+		t.Fatalf("tiny viewport hid selected option:\n%s", tiny.Frame)
+	}
+}
+
+func TestModelPickerEmptyFilterShowsInlineMessageAndPreservesNotice(t *testing.T) {
+	notice := "Sign in for more models: pearl auth login claude"
+	state := newModelPickerState(testModelRows(""), "", notice)
+	for _, character := range "/zzz" {
+		state.handleKey(character)
+	}
+	screen := state.screen(80, 12, false)
+	if !strings.Contains(screen.Frame, notice) {
+		t.Fatalf("provider notice was overwritten:\n%s", screen.Frame)
+	}
+	if !strings.Contains(screen.Frame, `No models match "zzz". Press Esc or Ctrl-U to clear.`) {
+		t.Fatalf("missing inline empty filter message:\n%s", screen.Frame)
+	}
+	narrow := state.screen(24, 10, false)
+	lines := strings.Split(narrow.Frame, "\n")
+	if len(lines) != 10 {
+		t.Fatalf("narrow frame has %d lines, want 10:\n%s", len(lines), narrow.Frame)
+	}
+	for _, line := range lines {
+		if len([]rune(line)) > 24 {
+			t.Fatalf("line exceeds width 24: %q", line)
 		}
 	}
 }
