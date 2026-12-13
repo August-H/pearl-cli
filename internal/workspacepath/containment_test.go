@@ -62,6 +62,7 @@ func TestDeniedCoversCredentialsAndPearlConfig(t *testing.T) {
 		filepath.Join(home, "bin", "pearl"),
 		filepath.Join(home, "go", "bin", "gopls"),
 		filepath.Join(home, ".cargo", "bin", "cargo"),
+		filepath.Join(home, ".pearl", "tools", "antigravity", "darwin-arm64", "antigravity"),
 	} {
 		if !WriteDenied(path) {
 			t.Errorf("WriteDenied(%q) = false", path)

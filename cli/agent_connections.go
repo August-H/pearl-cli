@@ -89,8 +89,7 @@ func printAntigravityStatus() int {
 func antigravityLogin() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	fmt.Println("Waiting for you to sign in. This expires after 5 minutes.")
-	if err := daemon.AntigravityLogin(ctx, os.Stdout); err != nil {
+	if err := daemon.AntigravityLoginInteractive(ctx, os.Stdin, os.Stdout, openAuthBrowser); err != nil {
 		return printError("Antigravity", err)
 	}
 	forgetModelCatalogs()

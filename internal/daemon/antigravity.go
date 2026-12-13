@@ -40,38 +40,99 @@ const (
 // ErrAntigravitySignIn means the job can't run until the user signs in.
 var ErrAntigravitySignIn = errors.New("Antigravity needs you to sign in; run `pearl auth login antigravity`")
 
-// AntigravityInstall is an ACP server already on this machine, with the agent
-// harness that ships beside it.
+// AntigravityInstall is an installed Antigravity CLI (invoked with `acp`) or a
+// legacy standalone ACP server with its companion harness.
 type AntigravityInstall struct {
 	Server  string
 	Harness string
+	CLI     bool
 }
 
-// FindAntigravity locates an installed Antigravity ACP server. Pearl never
-// downloads it. Antigravity.app doesn't include this program, so the usual place
-// to find it is the copy T3 Code installed for its own Antigravity provider.
+// FindAntigravity locates an installed Antigravity CLI or legacy ACP server.
+// Use EnsureAntigravity to download the official CLI when none is installed.
 func FindAntigravity() (AntigravityInstall, error) {
-	serverName, harnessName := "agy_acp_server.par", "localharness_external"
+	legacyServerName, harnessName := "agy_acp_server.par", "localharness_external"
 	if runtime.GOOS == "windows" {
-		serverName, harnessName = "agy_acp_server.exe", "localharness_external.exe"
+		legacyServerName, harnessName = "agy_acp_server.exe", "localharness_external.exe"
 	}
-	install := func(server string) (AntigravityInstall, error) {
+	legacyInstall := func(server string) (AntigravityInstall, error) {
 		harness := filepath.Join(filepath.Dir(server), harnessName)
-		if _, err := os.Stat(harness); err != nil {
+		if info, err := os.Stat(harness); err != nil || info.IsDir() {
 			return AntigravityInstall{}, fmt.Errorf("Antigravity's %s is missing from %s", harnessName, filepath.Dir(server))
 		}
 		return AntigravityInstall{Server: server, Harness: harness}, nil
 	}
-	if path, ok := findInstalledCLI(antigravityPathEnvironment, serverName); ok {
-		return install(path)
+	if override := strings.TrimSpace(os.Getenv(antigravityPathEnvironment)); override != "" {
+		info, err := os.Stat(override)
+		if err != nil || info.IsDir() {
+			return AntigravityInstall{}, fmt.Errorf("%s points to %q, which does not exist", antigravityPathEnvironment, override)
+		}
+		base := strings.ToLower(filepath.Base(override))
+		if strings.HasPrefix(base, "agy_acp_server") {
+			return legacyInstall(override)
+		}
+		harness := filepath.Join(filepath.Dir(override), harnessName)
+		if harnessInfo, err := os.Stat(harness); err == nil && !harnessInfo.IsDir() {
+			return AntigravityInstall{Server: override, Harness: harness}, nil
+		}
+		return AntigravityInstall{Server: override, CLI: true}, nil
 	}
-	if path, ok := findInstalledCLI(antigravityPathEnvironment, "agy_acp_server"); ok {
-		return install(path)
+	if path := pearlAntigravityServer(); path != "" {
+		return AntigravityInstall{Server: path, CLI: true}, nil
 	}
-	if path := t3AntigravityServer(serverName); path != "" {
-		return install(path)
+	if path, ok := findAntigravityCLI(); ok {
+		return AntigravityInstall{Server: path, CLI: true}, nil
 	}
-	return AntigravityInstall{}, errors.New("Antigravity's ACP server is not installed. Pearl doesn't download it: enable the Antigravity provider in T3 Code, or set " + antigravityPathEnvironment + " to agy_acp_server")
+	if path := t3AntigravityServer(antigravityCLIBinaryName(runtime.GOOS)); path != "" {
+		return AntigravityInstall{Server: path, CLI: true}, nil
+	}
+	if path := t3AntigravityServer(legacyServerName); path != "" {
+		return legacyInstall(path)
+	}
+	if path, ok := findInstalledCLI("", legacyServerName); ok {
+		return legacyInstall(path)
+	}
+	if path, ok := findInstalledCLI("", "agy_acp_server"); ok {
+		return legacyInstall(path)
+	}
+	return AntigravityInstall{}, ErrAntigravityNotInstalled
+}
+
+func findAntigravityCLI() (string, bool) {
+	name := "agy"
+	if runtime.GOOS == "windows" {
+		name = "agy.exe"
+	}
+	if path, err := exec.LookPath(name); err == nil {
+		if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+			return path, true
+		}
+	}
+	var candidates []string
+	if runtime.GOOS == "windows" {
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+			candidates = append(candidates, filepath.Join(localAppData, "agy", "bin", name))
+		}
+	} else {
+		if home, err := os.UserHomeDir(); err == nil {
+			candidates = append(candidates, filepath.Join(home, ".local", "bin", name))
+		}
+		candidates = append(candidates,
+			filepath.Join("/opt/homebrew/bin", name),
+			filepath.Join("/usr/local/bin", name),
+		)
+	}
+	for _, candidate := range candidates {
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+			continue
+		}
+		return candidate, true
+	}
+	return "", false
 }
 
 var t3ReleaseID = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -82,13 +143,7 @@ func t3AntigravityServer(serverName string) string {
 	if err != nil {
 		return ""
 	}
-	platform, arch := runtime.GOOS, runtime.GOARCH
-	if platform == "windows" {
-		platform = "win32"
-	}
-	if arch == "amd64" {
-		arch = "x64"
-	}
+	platform, arch := antigravityPlatformArch()
 	directory := filepath.Join(home, ".t3", "tools", "antigravity-acp", platform+"-"+arch)
 	data, err := os.ReadFile(filepath.Join(directory, "active.json"))
 	if err != nil {
@@ -172,8 +227,20 @@ func antigravityEnvironment(install AntigravityInstall, profile string, browser 
 		"GEMINI_HOME="+profile,
 		"AGY_ACP_FORCE_FILE_STORAGE=1",
 		"PYTHONUNBUFFERED=1",
-		"ANTIGRAVITY_HARNESS_PATH="+install.Harness,
 	)
+	if install.CLI {
+		environment = append(environment, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+		// The Antigravity CLI keeps Google sign-ins in one OS keyring entry
+		// unless it sees SSH_CONNECTION, in which case it stores acp_token.json
+		// in Pearl's isolated profile and works inside the sandbox.
+		sshConnection := strings.TrimSpace(os.Getenv("SSH_CONNECTION"))
+		if sshConnection == "" {
+			sshConnection = "127.0.0.1 0 127.0.0.1 0"
+		}
+		environment = append(environment, "SSH_CONNECTION="+sshConnection)
+	} else if install.Harness != "" {
+		environment = append(environment, "ANTIGRAVITY_HARNESS_PATH="+install.Harness)
+	}
 	if !browser && runtime.GOOS != "windows" {
 		// A background job must never open a browser for the user.
 		environment = append(environment, "BROWSER=true")
@@ -184,6 +251,13 @@ func antigravityEnvironment(install AntigravityInstall, profile string, browser 
 	return append(environment, "TMPDIR="+temporary)
 }
 
+func antigravityArguments(install AntigravityInstall, profile string) []string {
+	if install.CLI {
+		return []string{"acp", "--gemini-dir", profile, "--app-data-dir", "antigravity-acp"}
+	}
+	return antigravityServerArguments()
+}
+
 func antigravityServerArguments() []string {
 	if runtime.GOOS == "linux" {
 		return []string{"--uid="}
@@ -191,11 +265,32 @@ func antigravityServerArguments() []string {
 	return nil
 }
 
-// AntigravityLogin signs in to Antigravity with a Google account. It runs the
-// server outside the sandbox so it can open the browser, and writes the sign-in
-// link to output in case that doesn't work.
+func isAntigravityAuthError(err error) bool {
+	var failure *acpError
+	if !errors.As(err, &failure) {
+		return false
+	}
+	if failure.Code == -32000 || failure.Code == -32800 {
+		return true
+	}
+	return failure.Code == -32603 && strings.HasPrefix(failure.Message, "No browser is available here")
+}
+
+// AntigravityLogin downloads the Antigravity CLI if needed and signs in with a
+// Google account.
 func AntigravityLogin(ctx context.Context, output io.Writer) error {
-	install, err := FindAntigravity()
+	return AntigravityLoginInteractive(ctx, os.Stdin, output, nil)
+}
+
+// AntigravityLoginInteractive downloads the Antigravity CLI if needed and signs
+// in with a Google account. When using the Antigravity CLI, it reads the pasted
+// authorization code or callback URL from input and optionally opens the link
+// in a local browser.
+func AntigravityLoginInteractive(ctx context.Context, input io.Reader, output io.Writer, openBrowser func(string) error) error {
+	if output == nil {
+		output = io.Discard
+	}
+	install, err := EnsureAntigravity(ctx, output)
 	if err != nil {
 		return err
 	}
@@ -205,6 +300,93 @@ func AntigravityLogin(ctx context.Context, output io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, antigravityLoginTimeout)
 	defer cancel()
+	if install.CLI {
+		return antigravityCLILogin(ctx, install, profile, input, output, openBrowser)
+	}
+	return antigravityLegacyLogin(ctx, install, profile, output)
+}
+
+type antigravityLoginWriter struct {
+	output  io.Writer
+	lock    sync.Mutex
+	pending string
+	opened  bool
+	onURL   func(string)
+}
+
+func (w *antigravityLoginWriter) Write(data []byte) (int, error) {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+	n, err := w.output.Write(data)
+	if w.onURL != nil && !w.opened {
+		w.pending += string(data)
+		for {
+			idx := strings.IndexByte(w.pending, '\n')
+			if idx < 0 {
+				break
+			}
+			line := strings.TrimSpace(w.pending[:idx])
+			w.pending = w.pending[idx+1:]
+			if strings.HasPrefix(line, "https://accounts.google.com/") {
+				w.opened = true
+				w.onURL(line)
+				break
+			}
+		}
+		if len(w.pending) > 32<<10 {
+			w.pending = w.pending[len(w.pending)-4096:]
+		}
+	}
+	return n, err
+}
+
+func antigravityCLILogin(
+	ctx context.Context,
+	install AntigravityInstall,
+	profile string,
+	input io.Reader,
+	output io.Writer,
+	openBrowser func(string) error,
+) error {
+	fmt.Fprintln(output, "Waiting for you to sign in. This expires after 5 minutes.")
+	args := append(antigravityArguments(install, profile), "--login")
+	command := exec.CommandContext(ctx, install.Server, args...)
+	command.Dir = filepath.Join(profile, "tmp")
+	remoteSSH := os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_CLIENT") != "" || os.Getenv("SSH_TTY") != ""
+	command.Env = antigravityEnvironment(install, profile, true)
+	command.Stdin = input
+	var onURL func(string)
+	if openBrowser != nil && !remoteSSH {
+		onURL = func(address string) {
+			_ = openBrowser(address)
+		}
+	}
+	writer := &antigravityLoginWriter{output: output, onURL: onURL}
+	command.Stdout = writer
+	command.Stderr = writer
+	command.WaitDelay = 5 * time.Second
+	stop, err := agent.StartProcessGroup(command)
+	if err != nil {
+		return fmt.Errorf("start Antigravity sign-in: %w", err)
+	}
+	defer stop()
+	if err := command.Wait(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errors.New("sign-in timed out after 5 minutes")
+		}
+		if ctx.Err() != nil {
+			return errors.New("sign-in canceled")
+		}
+		return fmt.Errorf("sign in to Antigravity: %w", err)
+	}
+	if !AntigravitySignedIn() {
+		return errors.New("Antigravity finished without saving a sign-in")
+	}
+	return nil
+}
+
+func antigravityLegacyLogin(ctx context.Context, install AntigravityInstall, profile string, output io.Writer) error {
+	fmt.Fprintln(output, "Waiting for you to sign in. This expires after 5 minutes.")
 	command := exec.CommandContext(ctx, install.Server, antigravityServerArguments()...)
 	command.Dir = filepath.Join(profile, "tmp")
 	command.Env = antigravityEnvironment(install, profile, true)
@@ -225,8 +407,11 @@ func AntigravityLogin(ctx context.Context, output io.Writer) error {
 		return err
 	}
 	if err := client.call(ctx, "authenticate", map[string]any{"methodId": antigravityAuthMethod}, nil); err != nil {
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return errors.New("sign-in timed out after 5 minutes")
+		}
+		if ctx.Err() != nil {
+			return errors.New("sign-in canceled")
 		}
 		return fmt.Errorf("sign in to Antigravity: %w", err)
 	}
@@ -279,14 +464,15 @@ func (r AntigravityRunner) Run(
 	// it. It needs the network to reach the model, and its commands inherit that.
 	// It runs them in a pseudo-terminal, so they need to be able to open one.
 	execRoot := job.ExecutionRoot()
+	serverArgs := antigravityArguments(install, profile)
 	program, arguments, err := agent.SandboxedTerminalProcess(
-		execRoot, []string{profile}, true, install.Server, antigravityServerArguments(), execRoot,
+		execRoot, []string{profile}, true, install.Server, serverArgs, execRoot,
 	)
 	if err != nil {
 		if !errors.Is(err, agent.ErrNoSandbox) || !permissions.AllowUnsandboxed {
 			return "", err
 		}
-		program, arguments = install.Server, antigravityServerArguments()
+		program, arguments = install.Server, serverArgs
 	}
 	command := exec.CommandContext(run.ctx, program, arguments...)
 	command.Dir = execRoot
@@ -326,7 +512,7 @@ func (r AntigravityRunner) Run(
 	default:
 	}
 	switch {
-	case signedOut:
+	case signedOut || isAntigravityAuthError(runErr):
 		return "", ErrAntigravitySignIn
 	case run.ctx.Err() != nil:
 		return "", fmt.Errorf("Antigravity stopped: %w", run.ctx.Err())

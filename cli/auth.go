@@ -28,7 +28,8 @@ const authUsage = `Usage:
   pearl auth logout [chatgpt | claude | antigravity]
 
 Each sign-in adds its models to pearl model: GPT from ChatGPT, Claude from your
-installed Claude Code, and Gemini from your installed Antigravity server.
+installed Claude Code, and Gemini from Antigravity (downloaded automatically on
+login if not installed).
 Use pearl auth status <codex|claude|antigravity> to check the local CLI or server
 that Pearl runs. Use the account numbers shown by pearl auth accounts to select
 or refresh a ChatGPT sign-in.

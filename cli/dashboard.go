@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
 	"github.com/August-H/pearl-cli/internal/store"
 	"golang.org/x/term"
@@ -1660,6 +1661,48 @@ func dashboardLoop(
 					continue
 				}
 				fallthrough
+			case "auth":
+				if dashboardNeedsInteractiveTerminal(parsed) {
+					commandInput.set("")
+					selectedSuggestion = 0
+					commandView = dashboardCommandView{}
+					editorOpen = true
+					inputLock.Unlock()
+					renderLock.Lock()
+					fmt.Fprint(output, dashboardKeyboardDisable, jobsListMouseDisable, "\x1b[?2004l\x1b[?25h\x1b[?1049l")
+					restoreErr := term.Restore(int(input.Fd()), terminalState)
+					exitCode := 1
+					var runErr error
+					if restoreErr != nil {
+						runErr = restoreErr
+					} else {
+						exitCode, runErr = executeInteractiveDashboardCommand(sessionContext, parsed, input, output)
+					}
+					_, rawErr := term.MakeRaw(int(input.Fd()))
+					fmt.Fprint(output, "\x1b[?1049h\x1b[?25l\x1b[?2004h", dashboardKeyboardEnable, jobsListMouseDisable)
+					frameRenderer = dashboardFrameRenderer{}
+					renderLock.Unlock()
+					inputLock.Lock()
+					editorOpen = false
+					mouseEnabled = false
+					switch {
+					case runErr != nil:
+						notice = errorNotice(runErr.Error())
+					case exitCode == 0:
+						notice = infoNotice("Sign-in complete.")
+						subscriptions.refresh()
+					default:
+						notice = errorNotice("Sign-in did not complete.")
+					}
+					if rawErr != nil {
+						inputLock.Unlock()
+						return false, rawErr
+					}
+					inputLock.Unlock()
+					draw(true)
+					continue
+				}
+				fallthrough
 			default:
 				inputLock.Unlock()
 				startCommand(parsed)
@@ -1920,6 +1963,45 @@ func dashboardApplyJobDetailsAction(
 	view.scroll = min(
 		max(0, view.scroll), max(0, view.totalLines-view.bodyHeight),
 	)
+}
+
+func dashboardNeedsInteractiveTerminal(arguments []string) bool {
+	if len(arguments) != 3 || !strings.EqualFold(arguments[0], "auth") || !strings.EqualFold(arguments[1], "login") {
+		return false
+	}
+	target := arguments[2]
+	if strings.HasPrefix(target, "-") {
+		return false
+	}
+	provider, ok := normalizeProviderName(target)
+	return ok && (provider == agent.ProviderAntigravity || provider == agent.ProviderClaude)
+}
+
+func executeInteractiveDashboardCommand(
+	ctx context.Context,
+	arguments []string,
+	input io.Reader,
+	output io.Writer,
+) (int, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return 1, fmt.Errorf("could not locate the Pearl executable: %w", err)
+	}
+	command := exec.CommandContext(ctx, executable, arguments...)
+	command.Env = dashboardCommandEnvironment()
+	command.Stdin = input
+	command.Stdout = output
+	command.Stderr = os.Stderr
+	if err := command.Run(); err != nil {
+		if ctx.Err() != nil {
+			return 130, nil
+		}
+		if exitError, ok := err.(*exec.ExitError); ok {
+			return exitError.ExitCode(), nil
+		}
+		return 1, fmt.Errorf("could not run command: %w", err)
+	}
+	return 0, nil
 }
 
 func executeDashboardCommand(

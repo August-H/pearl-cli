@@ -40,6 +40,7 @@ type fakeCLISpec struct {
 	// acp (antigravity)
 	ACPAuthMethods      bool              `json:"acp_auth_methods,omitempty"`
 	ACPLoginLink        string            `json:"acp_login_link,omitempty"`
+	ACPAuthError        string            `json:"acp_auth_error,omitempty"`
 	ACPSessionNewResult json.RawMessage   `json:"acp_session_new_result,omitempty"`
 	ACPSessionNewStderr string            `json:"acp_session_new_stderr,omitempty"`
 	ACPSessionNewSleep  int               `json:"acp_session_new_sleep,omitempty"`
@@ -260,9 +261,31 @@ func runFakeCodexAppServer(spec fakeCLISpec) {
 
 func runFakeACP(binaryPath string, spec fakeCLISpec) {
 	if spec.RecordPrefix != "" {
+		_ = os.WriteFile(spec.RecordPrefix+".args", []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0o600)
 		_ = os.WriteFile(spec.RecordPrefix+".env", []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o600)
 		if cwd, err := os.Getwd(); err == nil {
 			_ = os.WriteFile(spec.RecordPrefix+".cwd", []byte(cwd+"\n"), 0o600)
+		}
+	}
+	for _, arg := range os.Args[1:] {
+		if arg == "--login" {
+			fmt.Fprintln(os.Stdout, "Open this link in a browser to log in with Google:")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "  "+spec.ACPLoginLink)
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Then paste the authorization code, or the full URL of the page you land on, and press Enter:")
+			scanner := bufio.NewScanner(os.Stdin)
+			if !scanner.Scan() || strings.TrimSpace(scanner.Text()) == "" {
+				fmt.Fprintln(os.Stderr, "login cancelled: no authorization code was entered")
+				os.Exit(1)
+			}
+			profile := os.Getenv("GEMINI_HOME")
+			if profile != "" {
+				_ = os.MkdirAll(filepath.Join(profile, "antigravity-acp"), 0o700)
+				_ = os.WriteFile(filepath.Join(profile, "antigravity-acp", antigravityTokenFile), []byte("{}"), 0o600)
+				_ = os.WriteFile(filepath.Join(profile, "code.txt"), []byte(strings.TrimSpace(scanner.Text())), 0o600)
+			}
+			os.Exit(0)
 		}
 	}
 	scanner := bufio.NewScanner(os.Stdin)
@@ -289,6 +312,11 @@ func runFakeACP(binaryPath string, spec fakeCLISpec) {
 				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}`+"\n", id)
 			}
 		case "authenticate":
+			if spec.ACPAuthError != "" {
+				encoded, _ := json.Marshal(spec.ACPAuthError)
+				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":%s}}`+"\n", id, encoded)
+				continue
+			}
 			if spec.ACPLoginLink != "" {
 				fmt.Fprintln(os.Stderr, spec.ACPLoginLink)
 				time.Sleep(200 * time.Millisecond)
