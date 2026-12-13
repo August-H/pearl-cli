@@ -2,12 +2,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/August-H/pearl-cli/agent"
@@ -52,127 +54,64 @@ var openAuthBrowser = func(address string) error {
 }
 
 func runAuth(args []string) int {
-	if len(args) == 0 || len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+	if len(args) == 0 || isAuthHelpArg(args[0]) {
+		if len(args) > 2 {
+			return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", args[2]))
+		}
 		fmt.Println(authUsage)
 		return 0
 	}
-	if len(args) == 2 && (args[0] == "login" || args[0] == "logout") {
-		switch args[1] {
-		case "claude":
-			return claudeAuthCommand(args[0])
-		case "antigravity":
-			if args[0] == "login" {
-				return antigravityLogin()
-			}
-			return antigravityLogout()
+	for _, arg := range args[1:] {
+		if arg == "-h" || arg == "--help" {
+			fmt.Println(authUsage)
+			return 0
 		}
 	}
-	if len(args) == 2 && args[0] == "status" {
-		switch args[1] {
-		case "codex":
-			return printCodexStatus()
-		case "claude":
-			return printClaudeStatus()
-		case "antigravity":
-			return printAntigravityStatus()
-		}
-	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
-	ctx, timeout := context.WithTimeout(ctx, 5*time.Minute)
-	defer timeout()
-	client := newChatGPTClient()
-	switch args[0] {
+
+	subcommand := strings.ToLower(strings.TrimSpace(args[0]))
+	switch subcommand {
 	case "login":
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, authUsage)
-			return 2
-		}
-		noBrowser, newAccount, accountID := false, false, ""
-		refreshByNumber := args[1] != "chatgpt"
-		if refreshByNumber {
-			if _, err := strconv.Atoi(args[1]); err != nil {
-				fmt.Fprintln(os.Stderr, authUsage)
-				return 2
-			}
-			accountID = args[1]
-		}
-		for i := 2; i < len(args); i++ {
-			switch args[i] {
-			case "--no-browser":
-				noBrowser = true
-			case "--new-account":
-				if refreshByNumber {
-					fmt.Fprintln(os.Stderr, authUsage)
-					return 2
-				}
-				newAccount = true
-			case "--account":
-				if refreshByNumber || i+1 >= len(args) {
-					fmt.Fprintln(os.Stderr, authUsage)
-					return 2
-				}
-				i++
-				accountID = args[i]
-			default:
-				fmt.Fprintln(os.Stderr, authUsage)
-				return 2
-			}
-		}
-		if newAccount && accountID != "" {
-			fmt.Fprintln(os.Stderr, "Use either --new-account or --account")
-			return 2
-		}
-		if !newAccount && accountID == "" {
-			accounts, err := client.Accounts(ctx)
-			if err != nil {
-				return printError("ChatGPT", err)
-			}
-			for _, a := range accounts {
-				if a.Active {
-					accountID = a.ClientID
-				}
-			}
-		} else if accountID != "" {
-			var err error
-			accountID, err = resolveAuthAccount(ctx, client, accountID)
-			if err != nil {
-				return printError("ChatGPT", err)
-			}
-		}
-		fmt.Println("Continue with ChatGPT. Allow Pearl to use your ChatGPT plan in the browser.")
-		fmt.Println("Your plan's usage limits apply. Manage usage:", chatgpt.UsageURL)
-		err := client.Login(ctx, accountID, func(address string) error {
-			fmt.Println("Open this URL to sign in:\n" + address)
-			if !noBrowser {
-				if err := openAuthBrowser(address); err != nil {
-					fmt.Println("Could not open a browser. Open the URL above manually.")
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return printError("ChatGPT", err)
-		}
-		forgetModelCatalogs()
-		if err := activateChatGPT(ctx, client); err != nil {
-			return printError("ChatGPT linked; provider setup", err)
-		}
-		fmt.Println("ChatGPT connected. Pearl now uses your ChatGPT plan.")
-		return printAuthStatus(ctx, client, false)
+		return runAuthLogin(args[1:])
 	case "status":
-		if len(args) == 1 || (len(args) == 2 && args[1] == "chatgpt") {
-			return printAuthStatus(ctx, client, false)
+		if len(args) > 2 {
+			return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", args[2]))
 		}
+		if len(args) == 2 {
+			target := strings.ToLower(strings.TrimSpace(args[1]))
+			if target == "codex" {
+				return printCodexStatus()
+			}
+			provider, ok := normalizeProviderName(target)
+			if !ok {
+				return printUnknownProviderError(args[1], []string{"chatgpt", "codex", "claude", "antigravity", "gemini"})
+			}
+			switch provider {
+			case agent.ProviderClaude:
+				return printClaudeStatus()
+			case agent.ProviderAntigravity:
+				return printAntigravityStatus()
+			}
+		}
+		ctx, cancel := authCommandContext()
+		defer cancel()
+		return printAuthStatus(ctx, newChatGPTClient(), false)
 	case "accounts":
 		if len(args) != 1 {
-			break
+			return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", args[1]))
 		}
-		return printAuthStatus(ctx, client, true)
+		ctx, cancel := authCommandContext()
+		defer cancel()
+		return printAuthStatus(ctx, newChatGPTClient(), true)
 	case "use":
-		if len(args) != 2 {
-			break
+		if len(args) < 2 {
+			return printAuthUsageError("Missing account selector. Use an account number or ID from `pearl auth accounts`.")
 		}
+		if len(args) > 2 {
+			return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", args[2]))
+		}
+		ctx, cancel := authCommandContext()
+		defer cancel()
+		client := newChatGPTClient()
 		accountID, err := resolveAuthAccount(ctx, client, args[1])
 		if err != nil {
 			return printError("ChatGPT", err)
@@ -186,24 +125,192 @@ func runAuth(args []string) int {
 		}
 		return printAuthStatus(ctx, client, false)
 	case "logout":
-		if len(args) != 1 && !(len(args) == 2 && args[1] == "chatgpt") {
-			break
+		if len(args) > 2 {
+			return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", args[2]))
 		}
-		if err := client.Logout(ctx); err != nil {
+		if len(args) == 2 {
+			provider, ok := normalizeProviderName(args[1])
+			if !ok {
+				return printUnknownProviderError(args[1], []string{"chatgpt", "claude", "antigravity", "gemini"})
+			}
+			switch provider {
+			case agent.ProviderClaude:
+				return claudeAuthCommand("logout")
+			case agent.ProviderAntigravity:
+				return antigravityLogout()
+			}
+		}
+		ctx, cancel := authCommandContext()
+		defer cancel()
+		if err := newChatGPTClient().Logout(ctx); err != nil {
 			return printError("ChatGPT", err)
 		}
 		forgetModelCatalogs()
 		fmt.Println("Signed out of the selected ChatGPT account. Run `pearl auth login chatgpt` to reconnect.")
 		return 0
+	default:
+		suggestion := suggestClosestOption(args[0], []string{"login", "logout", "status", "accounts", "use", "help"})
+		if suggestion != "" {
+			return printAuthUsageError(fmt.Sprintf("Unknown auth command %q. Did you mean %q?", args[0], suggestion))
+		}
+		return printAuthUsageError(fmt.Sprintf("Unknown auth command %q.", args[0]))
 	}
-	fmt.Fprintln(os.Stderr, authUsage)
-	return 2
+}
+
+func authCommandContext() (context.Context, context.CancelFunc) {
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, timeout := context.WithTimeout(sigCtx, 5*time.Minute)
+	return ctx, func() {
+		timeout()
+		stop()
+	}
+}
+
+func runAuthLogin(args []string) int {
+	if len(args) == 0 {
+		return printAuthUsageError("Missing provider. Specify chatgpt, claude, antigravity (or gemini), or an account number.")
+	}
+	var (
+		target        string
+		isNumber      bool
+		noBrowser     bool
+		newAccount    bool
+		flagAccountID string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--no-browser":
+			noBrowser = true
+		case arg == "--new-account":
+			newAccount = true
+		case arg == "--account":
+			if i+1 >= len(args) {
+				return printAuthUsageError("Flag --account requires an account number or ID.")
+			}
+			i++
+			flagAccountID = args[i]
+		case strings.HasPrefix(arg, "--account="):
+			val := strings.TrimPrefix(arg, "--account=")
+			if val == "" {
+				return printAuthUsageError("Flag --account requires an account number or ID.")
+			}
+			flagAccountID = val
+		default:
+			if _, err := strconv.Atoi(arg); err == nil {
+				if target != "" {
+					return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", arg))
+				}
+				target = arg
+				isNumber = true
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				return printAuthUsageError(fmt.Sprintf("Unknown flag %q.", arg))
+			}
+			if target != "" {
+				return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", arg))
+			}
+			target = arg
+		}
+	}
+	if target == "" {
+		return printAuthUsageError("Missing provider. Specify chatgpt, claude, antigravity (or gemini), or an account number.")
+	}
+
+	provider := agent.ProviderChatGPT
+	if !isNumber {
+		normalized, ok := normalizeProviderName(target)
+		if !ok {
+			if strings.EqualFold(strings.TrimSpace(target), "codex") {
+				return printAuthUsageError(`Unknown provider "codex". Did you mean "chatgpt"? (For the Codex CLI itself, run "codex login".)`)
+			}
+			return printUnknownProviderError(target, []string{"chatgpt", "claude", "antigravity", "gemini"})
+		}
+		provider = normalized
+	}
+
+	if provider == agent.ProviderClaude || provider == agent.ProviderAntigravity {
+		switch {
+		case noBrowser:
+			return printAuthUsageError("Flag --no-browser is only supported for ChatGPT login.")
+		case newAccount:
+			return printAuthUsageError("Flag --new-account is only supported for ChatGPT login.")
+		case flagAccountID != "":
+			return printAuthUsageError("Flag --account is only supported for ChatGPT login.")
+		}
+		if provider == agent.ProviderClaude {
+			return claudeAuthCommand("login")
+		}
+		return antigravityLogin()
+	}
+
+	accountID := ""
+	if isNumber {
+		if newAccount {
+			return printAuthUsageError("Cannot use --new-account with an account number; use `pearl auth login chatgpt --new-account`.")
+		}
+		if flagAccountID != "" {
+			return printAuthUsageError("Cannot use --account with an account number; use `pearl auth login <number>` or `pearl auth login chatgpt --account <id>`.")
+		}
+		accountID = target
+	} else {
+		if newAccount && flagAccountID != "" {
+			fmt.Fprintln(os.Stderr, "Use either --new-account or --account")
+			return 2
+		}
+		accountID = flagAccountID
+	}
+
+	ctx, cancel := authCommandContext()
+	defer cancel()
+	client := newChatGPTClient()
+	if !newAccount && accountID == "" {
+		accounts, err := client.Accounts(ctx)
+		if err != nil {
+			return printError("ChatGPT", err)
+		}
+		for _, a := range accounts {
+			if a.Active {
+				accountID = a.ClientID
+			}
+		}
+	} else if accountID != "" {
+		var err error
+		accountID, err = resolveAuthAccount(ctx, client, accountID)
+		if err != nil {
+			return printError("ChatGPT", err)
+		}
+	}
+	fmt.Println("Continue with ChatGPT. Allow Pearl to use your ChatGPT plan in the browser.")
+	fmt.Println("Your plan's usage limits apply. Manage usage:", chatgpt.UsageURL)
+	err := client.Login(ctx, accountID, func(address string) error {
+		fmt.Println("Open this URL to sign in:\n" + address)
+		if !noBrowser {
+			if err := openAuthBrowser(address); err != nil {
+				fmt.Println("Could not open a browser. Open the URL above manually.")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return printError("ChatGPT", err)
+	}
+	forgetModelCatalogs()
+	if err := activateChatGPT(ctx, client); err != nil {
+		return printError("ChatGPT linked; provider setup", err)
+	}
+	fmt.Println("ChatGPT connected. Pearl now uses your ChatGPT plan.")
+	return printAuthStatus(ctx, client, false)
 }
 
 func activateChatGPT(ctx context.Context, client *chatgpt.Client) error {
 	models, err := client.Models(ctx)
 	if err != nil {
 		return err
+	}
+	if len(models) == 0 {
+		return errors.New("this ChatGPT account has no available models; check your plan eligibility or sign in with another account via `pearl auth login chatgpt --new-account`")
 	}
 	settings, _ := agent.LoadAgentSettings()
 	chosen := models[0].ID
@@ -220,8 +327,11 @@ func activateChatGPT(ctx context.Context, client *chatgpt.Client) error {
 }
 
 func printAuthStatus(ctx context.Context, client *chatgpt.Client, all bool) int {
+	clearStatus := showUsageTTYStatus(os.Stderr, "Checking accounts...")
+	defer clearStatus()
 	accounts, err := client.Accounts(ctx)
 	if err != nil {
+		clearStatus()
 		return printError("ChatGPT", err)
 	}
 	found := false
@@ -247,6 +357,7 @@ func printAuthStatus(ctx context.Context, client *chatgpt.Client, all bool) int 
 				status = "could not check"
 			}
 		}
+		clearStatus()
 		fmt.Printf("%s %d  %s  %s\n", marker, index+1, dashboardText(account.Email), status)
 		switch {
 		case !account.Connected || chatgpt.SignInRequired(checkErr):
@@ -257,17 +368,29 @@ func printAuthStatus(ctx context.Context, client *chatgpt.Client, all bool) int 
 			fmt.Println("  ChatGPT plan usage is enabled.")
 		}
 	}
+	claudeSignedIn := checkClaudeSignIn(ctx)
+	clearStatus()
 	if !found {
-		fmt.Println("ChatGPT is not connected. Run `pearl auth login chatgpt`.")
+		if len(accounts) > 0 {
+			label := "accounts"
+			if len(accounts) == 1 {
+				label = "account"
+			}
+			fmt.Printf("No active ChatGPT account (%d saved %s). Run `pearl auth accounts` to list or `pearl auth use <number>` to select one.\n", len(accounts), label)
+		} else {
+			fmt.Println("ChatGPT is not connected. Run `pearl auth login chatgpt`.")
+		}
 	}
-	fmt.Println("Claude Code:", connectionStatus(checkClaudeSignIn(ctx), "claude"))
+	fmt.Println("Claude Code:", connectionStatus(claudeSignedIn, "claude"))
 	fmt.Println("Antigravity:", connectionStatus(daemon.AntigravitySignedIn(), "antigravity"))
 	settings, _ := agent.LoadAgentSettings()
 	fmt.Println("Billing:", billingLabel(daemon.BillingFor(agent.AgentProvider(settings))))
 	if model := agent.AgentModel(settings); model != "" {
 		fmt.Println("Model:", modelLabel(model))
 	}
-	fmt.Println("Manage usage:", chatgpt.UsageURL)
+	if found {
+		fmt.Println("Manage usage:", chatgpt.UsageURL)
+	}
 	return 0
 }
 
@@ -291,4 +414,88 @@ func connectionStatus(signedIn bool, login string) string {
 		return "signed in"
 	}
 	return "not signed in. Run `pearl auth login " + login + "`."
+}
+
+func isAuthHelpArg(arg string) bool {
+	return arg == "--help" || arg == "-h" || arg == "help"
+}
+
+func normalizeProviderName(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case agent.ProviderChatGPT, "openai":
+		return agent.ProviderChatGPT, true
+	case agent.ProviderClaude, "anthropic":
+		return agent.ProviderClaude, true
+	case agent.ProviderAntigravity, "gemini":
+		return agent.ProviderAntigravity, true
+	default:
+		return "", false
+	}
+}
+
+func printAuthUsageError(message string) int {
+	fmt.Fprintf(os.Stderr, "%s Run \"pearl auth --help\" for usage.\n", message)
+	return 2
+}
+
+func printUnknownProviderError(raw string, candidates []string) int {
+	if suggestion := suggestClosestOption(raw, candidates); suggestion != "" {
+		return printAuthUsageError(fmt.Sprintf("Unknown provider %q. Did you mean %q?", raw, suggestion))
+	}
+	return printAuthUsageError(fmt.Sprintf("Unknown provider %q. Supported providers: %s.", raw, strings.Join(candidates, ", ")))
+}
+
+// suggestClosestOption returns the nearest candidate within edit distance 2
+// (using Damerau-Levenshtein distance so adjacent transpositions count as 1 edit).
+func suggestClosestOption(input string, candidates []string) string {
+	needle := strings.ToLower(strings.TrimSpace(input))
+	if needle == "" {
+		return ""
+	}
+	best := ""
+	bestDistance := 3
+	for _, candidate := range candidates {
+		distance := authEditDistance(needle, strings.ToLower(candidate))
+		if distance < bestDistance {
+			bestDistance = distance
+			best = candidate
+		}
+	}
+	if best != "" && len([]rune(needle)) <= 2 && bestDistance > 1 {
+		return ""
+	}
+	return best
+}
+
+func authEditDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	la, lb := len(ra), len(rb)
+	if la == 0 {
+		return lb
+	}
+	if lb == 0 {
+		return la
+	}
+	dp := make([][]int, la+1)
+	for i := range dp {
+		dp[i] = make([]int, lb+1)
+		dp[i][0] = i
+	}
+	for j := 0; j <= lb; j++ {
+		dp[0][j] = j
+	}
+	for i := 1; i <= la; i++ {
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			val := min(dp[i-1][j]+1, min(dp[i][j-1]+1, dp[i-1][j-1]+cost))
+			if i > 1 && j > 1 && ra[i-1] == rb[j-2] && ra[i-2] == rb[j-1] {
+				val = min(val, dp[i-2][j-2]+1)
+			}
+			dp[i][j] = val
+		}
+	}
+	return dp[la][lb]
 }

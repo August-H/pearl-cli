@@ -270,3 +270,174 @@ func TestAuthUnifiedToolStatusAndLogout(t *testing.T) {
 		t.Fatalf("auth logout chatgpt: code=%d output=%q", code, output)
 	}
 }
+
+func TestAuthProviderAliasesAndFlexibleFlags(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+
+	// Gemini alias for Antigravity status and logout (case-insensitive).
+	agDir := t.TempDir()
+	agServer := filepath.Join(agDir, "agy_acp_server")
+	harnessName := "localharness_external"
+	if runtime.GOOS == "windows" {
+		harnessName += ".exe"
+	}
+	agHarness := filepath.Join(agDir, harnessName)
+	for _, p := range []string{agServer, agHarness} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PEARL_ANTIGRAVITY_PATH", agServer)
+	t.Setenv("PEARL_ANTIGRAVITY_HOME", t.TempDir())
+
+	output, code := captureTestStdout(t, func() int { return Run([]string{"auth", "status", "Gemini"}) })
+	if code != 1 || !strings.Contains(output, "Antigravity server: "+agServer) {
+		t.Fatalf("auth status Gemini: code=%d output=%q", code, output)
+	}
+	output, code = captureTestStdout(t, func() int { return Run([]string{"auth", "logout", "gemini"}) })
+	if code != 0 || !strings.Contains(output, "Signed out of Antigravity") {
+		t.Fatalf("auth logout gemini: code=%d output=%q", code, output)
+	}
+
+	// Anthropic alias for Claude status.
+	claudeBin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\necho '1.0.0'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PEARL_CLAUDE_PATH", claudeBin)
+	originalCheck := checkClaudeSignIn
+	checkClaudeSignIn = func(context.Context) bool { return true }
+	t.Cleanup(func() { checkClaudeSignIn = originalCheck })
+	output, code = captureTestStdout(t, func() int { return Run([]string{"auth", "status", "Anthropic"}) })
+	if code != 0 || !strings.Contains(output, "Claude Code: "+claudeBin) {
+		t.Fatalf("auth status Anthropic: code=%d output=%q", code, output)
+	}
+
+	// OpenAI alias for ChatGPT logout and flexible --account flag ordering on login.
+	output, code = captureTestStdout(t, func() int { return Run([]string{"auth", "logout", "openai"}) })
+	if code != 0 || !strings.Contains(output, "Signed out of the selected ChatGPT account") {
+		t.Fatalf("auth logout openai: code=%d output=%q", code, output)
+	}
+
+	writeAuthTestAccounts(t)
+	previous := openAuthBrowser
+	opened := 0
+	openAuthBrowser = func(address string) error {
+		opened++
+		parsed, err := url.Parse(address)
+		if err != nil || parsed.Query().Get("client_id") != "oaiapp_third" {
+			t.Errorf("login did not select account 3: %s", address)
+		}
+		callback, _ := url.Parse(parsed.Query().Get("redirect_uri"))
+		callback.RawQuery = url.Values{"state": {parsed.Query().Get("state")}, "error": {"access_denied"}}.Encode()
+		response, err := http.Get(callback.String())
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	t.Cleanup(func() { openAuthBrowser = previous })
+
+	for _, args := range [][]string{
+		{"login", "--account", "3", "chatgpt"},
+		{"login", "--account=3", "openai"},
+	} {
+		before := opened
+		if code := runAuth(args); code != 1 || opened != before+1 {
+			t.Fatalf("login %v: code=%d opened=%d", args, code, opened-before)
+		}
+	}
+}
+
+func TestAuthActionableErrorsAndSuggestions(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	cases := []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"stauts"}, []string{`Unknown auth command "stauts"`, `Did you mean "status"?`, `pearl auth --help`}},
+		{[]string{"logn"}, []string{`Unknown auth command "logn"`, `Did you mean "login"?`}},
+		{[]string{"login"}, []string{"Missing provider", "pearl auth --help"}},
+		{[]string{"login", "chatgtp"}, []string{`Unknown provider "chatgtp"`, `Did you mean "chatgpt"?`}},
+		{[]string{"login", "codex"}, []string{`Unknown provider "codex"`, `Did you mean "chatgpt"?`, "codex login"}},
+		{[]string{"login", "claude", "--no-browser"}, []string{"--no-browser is only supported for ChatGPT login"}},
+		{[]string{"login", "gemini", "--account", "1"}, []string{"--account is only supported for ChatGPT login"}},
+		{[]string{"login", "chatgpt", "--bogus"}, []string{`Unknown flag "--bogus"`}},
+		{[]string{"login", "chatgpt", "--account"}, []string{"Flag --account requires"}},
+		{[]string{"status", "claud"}, []string{`Unknown provider "claud"`, `Did you mean "claude"?`}},
+		{[]string{"use"}, []string{"Missing account selector"}},
+		{[]string{"accounts", "extra"}, []string{`Unexpected argument "extra"`}},
+		{[]string{"logout", "gemni"}, []string{`Unknown provider "gemni"`, `Did you mean "gemini"?`}},
+	}
+	for _, tc := range cases {
+		stderr, code := captureTestStderr(t, func() int { return runAuth(tc.args) })
+		if code != 2 {
+			t.Errorf("runAuth(%v) exit=%d, want 2 (stderr=%q)", tc.args, code, stderr)
+		}
+		if strings.Contains(stderr, "Continue with ChatGPT") {
+			t.Errorf("runAuth(%v) dumped full usage instead of concise error: %q", tc.args, stderr)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("runAuth(%v) stderr=%q missing %q", tc.args, stderr, want)
+			}
+		}
+	}
+
+	output, code := captureTestStdout(t, func() int { return runAuth([]string{"login", "--help"}) })
+	if code != 0 || !strings.Contains(output, "Continue with ChatGPT") {
+		t.Fatalf("auth login --help: code=%d output=%q", code, output)
+	}
+}
+
+func TestActivateChatGPTHandlesEmptyModelList(t *testing.T) {
+	writeAuthTestAccounts(t)
+	mockModelCatalogueTransport(t, func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"models":[]}`))}, nil
+	})
+	err := activateChatGPT(context.Background(), newChatGPTClient())
+	if err == nil || !strings.Contains(err.Error(), "no available models") {
+		t.Fatalf("activateChatGPT(empty) err=%v, want actionable error", err)
+	}
+}
+
+func TestAuthStatusOmitsChatGPTURLWhenDisconnectedAndMentionsSavedAccounts(t *testing.T) {
+	stubAccounts(t)
+	original := checkClaudeSignIn
+	checkClaudeSignIn = func(context.Context) bool { return false }
+	t.Cleanup(func() { checkClaudeSignIn = original })
+
+	// No ChatGPT accounts at all: omit Manage usage URL.
+	output, code := captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
+	if code != 0 || !strings.Contains(output, "ChatGPT is not connected") {
+		t.Fatalf("disconnected status: code=%d output=%q", code, output)
+	}
+	if strings.Contains(output, "Manage usage:") {
+		t.Fatalf("disconnected status should omit ChatGPT Manage usage URL:\n%s", output)
+	}
+
+	// Saved ChatGPT accounts exist, none active: guide user to auth accounts / use.
+	writeChatGPTAccounts(t, `{"active_client_id":"","accounts":[{"client_id":"a","email":"a@example.com"},{"client_id":"b","email":"b@example.com"}]}`)
+	output, code = captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
+	if code != 0 || !strings.Contains(output, "No active ChatGPT account (2 saved accounts)") ||
+		!strings.Contains(output, "pearl auth accounts") || !strings.Contains(output, "pearl auth use <number>") {
+		t.Fatalf("saved-inactive status: code=%d output=%q", code, output)
+	}
+	if strings.Contains(output, "Manage usage:") {
+		t.Fatalf("inactive status should omit ChatGPT Manage usage URL:\n%s", output)
+	}
+
+	// Single saved account uses singular phrasing.
+	writeChatGPTAccounts(t, `{"active_client_id":"","accounts":[{"client_id":"a","email":"a@example.com"}]}`)
+	output, code = captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
+	if code != 0 || !strings.Contains(output, "(1 saved account)") {
+		t.Fatalf("single saved-inactive status: code=%d output=%q", code, output)
+	}
+
+	// When an account is active, Manage usage URL is shown.
+	writeChatGPTAccounts(t, `{"active_client_id":"a","accounts":[{"client_id":"a","email":"a@example.com"}]}`)
+	output, code = captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
+	if code != 0 || !strings.Contains(output, "Manage usage: "+chatgpt.UsageURL) {
+		t.Fatalf("active status should show Manage usage URL:\n%s", output)
+	}
+}

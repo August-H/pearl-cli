@@ -266,3 +266,112 @@ func TestDashboardStartChecksForMissingOrOldNames(t *testing.T) {
 		t.Errorf("old list: started %d", *started)
 	}
 }
+
+func TestUsageSupportsProviderAliasesAndTypoSuggestions(t *testing.T) {
+	asked := stubUsageReaders(t)
+	writeModelTestSettings(t, `{"provider":"claude","claude_model":"opus"}`)
+	for _, tc := range []struct {
+		arg   string
+		want  string
+		title string
+	}{
+		{"openai", "codex", "ChatGPT subscription (Plan)"},
+		{"Codex", "codex", "ChatGPT subscription (Plan)"},
+		{"Anthropic", "claude", "Claude subscription (Plan)"},
+		{"gemini", "antigravity", "Gemini subscription (Plan)"},
+	} {
+		*asked = nil
+		output, code := captureTestStdout(t, func() int { return runUsage([]string{tc.arg}) })
+		if code != 0 || len(*asked) != 1 || (*asked)[0] != tc.want || !strings.HasPrefix(output, tc.title) {
+			t.Errorf("usage %q: code=%d asked=%v output=%q", tc.arg, code, *asked, output)
+		}
+	}
+
+	stderr, code := captureTestStderr(t, func() int { return runUsage([]string{"claud"}) })
+	if code != 2 || !strings.Contains(stderr, `Did you mean "claude"?`) || !strings.Contains(stderr, usageCommandHelp) {
+		t.Fatalf("usage typo: code=%d stderr=%q", code, stderr)
+	}
+	stderr, code = captureTestStderr(t, func() int { return runUsage([]string{"bogus"}) })
+	if code != 2 || !strings.Contains(stderr, `Unknown provider "bogus"`) || strings.Contains(stderr, "Did you mean") {
+		t.Fatalf("usage bogus: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestUsageOnboardingHintWhenNoModelSelected(t *testing.T) {
+	stubUsageReaders(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	stderr, code := captureTestStderr(t, func() int { return runUsage(nil) })
+	if code != 1 || !strings.Contains(stderr, "No model is selected yet") ||
+		!strings.Contains(stderr, "pearl auth login") || !strings.Contains(stderr, "pearl model") {
+		t.Fatalf("missing settings usage: code=%d stderr=%q", code, stderr)
+	}
+
+	writeModelTestSettings(t, `{}`)
+	stderr, code = captureTestStderr(t, func() int { return runUsage(nil) })
+	if code != 1 || !strings.Contains(stderr, "No model is selected yet") {
+		t.Fatalf("empty settings usage: code=%d stderr=%q", code, stderr)
+	}
+
+	writeModelTestSettings(t, `{"provider":"openrouter"}`)
+	stderr, code = captureTestStderr(t, func() int { return runUsage(nil) })
+	if code != 1 || !strings.Contains(stderr, "No model is selected yet") {
+		t.Fatalf("legacy provider usage: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestUsageColorSeverityAndTransientStatus(t *testing.T) {
+	for _, tc := range []struct {
+		pct  float64
+		want string
+	}{
+		{0, ansiGreen},
+		{69.9, ansiGreen},
+		{70, ansiYellow},
+		{89.9, ansiYellow},
+		{90, ansiRed},
+		{100, ansiRed},
+	} {
+		if got := usageBarColor(tc.pct); got != tc.want {
+			t.Errorf("usageBarColor(%v) = %q, want %q", tc.pct, got, tc.want)
+		}
+	}
+
+	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	usage := daemon.Usage{Plan: "pro", Windows: []daemon.UsageWindow{
+		{Label: "Low", UsedPercent: 30, ResetsAt: now.Add(30 * time.Minute)},
+		{Label: "Mid", UsedPercent: 75, ResetsAt: now.Add(2 * time.Hour)},
+		{Label: "High", UsedPercent: 95, ResetsAt: now.Add(25 * time.Hour)},
+	}}
+	var colored strings.Builder
+	printUsageWithColor(&colored, "claude", usage, now, true)
+	out := colored.String()
+	for _, want := range []string{
+		ansiBold + "Claude subscription (Pro)" + ansiReset,
+		ansiGreen + usageBar(30) + ansiReset,
+		ansiYellow + usageBar(75) + ansiReset,
+		ansiYellow + " 75% used" + ansiReset,
+		ansiRed + usageBar(95) + ansiReset,
+		ansiRed + " 95% used" + ansiReset,
+		ansiDim + "resets in 30m" + ansiReset,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("colored usage missing %q:\n%q", want, out)
+		}
+	}
+
+	var plain strings.Builder
+	printUsageWithColor(&plain, "claude", usage, now, false)
+	if strings.Contains(plain.String(), "\x1b") {
+		t.Fatalf("plain usage contained ANSI codes: %q", plain.String())
+	}
+
+	var statusBuf strings.Builder
+	clear := startUsageTransientStatus(&statusBuf, "Checking usage...")
+	clear()
+	clear() // idempotent
+	if got, want := statusBuf.String(), "Checking usage...\r\x1b[2K"; got != want {
+		t.Fatalf("transient status = %q, want %q", got, want)
+	}
+}
