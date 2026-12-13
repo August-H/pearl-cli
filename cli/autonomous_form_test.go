@@ -214,16 +214,16 @@ func TestAutonomousFormGoalKeepsPastesAndLines(t *testing.T) {
 	form.addText("first\nsecond")
 	form.addText("\n")
 	typeInto(form, "third")
-	if form.goal != "first\nsecond\nthird" {
-		t.Fatalf("goal = %q", form.goal)
+	if form.goal.text != "first\nsecond\nthird" {
+		t.Fatalf("goal = %q", form.goal.text)
 	}
 	form.handleKey(127)
-	if !strings.HasSuffix(form.goal, "thir") {
-		t.Fatalf("goal = %q", form.goal)
+	if !strings.HasSuffix(form.goal.text, "thir") {
+		t.Fatalf("goal = %q", form.goal.text)
 	}
 	form.handleKey(21)
-	if form.goal != "" {
-		t.Fatalf("Ctrl+U left %q", form.goal)
+	if form.goal.text != "" {
+		t.Fatalf("Ctrl+U left %q", form.goal.text)
 	}
 }
 
@@ -279,8 +279,8 @@ func TestAutonomousFormRepositoryStartsHereAndTakesATypedPath(t *testing.T) {
 	here := currentWorkspace()
 	form := newAutonomousForm("goal", here)
 	form.setModels([]store.AutonomousModel{{Provider: "claude", ID: "opus"}}, 0, "", nil)
-	if !strings.Contains(form.render(100, 30, false), "Repository") || form.repository != displayJobDirectory(here) {
-		t.Fatalf("repository = %q", form.repository)
+	if !strings.Contains(form.render(100, 30, false), "Repository") || form.repository.text != displayJobDirectory(here) {
+		t.Fatalf("repository = %q", form.repository.text)
 	}
 	config, err := form.config()
 	if err != nil || config.WorkspaceRoot != here {
@@ -300,7 +300,7 @@ func TestAutonomousFormRepositoryStartsHereAndTakesATypedPath(t *testing.T) {
 	if _, err := form.config(); err == nil || form.focus != autonomousFieldRepository {
 		t.Fatalf("a missing folder was accepted: err = %v, focus = %d", err, form.focus)
 	}
-	form.repository = ""
+	form.repository.set("")
 	if _, err := form.config(); err == nil {
 		t.Fatal("an empty repository was accepted")
 	}
@@ -313,8 +313,8 @@ func TestAutonomousFormRepositoryUnderstandsHome(t *testing.T) {
 	}
 	form := newAutonomousForm("goal", home)
 	form.setModels([]store.AutonomousModel{{Provider: "claude", ID: "opus"}}, 0, "", nil)
-	if form.repository != "~" {
-		t.Fatalf("repository = %q", form.repository)
+	if form.repository.text != "~" {
+		t.Fatalf("repository = %q", form.repository.text)
 	}
 	config, err := form.config()
 	if err != nil || config.WorkspaceRoot != resolveWorkspacePath(home) {
@@ -324,7 +324,7 @@ func TestAutonomousFormRepositoryUnderstandsHome(t *testing.T) {
 
 func TestAutonomousFormBrowsesForTheRepository(t *testing.T) {
 	form := testAutonomousForm()
-	form.goal = "goal"
+	form.goal.set("goal")
 	form.focus = autonomousFieldRepository
 	if result := form.handleKey(6); result != autonomousFormBrowse {
 		t.Fatalf("Ctrl+F = %v", result)
@@ -339,8 +339,8 @@ func TestAutonomousFormBrowsesForTheRepository(t *testing.T) {
 		t.Fatalf("workspace = %q, err = %v", config.WorkspaceRoot, err)
 	}
 	form.finishBrowse("", errDirectoryPickerCancelled)
-	if form.notice != "" || resolveWorkspacePath(expandHome(form.repository)) != resolveWorkspacePath(chosen) {
-		t.Fatalf("cancelling changed it: %q, notice %q", form.repository, form.notice)
+	if form.notice != "" || resolveWorkspacePath(expandHome(form.repository.text)) != resolveWorkspacePath(chosen) {
+		t.Fatalf("cancelling changed it: %q, notice %q", form.repository.text, form.notice)
 	}
 	form.finishBrowse("", errors.New("no picker here"))
 	if !strings.Contains(form.notice, "Type the path instead") {
@@ -355,7 +355,7 @@ func TestAutonomousFormBrowsesForTheRepository(t *testing.T) {
 
 func TestAutonomousFormShowsTheEndOfALongPath(t *testing.T) {
 	form := testAutonomousForm()
-	form.repository = "/very/long/" + strings.Repeat("nested/", 20) + "the-repo"
+	form.repository.set("/very/long/" + strings.Repeat("nested/", 20) + "the-repo")
 	output := form.render(60, 30, false)
 	if !strings.Contains(output, "the-repo") {
 		t.Fatalf("the folder name was cut off:\n%s", output)
@@ -365,11 +365,180 @@ func TestAutonomousFormShowsTheEndOfALongPath(t *testing.T) {
 func TestAutonomousFormBackslashEnterAddsALineToTheGoal(t *testing.T) {
 	form := testAutonomousForm()
 	typeInto(form, "first\\\rsecond")
-	if form.goal != "first\nsecond" || form.focus != autonomousFieldGoal {
-		t.Fatalf("goal=%q focus=%d", form.goal, form.focus)
+	if form.goal.text != "first\nsecond" || form.focus != autonomousFieldGoal {
+		t.Fatalf("goal=%q focus=%d", form.goal.text, form.focus)
 	}
 	form.handleKey('\r')
 	if form.focus != autonomousFieldRepository {
 		t.Fatalf("plain Enter didn't move on: focus=%d", form.focus)
+	}
+}
+
+func TestAutonomousFormCursorEditingInGoalAndRepository(t *testing.T) {
+	form := testAutonomousForm()
+	typeInto(form, "helo world")
+	form.applyAction("home")
+	form.applyAction("expand")
+	form.applyAction("expand")
+	form.applyAction("expand")
+	form.handleKey('l')
+	if form.goal.text != "hello world" {
+		t.Fatalf("mid-string insert in goal = %q", form.goal.text)
+	}
+	form.applyAction("end")
+	form.handleKey(23) // Ctrl+W deletes "world"
+	if form.goal.text != "hello " {
+		t.Fatalf("Ctrl+W goal = %q", form.goal.text)
+	}
+	form.applyAction("home")
+	form.applyAction("delete")
+	if form.goal.text != "ello " {
+		t.Fatalf("Delete in goal = %q", form.goal.text)
+	}
+
+	// Multiline Goal Up/Down moves within lines before changing focus.
+	form.goal.set("line one\nline two")
+	form.render(80, 30, false)
+	if !form.applyAction("previous") || form.focus != autonomousFieldGoal {
+		t.Fatalf("Up from line 2 left Goal: focus=%d", form.focus)
+	}
+	typeInto(form, "!")
+	if !strings.HasPrefix(form.goal.text, "line one!\n") {
+		t.Fatalf("cursor did not move to line 1: %q", form.goal.text)
+	}
+	// Up from line 1 leaves Goal.
+	form.applyAction("previous")
+	if form.focus != autonomousFieldStart {
+		t.Fatalf("Up from line 1 focus = %d, want Start", form.focus)
+	}
+
+	// Repository cursor editing and panning.
+	form.focus = autonomousFieldRepository
+	form.repository.set("/work/repo")
+	form.applyAction("home")
+	form.applyAction("expand")
+	typeInto(form, "my-")
+	if form.repository.text != "/my-work/repo" {
+		t.Fatalf("repository insert = %q", form.repository.text)
+	}
+	form.applyAction("end")
+	form.applyAction("collapse")
+	form.applyAction("delete")
+	if form.repository.text != "/my-work/rep" {
+		t.Fatalf("repository delete = %q", form.repository.text)
+	}
+	form.repository.set("/very/long/" + strings.Repeat("nested/", 15) + "tail")
+	form.applyAction("home")
+	frame := form.render(50, 30, false)
+	if !strings.Contains(frame, "/very/long/") || !strings.Contains(frame, "█") {
+		t.Fatalf("focused repository did not pan to cursor at start:\n%s", frame)
+	}
+}
+
+func TestAutonomousFormEmptyUnfocusedGoalDoesNotShiftLayout(t *testing.T) {
+	form := testAutonomousForm()
+	focused := form.render(80, 30, false)
+	form.focus = autonomousFieldRepository
+	unfocused := form.render(80, 30, false)
+
+	boxLine := func(output string) int {
+		for index, line := range strings.Split(output, "\n") {
+			if strings.HasPrefix(line, "╰") {
+				return index
+			}
+		}
+		return -1
+	}
+	if boxLine(focused) != boxLine(unfocused) {
+		t.Fatalf("empty Goal shifted box bottom from %d to %d:\nfocused:\n%s\nunfocused:\n%s",
+			boxLine(focused), boxLine(unfocused), focused, unfocused)
+	}
+	if !strings.Contains(unfocused, "What should the team get done?") {
+		t.Fatalf("missing placeholder in unfocused Goal:\n%s", unfocused)
+	}
+}
+
+func TestAutonomousFormModelPickerTokenSearchCursorAndEscRevert(t *testing.T) {
+	form := testAutonomousForm()
+	form.focus = autonomousFieldOrchestrator
+	form.handleKey('\r')
+	typeInto(form, "opus 5")
+	output := form.render(80, 30, false)
+	if !strings.Contains(output, "Search: opus 5█") {
+		t.Fatalf("picker search cursor missing:\n%s", output)
+	}
+	if !strings.Contains(output, "Opus 5.5 · Anthropic") || strings.Contains(output, "Haiku") {
+		t.Fatalf("token search with space failed:\n%s", output)
+	}
+	form.handleKey('\r')
+	if form.models[form.orchestrator].ID != "opus" {
+		t.Fatalf("orchestrator = %+v", form.models[form.orchestrator])
+	}
+
+	// Multi-select Esc reverts edits; Enter keeps edits.
+	form.focus = autonomousFieldSubagents
+	form.handleKey('\r')
+	form.applyAction("next")
+	form.handleKey(' ') // uncheck Opus while allModels was true
+	if form.allModels {
+		t.Fatal("expected unchecking Opus to leave allModels")
+	}
+	form.handleKey(escapeKey) // cancel picker
+	if form.picker != nil || !form.allModels || len(form.allowed) != 0 {
+		t.Fatalf("Esc did not revert multi-select edits: picker=%v all=%v allowed=%v", form.picker, form.allModels, form.allowed)
+	}
+
+	// Confirming with Enter keeps edits, then cancelling a second edit reverts to the confirmed state.
+	form.openPicker(true)
+	form.applyAction("next")
+	form.handleKey(' ') // uncheck Opus
+	form.handleKey('\r')
+	if form.allModels || form.allowed["claude/opus"] || !form.allowed["claude/haiku"] {
+		t.Fatalf("Enter did not keep edits: all=%v allowed=%v", form.allModels, form.allowed)
+	}
+	form.openPicker(true)
+	form.handleKey(' ') // toggle All models off -> clears allowed
+	form.handleKey(escapeKey)
+	if form.allModels || form.allowed["claude/opus"] || !form.allowed["claude/haiku"] {
+		t.Fatalf("Esc did not restore prior whitelist: all=%v allowed=%v", form.allModels, form.allowed)
+	}
+}
+
+func TestAutonomousFormModelLoadingNoticeAndRetry(t *testing.T) {
+	form := newAutonomousForm("goal", testRepository)
+	form.focus = autonomousFieldOrchestrator
+	form.handleKey('\r')
+	if !strings.Contains(form.notice, "still loading") {
+		t.Fatalf("Enter while loading notice = %q", form.notice)
+	}
+	form.setModels(nil, 0, "", errors.New("network timeout"))
+
+	// Without canReloadModels (dashboard overlay), retry hint/action stay hidden.
+	form.handleKey('\r')
+	if strings.Contains(form.notice, "Press r to retry") {
+		t.Fatalf("dashboard form advertised unsupported retry: %q", form.notice)
+	}
+	if strings.Contains(form.render(80, 30, false), "r retry models") {
+		t.Fatalf("dashboard form showed retry hint:\n%s", form.render(80, 30, false))
+	}
+	if result := form.handleKey('r'); result != autonomousFormEditing {
+		t.Fatalf("r without canReloadModels = %v, want autonomousFormEditing", result)
+	}
+
+	// With canReloadModels (standalone runAutonomousForm), retry hint and action work.
+	form.canReloadModels = true
+	form.handleKey('\r')
+	if !strings.Contains(form.notice, "Press r to retry") {
+		t.Fatalf("Enter after error notice = %q", form.notice)
+	}
+	if !strings.Contains(form.render(80, 30, false), "r retry models") {
+		t.Fatalf("retry hint missing:\n%s", form.render(80, 30, false))
+	}
+	if result := form.handleKey('r'); result != autonomousFormReloadModels {
+		t.Fatalf("r on failed load = %v, want autonomousFormReloadModels", result)
+	}
+	form.startModelReload()
+	if form.loaded || form.loadErr != nil || !strings.Contains(form.notice, "Reloading") {
+		t.Fatalf("startModelReload left loaded=%v err=%v notice=%q", form.loaded, form.loadErr, form.notice)
 	}
 }
