@@ -51,6 +51,42 @@ type dashboardCommandSuggestion struct {
 	description string
 }
 
+type dashboardNoticeLevel int
+
+const (
+	noticeError dashboardNoticeLevel = iota
+	noticeSuccess
+	noticeInfo
+)
+
+type dashboardNotice struct {
+	text  string
+	level dashboardNoticeLevel
+}
+
+func errorNotice(text string) dashboardNotice {
+	return dashboardNotice{text: text, level: noticeError}
+}
+
+func successNotice(text string) dashboardNotice {
+	return dashboardNotice{text: text, level: noticeSuccess}
+}
+
+func infoNotice(text string) dashboardNotice {
+	return dashboardNotice{text: text, level: noticeInfo}
+}
+
+func dashboardNoticeColor(level dashboardNoticeLevel) string {
+	switch level {
+	case noticeSuccess:
+		return ansiGreen
+	case noticeInfo:
+		return ansiCyan
+	default:
+		return ansiRed
+	}
+}
+
 type dashboardCommandView struct {
 	inputCursor   *int
 	mouseScroll   bool
@@ -63,6 +99,8 @@ type dashboardCommandView struct {
 	harness       string
 	provider      string
 	workspace     string
+	folders       []store.Folder
+	noticeLevel   dashboardNoticeLevel
 	subscriptions []subscriptionWarning
 }
 
@@ -142,8 +180,9 @@ func dashboardApplyComposerAction(
 	history *dashboardHistory,
 	bodyScroll *dashboardBodyScroll,
 	selectedSuggestion *int,
-	notice *string,
+	notice *dashboardNotice,
 	suggestionJobs []store.Job,
+	suggestionFolders ...store.Folder,
 ) {
 	switch {
 	case (action == "previous" || action == "next") && history.browsing:
@@ -161,12 +200,12 @@ func dashboardApplyComposerAction(
 	case input.move(action, width):
 		history.reset()
 		if action == "delete" || action == "delete_word_backward" {
-			*notice = ""
+			*notice = dashboardNotice{}
 			*selectedSuggestion = 0
 		}
 	case bodyScroll.apply(action):
 	case (action == "previous" || action == "next") &&
-		(input.text == "" || len(dashboardCommandSuggestionsWithJobs(input.text, suggestionJobs)) == 0):
+		(input.text == "" || len(dashboardCommandSuggestionsWithContext(input.text, suggestionJobs, suggestionFolders)) == 0):
 		if action == "previous" {
 			if recalled, ok := history.previousFrom(input.text); ok {
 				input.set(recalled)
@@ -178,8 +217,8 @@ func dashboardApplyComposerAction(
 		if action == "previous" {
 			direction = -1
 		}
-		*selectedSuggestion = dashboardMoveSuggestionWithJobs(
-			input.text, *selectedSuggestion, direction, suggestionJobs,
+		*selectedSuggestion = dashboardMoveSuggestionWithContext(
+			input.text, *selectedSuggestion, direction, suggestionJobs, suggestionFolders,
 		)
 	}
 }
@@ -189,9 +228,9 @@ func dashboardHandleEscape(
 	history *dashboardHistory,
 	commandView *dashboardCommandView,
 	selectedSuggestion *int,
-	notice *string,
+	notice *dashboardNotice,
 ) {
-	*notice = ""
+	*notice = dashboardNotice{}
 	if draft, ok := history.cancel(); ok {
 		input.set(draft)
 		*selectedSuggestion = 0
@@ -207,52 +246,57 @@ func dashboardHandleEscape(
 	}
 }
 
-func dashboardValidateCommand(text string, running bool) (parsed []string, notice string, clearInput, accepted bool) {
+func dashboardValidateCommand(text string, running bool) (parsed []string, notice dashboardNotice, clearInput, accepted bool) {
 	if running {
-		return nil, "Wait for the running command or press Ctrl-C to cancel it.", false, false
+		return nil, errorNotice("Wait for the running command or press Ctrl-C to cancel it."), false, false
 	}
 	parsed, parseErr := parseDashboardCommand(text)
 	if parseErr != nil {
-		return nil, parseErr.Error(), false, false
+		return nil, errorNotice(parseErr.Error()), false, false
 	}
 	if len(parsed) == 0 {
-		return nil, "", false, false
+		return nil, dashboardNotice{}, false, false
 	}
+	parsed = stripDashboardSlashPrefix(parsed)
 	parsed = stripDashboardPearlPrefix(parsed)
 	if len(parsed) == 0 {
-		return nil, "The dashboard is already open.", true, false
+		return nil, infoNotice("The dashboard is already open."), true, false
 	}
 	switch parsed[0] {
 	case "exit", "quit":
-		return parsed, "", false, true
+		return parsed, dashboardNotice{}, false, true
+	case "clear":
+		if len(parsed) != 1 {
+			return nil, errorNotice("Usage: clear"), false, false
+		}
 	case "dashboard":
-		return nil, "The dashboard is already open.", true, false
+		return nil, infoNotice("The dashboard is already open."), true, false
 	case "respond":
 		if len(parsed) != 2 {
-			return nil, "Usage: respond <job-id>", false, false
+			return nil, errorNotice("Usage: respond <job-id>"), false, false
 		}
 	case "autonomous":
 		if _, commandErr := parseDashboardAutonomousCommand(parsed[1:]); commandErr != nil {
-			return nil, commandErr.Error(), false, false
+			return nil, errorNotice(commandErr.Error()), false, false
 		}
 	case "archive":
 		if _, rest := parseShowAllFlag(parsed[1:]); len(rest) != 0 {
-			return nil, "Usage: archive [--all]", false, false
+			return nil, errorNotice("Usage: archive [--all]"), false, false
 		}
 	case "jobs":
 		valid := len(parsed) == 1 ||
 			(len(parsed) == 2 && (parsed[1] == "--all" || parsed[1] == "-a")) ||
 			(len(parsed) == 3 && parsed[1] == "view")
 		if !valid {
-			return nil, dashboardInvalidCommandNotice(strings.Join(parsed, " ")), false, false
+			return nil, errorNotice(dashboardInvalidCommandNotice(strings.Join(parsed, " "))), false, false
 		}
 	case "model":
 	default:
 		if _, known := dashboardCommandDescriptions[parsed[0]]; !known {
-			return nil, dashboardInvalidCommandNotice(strings.Join(parsed, " ")), false, false
+			return nil, errorNotice(dashboardInvalidCommandNotice(strings.Join(parsed, " "))), false, false
 		}
 	}
-	return parsed, "", false, true
+	return parsed, dashboardNotice{}, false, true
 }
 
 type dashboardJobsView struct {
@@ -307,7 +351,9 @@ var dashboardCommandOptions = []dashboardCommandSuggestion{
 	{usage: "model --list", completion: "model --list", description: "List available models"},
 	{usage: "jobs", completion: "jobs", description: "List the job board"},
 	{usage: "jobs view <job-id>", completion: "jobs view ", description: "Show job details and transcript"},
+	{usage: "jobs --all", completion: "jobs --all", description: "List jobs across all workspaces"},
 	{usage: "archive", completion: "archive", description: "List archived jobs"},
+	{usage: "archive --all", completion: "archive --all", description: "List archived jobs across all workspaces"},
 	{usage: "autonomous", completion: "autonomous", description: "Start an autonomous session"},
 	{usage: "autonomous --latest", completion: "autonomous --latest", description: "Open the latest autonomous session"},
 	{usage: "autonomous --resume <session-id>", completion: "autonomous --resume ", description: "Open an autonomous session"},
@@ -349,6 +395,7 @@ var dashboardCommandOptions = []dashboardCommandSuggestion{
 	{usage: "auth logout", completion: "auth logout", description: "Sign out of ChatGPT"},
 	{usage: "auth logout claude", completion: "auth logout claude", description: "Sign out of Claude Code"},
 	{usage: "auth logout antigravity", completion: "auth logout antigravity", description: "Remove Pearl's Antigravity sign-in"},
+	{usage: "clear", completion: "clear", description: "Clear command output"},
 	{usage: "help", completion: "help", description: "Show command help"},
 	{usage: "exit", completion: "exit", description: "Close the dashboard"},
 }
@@ -372,6 +419,7 @@ var dashboardCommandDescriptions = map[string]string{
 	"cancel":     "Cancel a job",
 	"retry":      "Retry a finished job",
 	"daemon":     "Manage the background process",
+	"clear":      "Clear command output",
 	"help":       "Show command help",
 	"exit":       "Close the dashboard",
 }
@@ -442,7 +490,7 @@ func dashboardLoop(
 	commandInput := composerBuffer{}
 	mouseScroll := false
 	editorOpen := false
-	notice := ""
+	notice := dashboardNotice{}
 	var subscriptionWarnings []subscriptionWarning
 	selectedSuggestion := 0
 	var history dashboardHistory
@@ -474,6 +522,11 @@ func dashboardLoop(
 		return append([]store.Job(nil), jobs...), loadErr
 	}
 	var folders []store.Folder
+	loadFolders := func() []store.Folder {
+		jobsLock.RLock()
+		defer jobsLock.RUnlock()
+		return append([]store.Folder(nil), folders...)
+	}
 	findFolder := func(name string) (store.Folder, bool) {
 		jobsLock.RLock()
 		defer jobsLock.RUnlock()
@@ -684,6 +737,7 @@ func dashboardLoop(
 			fmt.Fprint(output, frameRenderer.render(screen.Frame, width, height))
 			return
 		}
+		visibleFolders := loadFolders()
 		visibleCommand := commandInput.text
 		visibleCursor := commandInput.cursor
 		visibleNotice := notice
@@ -696,10 +750,12 @@ func dashboardLoop(
 		visibleCommandView.provider = currentBillingProvider
 		visibleCommandView.harness = currentHarness
 		visibleCommandView.workspace = dashboardWorkspace
+		visibleCommandView.folders = visibleFolders
+		visibleCommandView.noticeLevel = visibleNotice.level
 		visibleCommandView.subscriptions = subscriptionWarnings
 		inputLock.Unlock()
 		body, composer := renderDashboardParts(
-			boardJobs, time.Now(), width, color, visibleLoadErr, visibleCommand, visibleNotice,
+			boardJobs, time.Now(), width, color, visibleLoadErr, visibleCommand, visibleNotice.text,
 			visibleSuggestion, visibleCommandView,
 		)
 		inputLock.Lock()
@@ -822,18 +878,18 @@ func dashboardLoop(
 					if responseView != nil {
 						responseView.notice = pasteErr.Error()
 					} else {
-						notice = pasteErr.Error()
+						notice = errorNotice(pasteErr.Error())
 					}
 				} else if responseView != nil {
 					responseView.addText(pasted)
 				} else if autonomousFormView != nil {
 					autonomousFormView.addText(pasted)
 				} else if len(commandInput.text)+len(pasted) > dashboardDraftLimit {
-					notice = "Draft exceeds 1 MB; paste was not added."
+					notice = errorNotice("Draft exceeds 1 MB; paste was not added.")
 				} else {
 					commandInput.insert(pasted)
 					history.reset()
-					notice = ""
+					notice = dashboardNotice{}
 					selectedSuggestion = 0
 				}
 				inputLock.Unlock()
@@ -859,6 +915,7 @@ func dashboardLoop(
 			inputLock.Unlock()
 			suggestionJobs, _ := loadJobs(false)
 			suggestionJobs = filterJobsForWorkspace(suggestionJobs, dashboardWorkspace)
+			suggestionFolders := loadFolders()
 			listEntries := entriesSnapshot(snapshotArchived, snapshotShowAll, snapshotFolder)
 			inputLock.Lock()
 			switch {
@@ -891,7 +948,7 @@ func dashboardLoop(
 			default:
 				dashboardApplyComposerAction(
 					action, max(1, readWidth()-7),
-					&commandInput, &history, &bodyScroll, &selectedSuggestion, &notice, suggestionJobs,
+					&commandInput, &history, &bodyScroll, &selectedSuggestion, &notice, suggestionJobs, suggestionFolders...,
 				)
 			}
 			inputLock.Unlock()
@@ -960,6 +1017,7 @@ func dashboardLoop(
 		inputLock.Unlock()
 		suggestionJobs, _ := loadJobs(false)
 		suggestionJobs = filterJobsForWorkspace(suggestionJobs, dashboardWorkspace)
+		suggestionFolders := loadFolders()
 		navigationEntries := entriesSnapshot(snapshotArchived, snapshotShowAll, snapshotFolder)
 		inputLock.Lock()
 		if responseView != nil {
@@ -967,7 +1025,7 @@ func dashboardLoop(
 			submit, canceled := editor.handleKey(character)
 			if canceled {
 				responseView = nil
-				notice = "Response canceled."
+				notice = infoNotice("Response canceled.")
 			}
 			inputLock.Unlock()
 			if submit {
@@ -979,7 +1037,7 @@ func dashboardLoop(
 					editor.notice = dashboardText(err.Error())
 				} else {
 					responseView = nil
-					notice = "Response sent to " + editor.job.ID + "."
+					notice = successNotice("Response sent to " + editor.job.ID + ".")
 				}
 				inputLock.Unlock()
 				if err == nil {
@@ -1044,7 +1102,7 @@ func dashboardLoop(
 		if modelView != nil {
 			chosen, done := modelView.handleKey(character)
 			if done && chosen == "" {
-				notice = "Model unchanged: " + displayCurrentModel(modelView.currentID)
+				notice = infoNotice("Model unchanged: " + displayCurrentModel(modelView.currentID))
 				modelView = nil
 			}
 			var choices []modelRow
@@ -1062,7 +1120,7 @@ func dashboardLoop(
 					modelView = nil
 					currentModel = chosen
 					currentBillingProvider, currentHarness = provider, harness
-					notice = "Model: " + modelLabel(chosen)
+					notice = successNotice("Model: " + modelLabel(chosen))
 				}
 				inputLock.Unlock()
 			}
@@ -1179,7 +1237,7 @@ func dashboardLoop(
 			}
 			preload := func(command string) {
 				commandInput.set(command)
-				selectedSuggestion, notice = 0, ""
+				selectedSuggestion, notice = 0, dashboardNotice{}
 				jobsView.open, jobsView.folder = false, ""
 			}
 			switch character {
@@ -1298,7 +1356,7 @@ func dashboardLoop(
 				inputLock.Lock()
 				if detailsErr != nil {
 					jobsView.open = false
-					notice = "Jobs: " + detailsErr.Error()
+					notice = errorNotice("Jobs: " + detailsErr.Error())
 				} else {
 					jobDetailsView = &dashboardJobDetailsView{
 						job: details.Job, sections: sections,
@@ -1316,7 +1374,7 @@ func dashboardLoop(
 			draw(false)
 			continue
 		}
-		notice = ""
+		notice = dashboardNotice{}
 		history.reset()
 		switch character {
 		case 5:
@@ -1338,10 +1396,10 @@ func dashboardLoop(
 			editorOpen = false
 			mouseEnabled = false
 			if editErr != nil {
-				notice = editErr.Error()
+				notice = errorNotice(editErr.Error())
 			} else {
 				commandInput.set(edited)
-				notice = ""
+				notice = dashboardNotice{}
 			}
 			if rawErr != nil {
 				inputLock.Unlock()
@@ -1355,9 +1413,9 @@ func dashboardLoop(
 				cancel := commandCancel
 				if cancel != nil {
 					commandCancel = nil
-					notice = "Canceling the running command."
+					notice = infoNotice("Canceling the running command.")
 				} else {
-					notice = "Waiting for the command to stop."
+					notice = infoNotice("Waiting for the command to stop.")
 				}
 				inputLock.Unlock()
 				if cancel != nil {
@@ -1387,8 +1445,8 @@ func dashboardLoop(
 			commandInput.killToLineEnd()
 			selectedSuggestion = 0
 		case '\t':
-			commandInput.set(dashboardFillSuggestionWithJobs(
-				commandInput.text, selectedSuggestion, suggestionJobs,
+			commandInput.set(dashboardFillSuggestionWithContext(
+				commandInput.text, selectedSuggestion, suggestionJobs, suggestionFolders,
 			))
 			selectedSuggestion = 0
 		case 21:
@@ -1422,7 +1480,7 @@ func dashboardLoop(
 				}
 				inputLock.Lock()
 				if respondErr != nil {
-					notice = "Respond: " + respondErr.Error()
+					notice = errorNotice("Respond: " + respondErr.Error())
 				} else {
 					responseView = &responseEditor{job: job}
 					commandInput.set("")
@@ -1437,6 +1495,14 @@ func dashboardLoop(
 			case "exit", "quit":
 				inputLock.Unlock()
 				return true, nil
+			case "clear":
+				commandInput.set("")
+				selectedSuggestion = 0
+				commandView = dashboardCommandView{}
+				bodyScroll.toBottom()
+				inputLock.Unlock()
+				draw(false)
+				continue
 			case "autonomous":
 				autonomousCommand, _ := parseDashboardAutonomousCommand(parsed[1:])
 				commandInput.set("")
@@ -1476,7 +1542,7 @@ func dashboardLoop(
 
 				inputLock.Lock()
 				if autonomousErr != nil {
-					notice = "Autonomous: " + autonomousErr.Error()
+					notice = errorNotice("Autonomous: " + autonomousErr.Error())
 				} else {
 					autonomousView = newDashboardAutonomousView(session.ID)
 				}
@@ -1526,7 +1592,7 @@ func dashboardLoop(
 					}
 					inputLock.Lock()
 					if detailsErr != nil {
-						notice = "Jobs: " + detailsErr.Error()
+						notice = errorNotice("Jobs: " + detailsErr.Error())
 					} else {
 						jobsView.open = false
 						jobDetailsView = &dashboardJobDetailsView{
@@ -1875,23 +1941,32 @@ func dashboardAppendCommandOutput(current, value string) string {
 }
 
 func dashboardCommandSuggestions(value string) []dashboardCommandSuggestion {
-	return dashboardCommandSuggestionsInternal(value, nil, false)
+	return dashboardCommandSuggestionsInternal(value, nil, nil, false)
 }
 
 func dashboardCommandSuggestionsWithJobs(
 	value string,
 	jobs []store.Job,
 ) []dashboardCommandSuggestion {
-	return dashboardCommandSuggestionsInternal(value, jobs, true)
+	return dashboardCommandSuggestionsInternal(value, jobs, nil, true)
+}
+
+func dashboardCommandSuggestionsWithContext(
+	value string,
+	jobs []store.Job,
+	folders []store.Folder,
+) []dashboardCommandSuggestion {
+	return dashboardCommandSuggestionsInternal(value, jobs, folders, true)
 }
 
 func dashboardCommandSuggestionsInternal(
 	value string,
 	jobs []store.Job,
+	folders []store.Folder,
 	useJobIDs bool,
 ) []dashboardCommandSuggestion {
-	if _, rest, stripped := dashboardPearlPrefix(value); stripped {
-		if rest == "" {
+	if _, rest, stripped := dashboardLeadingPrefix(value); stripped {
+		if strings.TrimSpace(rest) == "" {
 			return dashboardTopLevelSuggestions("")
 		}
 		value = rest
@@ -1922,8 +1997,117 @@ func dashboardCommandSuggestionsInternal(
 	if picker, found := dashboardJobPickers[command]; useJobIDs && found {
 		return dashboardJobIDSuggestions(command, remainder, trailingSpace, jobs, picker)
 	}
+	if command == "folder" && len(folders) > 0 {
+		if folderSuggestions, handled := dashboardFolderCommandSuggestions(remainder, trailingSpace, folders); handled {
+			return folderSuggestions
+		}
+	}
+	if command == "job" && len(folders) > 0 {
+		if folderSuggestions, handled := dashboardJobFolderFlagSuggestions(input, trailingSpace, folders); handled {
+			return folderSuggestions
+		}
+	}
 	remainder = strings.ToLower(remainder)
 	return dashboardCommandItemSuggestions(command, remainder)
+}
+
+func dashboardMatchJobID(value, query string) (matched, isPrefix bool) {
+	if query == "" {
+		return true, true
+	}
+	lower := strings.ToLower(value)
+	escaped := strings.ToLower(dashboardEscapeCommandArgument(value))
+	if strings.HasPrefix(escaped, query) || strings.HasPrefix(lower, query) {
+		return true, true
+	}
+	if len([]rune(query)) >= 2 && (strings.Contains(escaped, query) || strings.Contains(lower, query)) {
+		return true, false
+	}
+	return false, false
+}
+
+func dashboardFolderSuggestions(prefix, query string, folders []store.Folder) []dashboardCommandSuggestion {
+	query = strings.ToLower(strings.Trim(query, "\"'"))
+	var prefixMatches, substringMatches []dashboardCommandSuggestion
+	for _, folder := range folders {
+		matched, isPrefix := dashboardMatchJobID(folder.Name, query)
+		if !matched {
+			continue
+		}
+		description := "Job folder"
+		if root := strings.TrimSpace(folder.WorkspaceRoot); root != "" {
+			description = dashboardText(displayJobDirectory(root))
+		}
+		suggestion := dashboardCommandSuggestion{
+			usage:       folder.Name,
+			completion:  prefix + dashboardEscapeCommandArgument(folder.Name),
+			description: description,
+		}
+		if isPrefix {
+			prefixMatches = append(prefixMatches, suggestion)
+		} else {
+			substringMatches = append(substringMatches, suggestion)
+		}
+	}
+	return append(prefixMatches, substringMatches...)
+}
+
+func dashboardFolderCommandSuggestions(
+	remainder string,
+	trailingSpace bool,
+	folders []store.Folder,
+) ([]dashboardCommandSuggestion, bool) {
+	lower := strings.ToLower(remainder)
+	for _, subcommand := range []string{"edit", "remove"} {
+		switch {
+		case lower == subcommand && trailingSpace:
+			return dashboardFolderSuggestions("folder "+subcommand+" ", "", folders), true
+		case strings.HasPrefix(lower, subcommand+" "):
+			query := strings.TrimSpace(remainder[len(subcommand):])
+			if trailingSpace && strings.HasSuffix(query, `\`) {
+				query, trailingSpace = query+" ", false
+			}
+			if trailingSpace && query != "" {
+				return nil, true
+			}
+			return dashboardFolderSuggestions("folder "+subcommand+" ", query, folders), true
+		}
+	}
+	return nil, false
+}
+
+func dashboardJobFolderFlagSuggestions(
+	input string,
+	trailingSpace bool,
+	folders []store.Folder,
+) ([]dashboardCommandSuggestion, bool) {
+	lower := strings.ToLower(input)
+	const marker = " --folder "
+	index := strings.LastIndex(lower, marker)
+	if index == -1 {
+		return nil, false
+	}
+	prefix := input[:index+len(marker)]
+	after := input[index+len(marker):]
+	query := strings.TrimLeftFunc(after, unicode.IsSpace)
+	if query == "" {
+		return dashboardFolderSuggestions(prefix, "", folders), true
+	}
+	trimmedQuery := strings.TrimRightFunc(query, unicode.IsSpace)
+	hasTrailing := trimmedQuery != query
+	if hasTrailing && strings.HasSuffix(trimmedQuery, `\`) {
+		trimmedQuery, hasTrailing = trimmedQuery+" ", false
+	}
+	if hasTrailing {
+		return nil, true
+	}
+	// If the user started typing another argument after an unescaped space, stop completing folder names.
+	for i := 0; i < len(trimmedQuery); i++ {
+		if trimmedQuery[i] == ' ' && (i == 0 || trimmedQuery[i-1] != '\\') && !strings.HasPrefix(trimmedQuery, "\"") && !strings.HasPrefix(trimmedQuery, "'") {
+			return nil, false
+		}
+	}
+	return dashboardFolderSuggestions(prefix, trimmedQuery, folders), true
 }
 
 func dashboardJobsCommandSuggestions(
@@ -1931,14 +2115,29 @@ func dashboardJobsCommandSuggestions(
 	trailingSpace bool,
 	jobs []store.Job,
 ) []dashboardCommandSuggestion {
-	const viewCommand = "view"
+	const (
+		viewCommand = "view"
+		allOption   = "--all"
+	)
+	viewSuggestion := dashboardCommandSuggestion{
+		usage:       "view <job-id>",
+		completion:  "jobs view ",
+		description: "Show job details and transcript",
+	}
+	allSuggestion := dashboardCommandSuggestion{
+		usage:       "--all",
+		completion:  "jobs --all",
+		description: "List jobs across all workspaces",
+	}
 	lower := strings.ToLower(remainder)
-	if lower == "" || (strings.HasPrefix(viewCommand, lower) && !trailingSpace) {
-		return []dashboardCommandSuggestion{{
-			usage:       "view <job-id>",
-			completion:  "jobs view ",
-			description: "Show job details and transcript",
-		}}
+	if lower == "" {
+		return []dashboardCommandSuggestion{viewSuggestion, allSuggestion}
+	}
+	if strings.HasPrefix(viewCommand, lower) && !trailingSpace {
+		return []dashboardCommandSuggestion{viewSuggestion}
+	}
+	if (strings.HasPrefix(allOption, lower) || lower == "-a") && !trailingSpace {
+		return []dashboardCommandSuggestion{allSuggestion}
 	}
 	if lower != viewCommand && !strings.HasPrefix(lower, viewCommand+" ") {
 		return nil
@@ -1949,18 +2148,25 @@ func dashboardJobsCommandSuggestions(
 		query = strings.Trim(strings.TrimSpace(remainder[len(viewCommand):]), "\"'")
 	}
 	query = strings.ToLower(query)
-	suggestions := make([]dashboardCommandSuggestion, 0, len(jobs))
+	prefixMatches := make([]dashboardCommandSuggestion, 0, len(jobs))
+	substringMatches := make([]dashboardCommandSuggestion, 0)
 	for _, job := range jobs {
-		if !strings.HasPrefix(strings.ToLower(job.ID), query) {
+		matched, isPrefix := dashboardMatchJobID(job.ID, query)
+		if !matched {
 			continue
 		}
-		suggestions = append(suggestions, dashboardCommandSuggestion{
+		suggestion := dashboardCommandSuggestion{
 			usage:       job.ID,
 			completion:  "jobs view " + dashboardEscapeCommandArgument(job.ID),
 			description: job.Status + "  " + dashboardRunSuggestionDescription(job),
-		})
+		}
+		if isPrefix {
+			prefixMatches = append(prefixMatches, suggestion)
+		} else {
+			substringMatches = append(substringMatches, suggestion)
+		}
 	}
-	return suggestions
+	return append(prefixMatches, substringMatches...)
 }
 
 func dashboardRunCommandSuggestions(
@@ -2000,18 +2206,28 @@ func dashboardRunCommandSuggestions(
 	if detached {
 		prefix = "run --detach "
 	}
-	suggestions := make([]dashboardCommandSuggestion, 0, len(jobs)+1)
+	prefixMatches := make([]dashboardCommandSuggestion, 0, len(jobs)+1)
+	substringMatches := make([]dashboardCommandSuggestion, 0)
 	for _, job := range jobs {
-		if !jobCanRun(job) ||
-			!strings.HasPrefix(strings.ToLower(job.ID), query) {
+		if !jobCanRun(job) {
 			continue
 		}
-		suggestions = append(suggestions, dashboardCommandSuggestion{
+		matched, isPrefix := dashboardMatchJobID(job.ID, query)
+		if !matched {
+			continue
+		}
+		suggestion := dashboardCommandSuggestion{
 			usage:       job.ID,
 			completion:  prefix + dashboardEscapeCommandArgument(job.ID),
 			description: dashboardRunSuggestionDescription(job),
-		})
+		}
+		if isPrefix {
+			prefixMatches = append(prefixMatches, suggestion)
+		} else {
+			substringMatches = append(substringMatches, suggestion)
+		}
 	}
+	suggestions := append(prefixMatches, substringMatches...)
 	if !detached && query == "" {
 		suggestions = append(suggestions, dashboardCommandSuggestion{
 			usage:       "--detach <job-id>",
@@ -2098,19 +2314,30 @@ func dashboardJobIDSuggestions(
 		return nil
 	}
 	query := strings.ToLower(strings.Trim(remainder, "\"'"))
-	matches := make([]store.Job, 0, len(jobs))
+	prefixMatches := make([]store.Job, 0, len(jobs))
+	substringMatches := make([]store.Job, 0)
 	for _, job := range jobs {
-		id := strings.ToLower(dashboardEscapeCommandArgument(job.ID))
-		if picker.include(job) &&
-			(strings.HasPrefix(id, query) || strings.HasPrefix(strings.ToLower(job.ID), query)) {
-			matches = append(matches, job)
+		if !picker.include(job) {
+			continue
+		}
+		matched, isPrefix := dashboardMatchJobID(job.ID, query)
+		if !matched {
+			continue
+		}
+		if isPrefix {
+			prefixMatches = append(prefixMatches, job)
+		} else {
+			substringMatches = append(substringMatches, job)
 		}
 	}
 	if picker.rank != nil {
-		slices.SortStableFunc(matches, func(a, b store.Job) int {
+		rankSort := func(a, b store.Job) int {
 			return picker.rank(a) - picker.rank(b)
-		})
+		}
+		slices.SortStableFunc(prefixMatches, rankSort)
+		slices.SortStableFunc(substringMatches, rankSort)
 	}
+	matches := append(prefixMatches, substringMatches...)
 	suggestions := make([]dashboardCommandSuggestion, 0, len(matches))
 	for _, job := range matches {
 		suggestions = append(suggestions, dashboardCommandSuggestion{
@@ -2227,7 +2454,7 @@ func dashboardCommandItemSuggestions(
 }
 
 func dashboardMoveSuggestion(value string, selected, direction int) int {
-	return dashboardMoveSuggestionWithJobs(value, selected, direction, nil)
+	return dashboardMoveSuggestionWithContext(value, selected, direction, nil, nil)
 }
 
 func dashboardMoveSuggestionWithJobs(
@@ -2235,7 +2462,16 @@ func dashboardMoveSuggestionWithJobs(
 	selected, direction int,
 	jobs []store.Job,
 ) int {
-	count := len(dashboardCommandSuggestionsWithJobs(value, jobs))
+	return dashboardMoveSuggestionWithContext(value, selected, direction, jobs, nil)
+}
+
+func dashboardMoveSuggestionWithContext(
+	value string,
+	selected, direction int,
+	jobs []store.Job,
+	folders []store.Folder,
+) int {
+	count := len(dashboardCommandSuggestionsWithContext(value, jobs, folders))
 	if count == 0 {
 		return 0
 	}
@@ -2247,7 +2483,7 @@ func dashboardMoveSuggestionWithJobs(
 }
 
 func dashboardFillSuggestion(value string, selected int) string {
-	return dashboardFillSuggestionWithJobs(value, selected, nil)
+	return dashboardFillSuggestionWithContext(value, selected, nil, nil)
 }
 
 func dashboardFillSuggestionWithJobs(
@@ -2255,7 +2491,70 @@ func dashboardFillSuggestionWithJobs(
 	selected int,
 	jobs []store.Job,
 ) string {
-	suggestions := dashboardCommandSuggestionsWithJobs(value, jobs)
+	return dashboardFillSuggestionWithContext(value, selected, jobs, nil)
+}
+
+func dashboardCommandHasArguments(command string) bool {
+	prefix := strings.ToLower(command) + " "
+	for _, option := range dashboardCommandOptions {
+		if strings.HasPrefix(strings.ToLower(option.usage), prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func dashboardNormalizeCommandSpacing(value string) string {
+	fields := strings.Fields(value)
+	if len(fields) == 0 {
+		return ""
+	}
+	normalized := strings.Join(fields, " ")
+	if strings.TrimRightFunc(value, unicode.IsSpace) != value {
+		normalized += " "
+	}
+	return normalized
+}
+
+func dashboardCompletionApplies(rest, completion string) bool {
+	normalized := dashboardNormalizeCommandSpacing(rest)
+	if normalized == "" {
+		return true
+	}
+	lowerComp := strings.ToLower(completion)
+	lowerNorm := strings.ToLower(normalized)
+	if strings.HasPrefix(lowerComp, lowerNorm) {
+		return true
+	}
+	// Preserve quoted/substring argument completions without letting generic
+	// command placeholders truncate already-typed arguments.
+	if strings.HasSuffix(normalized, " ") {
+		return false
+	}
+	lastSpace := strings.LastIndexByte(normalized, ' ')
+	if lastSpace == -1 {
+		return false
+	}
+	head := normalized[:lastSpace+1]
+	tail := strings.ToLower(strings.Trim(normalized[lastSpace+1:], "\"'"))
+	if tail == "" || !strings.HasPrefix(lowerComp, strings.ToLower(head)) {
+		return false
+	}
+	compTail := strings.ToLower(completion[len(head):])
+	if compTail == "" {
+		return false
+	}
+	unescapedCompTail := strings.ReplaceAll(compTail, `\ `, " ")
+	return strings.Contains(compTail, tail) || strings.Contains(unescapedCompTail, tail)
+}
+
+func dashboardFillSuggestionWithContext(
+	value string,
+	selected int,
+	jobs []store.Job,
+	folders []store.Folder,
+) string {
+	suggestions := dashboardCommandSuggestionsWithContext(value, jobs, folders)
 	if len(suggestions) == 0 {
 		return value
 	}
@@ -2264,22 +2563,35 @@ func dashboardFillSuggestionWithJobs(
 		selected += len(suggestions)
 	}
 	completion := suggestions[selected].completion
-	if prefix, rest, stripped := dashboardPearlPrefix(value); stripped {
-		if strings.TrimSpace(rest) == "" {
-			return prefix + completion
-		}
-		if !strings.HasPrefix(strings.ToLower(completion), strings.ToLower(rest)) {
-			return value
-		}
+	prefix, rest, stripped := dashboardLeadingPrefix(value)
+	if !stripped {
+		prefix, rest = "", value
+	}
+	if strings.TrimSpace(rest) == "" {
 		return prefix + completion
 	}
-	if strings.TrimSpace(value) == "" {
-		return completion
+	if strings.EqualFold(strings.TrimSpace(rest), completion) &&
+		!strings.Contains(completion, " ") &&
+		dashboardCommandHasArguments(completion) {
+		return prefix + completion + " "
 	}
-	if !strings.HasPrefix(strings.ToLower(completion), strings.ToLower(value)) {
+	if !dashboardCompletionApplies(rest, completion) {
 		return value
 	}
-	return completion
+	return prefix + completion
+}
+
+// stripDashboardSlashPrefix removes a leading "/" from the first token so
+// slash-style commands like "/jobs" or "/model" run normally in the dashboard.
+func stripDashboardSlashPrefix(arguments []string) []string {
+	if len(arguments) == 0 || !strings.HasPrefix(arguments[0], "/") {
+		return arguments
+	}
+	trimmed := strings.TrimPrefix(arguments[0], "/")
+	if trimmed == "" {
+		return arguments
+	}
+	return append([]string{trimmed}, arguments[1:]...)
 }
 
 // stripDashboardPearlPrefix removes a leading "pearl" token so commands typed
@@ -2289,6 +2601,19 @@ func stripDashboardPearlPrefix(arguments []string) []string {
 		return arguments[1:]
 	}
 	return arguments
+}
+
+// dashboardLeadingPrefix splits a leading "pearl" or "/" prefix from composer input.
+func dashboardLeadingPrefix(value string) (prefix, rest string, stripped bool) {
+	if prefix, rest, stripped = dashboardPearlPrefix(value); stripped {
+		return prefix, rest, true
+	}
+	trimmed := strings.TrimLeftFunc(value, unicode.IsSpace)
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", value, false
+	}
+	leadLen := len(value) - len(trimmed)
+	return value[:leadLen+1], trimmed[1:], true
 }
 
 // dashboardPearlPrefix splits a leading "pearl" token from composer input so
@@ -2522,6 +2847,32 @@ func renderDashboardParts(
 			ansiDim,
 			dashboardTruncate("No active jobs. Pearl is waiting for work.", width),
 		))
+		if commandView.command == "" {
+			pendingCount, finishedCount := 0, 0
+			for _, job := range jobs {
+				if job.Status == store.JobPending {
+					pendingCount++
+				} else {
+					finishedCount++
+				}
+			}
+			var hint string
+			if pendingCount > 0 || finishedCount > 0 {
+				var counts []string
+				if pendingCount > 0 {
+					counts = append(counts, fmt.Sprintf("%d pending", pendingCount))
+				}
+				if finishedCount > 0 {
+					counts = append(counts, fmt.Sprintf("%d finished", finishedCount))
+				}
+				hint = fmt.Sprintf("%s — type \"jobs\" to browse or Space for commands", strings.Join(counts, " · "))
+			} else {
+				hint = `Try "job <prompt>", "autonomous", "model", or press Space for all commands`
+			}
+			fmt.Fprintln(&frame, dashboardPaint(
+				color, ansiDim, dashboardTruncate(hint, width),
+			))
+		}
 	} else {
 		for index, job := range active {
 			if width >= 48 {
@@ -2550,11 +2901,17 @@ func renderDashboardParts(
 				fmt.Fprintf(&frame, "  %s\n", dashboardTruncate(dashboardText(job.Prompt), width-2))
 				fmt.Fprintf(&frame, "  %s\n", dashboardTruncate(jobRunDetails(job), width-2))
 			}
-			if job.Status == store.JobWaitingInput && job.Question != "" {
-				question := "Question: " + dashboardText(job.Question)
-				if width > 2 {
+			if job.Status == store.JobWaitingInput {
+				if job.Question != "" && width > 2 {
+					question := "Question: " + dashboardText(job.Question)
 					fmt.Fprintf(&frame, "  %s\n", dashboardPaint(
 						color, ansiMagenta, dashboardTruncate(question, width-2),
+					))
+				}
+				if width > 2 {
+					respondHint := "→ respond " + dashboardEscapeCommandArgument(job.ID)
+					fmt.Fprintf(&frame, "  %s\n", dashboardPaint(
+						color, ansiDim, dashboardTruncate(respondHint, width-2),
 					))
 				}
 			}
@@ -2569,10 +2926,9 @@ func renderDashboardParts(
 	}
 
 	fmt.Fprintln(&frame)
-	return frame.String(), subscriptionWarningLines(commandView.subscriptions, width, color) + renderDashboardComposerAtCursor(
-		commandView.inputCursor, commandView.mouseScroll, jobs, commandText, notice, width, color, selectedSuggestion, commandView.running,
-		commandView.recalling, commandView.model, commandView.harness,
-		running, queued, waiting, loadErr == nil, commandView.provider,
+	return frame.String(), subscriptionWarningLines(commandView.subscriptions, width, color) + renderDashboardComposerWithView(
+		jobs, commandText, dashboardNotice{text: notice, level: commandView.noticeLevel}, width, color, selectedSuggestion,
+		commandView, running, queued, waiting, loadErr == nil,
 	)
 }
 
@@ -2770,6 +3126,27 @@ func dashboardSecondField(value string) (int, int, bool) {
 	return start, index, start < index
 }
 
+func renderDashboardSuggestionLine(prefix, usage, description string, innerWidth int, selected, color bool) string {
+	plain := dashboardTruncate(prefix+usage+"  "+description, innerWidth)
+	if !color {
+		return plain
+	}
+	usageRunes := len([]rune(prefix + usage))
+	plainRunes := []rune(plain)
+	if len(plainRunes) <= usageRunes {
+		if selected {
+			return dashboardPaint(true, ansiBold+ansiCyan, plain)
+		}
+		return plain
+	}
+	usagePart := string(plainRunes[:usageRunes])
+	descPart := string(plainRunes[usageRunes:])
+	if selected {
+		return dashboardPaint(true, ansiBold+ansiCyan, usagePart) + dashboardPaint(true, ansiCyan, descPart)
+	}
+	return usagePart + dashboardPaint(true, ansiDim, descPart)
+}
+
 func renderDashboardComposer(
 	jobs []store.Job,
 	commandText, notice string,
@@ -2803,11 +3180,41 @@ func renderDashboardComposerAtCursor(
 	daemonActive bool,
 	providers ...string,
 ) string {
+	provider := ""
+	if len(providers) > 0 {
+		provider = providers[0]
+	}
+	return renderDashboardComposerWithView(
+		jobs, commandText, errorNotice(notice), width, color, selectedSuggestion,
+		dashboardCommandView{
+			inputCursor: inputCursor,
+			mouseScroll: mouseScroll,
+			running:     commandRunning,
+			recalling:   recalling,
+			model:       model,
+			harness:     harness,
+			provider:    provider,
+		},
+		running, queued, waiting, daemonActive,
+	)
+}
+
+func renderDashboardComposerWithView(
+	jobs []store.Job,
+	commandText string,
+	notice dashboardNotice,
+	width int,
+	color bool,
+	selectedSuggestion int,
+	view dashboardCommandView,
+	running, queued, waiting int,
+	daemonActive bool,
+) string {
 	var composer bytes.Buffer
 	displayText := commandText
-	if notice != "" {
+	if notice.text != "" {
 		fmt.Fprintln(&composer, dashboardPaint(
-			color, ansiRed, dashboardTruncate(notice, width),
+			color, dashboardNoticeColor(notice.level), dashboardTruncate(notice.text, width),
 		))
 	}
 	fmt.Fprintln(&composer, renderDashboardJobCounts(
@@ -2834,8 +3241,8 @@ func renderDashboardComposerAtCursor(
 		styledContent += dashboardPaint(color, ansiDim, placeholder)
 	} else {
 		cursor := len(displayText)
-		if inputCursor != nil {
-			cursor = *inputCursor
+		if view.inputCursor != nil {
+			cursor = *view.inputCursor
 		}
 		rows, hiddenAbove, hiddenBelow := composerViewportAtCursor(displayText, cursor, max(1, innerWidth-3), 6)
 		for index, row := range rows {
@@ -2861,8 +3268,8 @@ func renderDashboardComposerAtCursor(
 		fmt.Fprintf(&composer, "%s %s%s %s\n", dashboardPaint(color, ansiDim, "│"), styledContent, padding, dashboardPaint(color, ansiDim, "│"))
 	}
 	var suggestions []dashboardCommandSuggestion
-	if !recalling {
-		suggestions = dashboardCommandSuggestionsWithJobs(commandText, jobs)
+	if !view.recalling {
+		suggestions = dashboardCommandSuggestionsWithContext(commandText, jobs, view.folders)
 	}
 	if len(suggestions) == 0 {
 		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, "╰"+border+"╯"))
@@ -2880,43 +3287,44 @@ func renderDashboardComposerAtCursor(
 		for offset, suggestion := range suggestions[start:end] {
 			index := start + offset
 			prefix := "  "
-			style := ansiDim
 			if index == selectedSuggestion {
 				prefix = "› "
-				style = ansiCyan
 			}
-			line := dashboardTruncate(
+			plainLine := dashboardTruncate(
 				prefix+suggestion.usage+"  "+suggestion.description,
 				innerWidth,
 			)
-			padding := strings.Repeat(" ", max(0, innerWidth-len([]rune(line))))
+			padding := strings.Repeat(" ", max(0, innerWidth-len([]rune(plainLine))))
 			fmt.Fprintf(&composer, "%s %s%s %s\n",
 				dashboardPaint(color, ansiDim, "│"),
-				dashboardPaint(color, style, line),
+				renderDashboardSuggestionLine(prefix, suggestion.usage, suggestion.description, innerWidth, index == selectedSuggestion, color),
 				padding,
 				dashboardPaint(color, ansiDim, "│"),
 			)
 		}
 		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, "╰"+border+"╯"))
 	}
-	if model != "" || harness != "" {
+	if view.model != "" || view.harness != "" || view.workspace != "" {
 		var details []string
-		if model != "" {
-			details = append(details, "Model: "+model)
+		if view.provider != "" {
+			details = append(details, "Billing: "+billingLabel(daemon.BillingFor(view.provider)))
 		}
-		if harness != "" {
-			details = append(details, "Harness: "+harnessLabel(harness))
+		if view.model != "" {
+			details = append(details, "Model: "+view.model)
 		}
-		if len(providers) > 0 && providers[0] != "" {
-			details = append([]string{"Billing: " + billingLabel(daemon.BillingFor(providers[0]))}, details...)
+		if view.harness != "" {
+			details = append(details, "Harness: "+harnessLabel(view.harness))
+		}
+		if view.workspace != "" {
+			details = append(details, "Workspace: "+dashboardText(displayJobDirectory(view.workspace)))
 		}
 		fmt.Fprintln(&composer, dashboardTruncate("  "+strings.Join(details, " · "), width))
 	}
 
 	leftHint := ""
-	if commandRunning {
+	if view.running {
 		leftHint = "  Ctrl-C to cancel the running command"
-	} else if recalling {
+	} else if view.recalling {
 		leftHint = "  ↑/↓ history · Enter to run · type to edit"
 	} else if len(suggestions) > 0 {
 		leftHint = fmt.Sprintf(
@@ -2930,7 +3338,7 @@ func renderDashboardComposerAtCursor(
 			color, ansiDim, dashboardTruncate(leftHint, width),
 		))
 	}
-	if inputCursor != nil && mouseScroll {
+	if view.inputCursor != nil && view.mouseScroll {
 		selectionHint := "  Mouse scroll on · Shift+drag to select · F2 mouse off"
 		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, dashboardTruncate(selectionHint, width)))
 	}
