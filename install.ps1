@@ -39,6 +39,115 @@
         return $Current
     }
 
+    function Normalize-DirPath([string]$Path, [switch]$ExpandEnv) {
+        if (-not $Path) {
+            return ""
+        }
+        $Value = $Path.Trim().Trim('"').Trim()
+        if (-not $Value) {
+            return ""
+        }
+        if ($ExpandEnv) {
+            $Value = [Environment]::ExpandEnvironmentVariables($Value)
+        }
+        $Value = $Value.Replace("/", "\")
+        if ($Value -notmatch "%") {
+            try {
+                if ([IO.Path]::IsPathRooted($Value)) {
+                    $Value = Resolve-LongPath $Value
+                }
+            } catch {
+            }
+        }
+        if ($Value.Length -gt 3) {
+            $Value = $Value.TrimEnd("\")
+        }
+        return $Value
+    }
+
+    function Find-PearlInDirectory([string]$DirPath, [string]$TargetFullPath) {
+        if (-not $DirPath -or $DirPath -match "%") {
+            return $null
+        }
+        try {
+            if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) {
+                return $null
+            }
+        } catch {
+            return $null
+        }
+        $PathExts = @()
+        if ($env:PATHEXT) {
+            foreach ($Ext in ($env:PATHEXT -split ";")) {
+                $TrimmedExt = $Ext.Trim()
+                if ($TrimmedExt) {
+                    $PathExts += $TrimmedExt
+                }
+            }
+        }
+        if ($PathExts.Count -eq 0) {
+            $PathExts = @(".COM", ".EXE", ".BAT", ".CMD")
+        }
+        foreach ($Ext in $PathExts) {
+            $Candidate = Join-Path $DirPath ("pearl" + $Ext.ToLowerInvariant())
+            try {
+                if (Test-Path -LiteralPath $Candidate -PathType Leaf) {
+                    $CandidateFull = Resolve-LongPath $Candidate
+                    if ($CandidateFull -ine $TargetFullPath) {
+                        return $Candidate
+                    }
+                }
+            } catch {
+            }
+        }
+        return $null
+    }
+
+    function Send-EnvironmentChange {
+        try {
+            if (-not ("PearlInstallerNativeMethods" -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PearlInstallerNativeMethods {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+        uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+}
+'@
+            }
+            $Result = [UIntPtr]::Zero
+            [void][PearlInstallerNativeMethods]::SendMessageTimeout(
+                [IntPtr]0xffff,
+                0x001A,
+                [UIntPtr]::Zero,
+                "Environment",
+                0x0002,
+                5000,
+                [ref]$Result
+            )
+        } catch {
+            # Best-effort broadcast; registry update is already persisted.
+        }
+    }
+
+    function Set-UserPathValue([string]$NewPath, [Microsoft.Win32.RegistryValueKind]$Kind) {
+        if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+            $WriteKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+            if ($WriteKey) {
+                try {
+                    $WriteKey.SetValue("Path", $NewPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                } finally {
+                    $WriteKey.Close()
+                }
+                Send-EnvironmentChange
+                return
+            }
+        }
+        [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+    }
+
     $Repo = "August-H/pearl-cli"
     $DownloadBase = if ($env:PEARL_DOWNLOAD_BASE -and $env:PEARL_DOWNLOAD_BASE.Trim()) {
         $env:PEARL_DOWNLOAD_BASE.Trim().TrimEnd("/")
@@ -215,7 +324,7 @@ or build from source: go build -o pearl.exe ./cmd/pearl
             }
         }
 
-        $NormalizedInstallDir = $InstallDir.TrimEnd("\")
+        $NormalizedInstallDir = Normalize-DirPath $InstallDir
         $RawUserPath = ""
         $PathValueKind = [Microsoft.Win32.RegistryValueKind]::String
         $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
@@ -232,47 +341,96 @@ or build from source: go build -o pearl.exe ./cmd/pearl
             $RawUserPath = [string][Environment]::GetEnvironmentVariable("Path", "User")
         }
 
-        $AlreadyInUserPath = $false
+        $UserPathEntries = @()
+        $InstallDirUserIndex = -1
+        $ExistingInstallUserEntry = $null
+        $ShadowInUserPath = $null
+        $FirstShadowUserIndex = -1
         foreach ($Entry in ($RawUserPath -split ";")) {
-            $Trimmed = $Entry.Trim().Trim('"')
+            $Trimmed = $Entry.Trim()
             if (-not $Trimmed) { continue }
-            $Expanded = [Environment]::ExpandEnvironmentVariables($Trimmed).TrimEnd("\")
-            if ($Expanded -ieq $NormalizedInstallDir) {
-                $AlreadyInUserPath = $true
-                break
-            }
-        }
-        if (-not $AlreadyInUserPath) {
-            $TrimmedUserPath = $RawUserPath.TrimEnd(";")
-            $NewUserPath = if ($TrimmedUserPath) { "$TrimmedUserPath;$InstallDir" } else { $InstallDir }
-            if ($PathValueKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
-                $WriteKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
-                if ($WriteKey) {
-                    try {
-                        $WriteKey.SetValue("Path", $NewUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-                    } finally {
-                        $WriteKey.Close()
-                    }
-                } else {
-                    [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+            $Idx = $UserPathEntries.Count
+            $UserPathEntries += $Trimmed
+            $NormalizedEntry = Normalize-DirPath $Trimmed -ExpandEnv
+            if ($NormalizedEntry -ieq $NormalizedInstallDir) {
+                if ($InstallDirUserIndex -lt 0) {
+                    $InstallDirUserIndex = $Idx
+                    $ExistingInstallUserEntry = $Trimmed
                 }
-            } else {
-                [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+                continue
             }
-            Write-Host "Added $InstallDir to your user PATH; open a new terminal to pick it up."
+            if ($FirstShadowUserIndex -lt 0) {
+                $FoundPearl = Find-PearlInDirectory $NormalizedEntry $TargetFullPath
+                if ($FoundPearl) {
+                    $FirstShadowUserIndex = $Idx
+                    $ShadowInUserPath = $FoundPearl
+                }
+            }
         }
 
-        $AlreadyInSessionPath = $false
-        foreach ($Entry in ($env:Path -split ";")) {
-            $Trimmed = $Entry.Trim().Trim('"')
+        if ($InstallDirUserIndex -lt 0) {
+            if ($FirstShadowUserIndex -ge 0) {
+                $NewUserPath = (@($InstallDir) + $UserPathEntries) -join ";"
+                Set-UserPathValue $NewUserPath $PathValueKind
+                Write-Host "Added $InstallDir to the front of your user PATH (ahead of $ShadowInUserPath); open a new terminal to pick it up."
+            } else {
+                $TrimmedUserPath = $RawUserPath.TrimEnd(";")
+                $NewUserPath = if ($TrimmedUserPath) { "$TrimmedUserPath;$InstallDir" } else { $InstallDir }
+                Set-UserPathValue $NewUserPath $PathValueKind
+                Write-Host "Added $InstallDir to your user PATH; open a new terminal to pick it up."
+            }
+        } elseif ($FirstShadowUserIndex -ge 0 -and $FirstShadowUserIndex -lt $InstallDirUserIndex) {
+            $OtherUserEntries = @()
+            foreach ($Entry in $UserPathEntries) {
+                if ((Normalize-DirPath $Entry -ExpandEnv) -ine $NormalizedInstallDir) {
+                    $OtherUserEntries += $Entry
+                }
+            }
+            $EntryToPrepend = if ($ExistingInstallUserEntry) { $ExistingInstallUserEntry } else { $InstallDir }
+            $NewUserPath = (@($EntryToPrepend) + $OtherUserEntries) -join ";"
+            Set-UserPathValue $NewUserPath $PathValueKind
+            Write-Host "Moved $InstallDir ahead of $ShadowInUserPath in your user PATH; open a new terminal to pick it up."
+        }
+
+        $SessionPathEntries = @()
+        $InstallDirSessionIndex = -1
+        $ExistingInstallSessionEntry = $null
+        $FirstShadowSessionIndex = -1
+        foreach ($Entry in ([string]$env:Path -split ";")) {
+            $Trimmed = $Entry.Trim()
             if (-not $Trimmed) { continue }
-            if ($Trimmed.TrimEnd("\") -ieq $NormalizedInstallDir) {
-                $AlreadyInSessionPath = $true
-                break
+            $Idx = $SessionPathEntries.Count
+            $SessionPathEntries += $Trimmed
+            $NormalizedEntry = Normalize-DirPath $Trimmed
+            if ($NormalizedEntry -ieq $NormalizedInstallDir) {
+                if ($InstallDirSessionIndex -lt 0) {
+                    $InstallDirSessionIndex = $Idx
+                    $ExistingInstallSessionEntry = $Trimmed
+                }
+                continue
+            }
+            if ($FirstShadowSessionIndex -lt 0) {
+                if (Find-PearlInDirectory $NormalizedEntry $TargetFullPath) {
+                    $FirstShadowSessionIndex = $Idx
+                }
             }
         }
-        if (-not $AlreadyInSessionPath) {
-            $env:Path = if ($env:Path) { "$($env:Path.TrimEnd(';'));$InstallDir" } else { $InstallDir }
+
+        if ($InstallDirSessionIndex -lt 0) {
+            if ($FirstShadowSessionIndex -ge 0) {
+                $env:Path = (@($InstallDir) + $SessionPathEntries) -join ";"
+            } else {
+                $env:Path = if ($env:Path) { "$($env:Path.TrimEnd(';'));$InstallDir" } else { $InstallDir }
+            }
+        } elseif ($FirstShadowSessionIndex -ge 0 -and $FirstShadowSessionIndex -lt $InstallDirSessionIndex) {
+            $OtherSessionEntries = @()
+            foreach ($Entry in $SessionPathEntries) {
+                if ((Normalize-DirPath $Entry) -ine $NormalizedInstallDir) {
+                    $OtherSessionEntries += $Entry
+                }
+            }
+            $EntryToPrepend = if ($ExistingInstallSessionEntry) { $ExistingInstallSessionEntry } else { $InstallDir }
+            $env:Path = (@($EntryToPrepend) + $OtherSessionEntries) -join ";"
         }
 
         $Version = ""
@@ -326,11 +484,32 @@ or build from source: go build -o pearl.exe ./cmd/pearl
             }
         }
 
-        $ResolvedPearl = Get-Command "pearl" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($ResolvedPearl -and $ResolvedPearl.Source) {
-            $ResolvedFull = Resolve-LongPath $ResolvedPearl.Source
-            if ($ResolvedFull -ine $TargetFullPath) {
-                Write-Warning "Another pearl binary ($($ResolvedPearl.Source)) appears earlier on your PATH than $Target."
+        $ShadowInMachinePath = $null
+        $MachinePath = [string][Environment]::GetEnvironmentVariable("Path", "Machine")
+        if ($MachinePath) {
+            foreach ($Entry in ($MachinePath -split ";")) {
+                $NormalizedEntry = Normalize-DirPath $Entry -ExpandEnv
+                if (-not $NormalizedEntry) { continue }
+                if ($NormalizedEntry -ieq $NormalizedInstallDir) {
+                    break
+                }
+                $FoundPearl = Find-PearlInDirectory $NormalizedEntry $TargetFullPath
+                if ($FoundPearl) {
+                    $ShadowInMachinePath = $FoundPearl
+                    break
+                }
+            }
+        }
+
+        if ($ShadowInMachinePath) {
+            Write-Warning "Another pearl binary ($ShadowInMachinePath) is on your system PATH and will take precedence over $Target in new terminals."
+        } else {
+            $ResolvedPearl = Get-Command "pearl" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ResolvedPearl -and $ResolvedPearl.Source) {
+                $ResolvedFull = Resolve-LongPath $ResolvedPearl.Source
+                if ($ResolvedFull -ine $TargetFullPath) {
+                    Write-Warning "Another pearl binary ($($ResolvedPearl.Source)) appears earlier on your PATH than $Target."
+                }
             }
         }
 

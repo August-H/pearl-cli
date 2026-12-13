@@ -114,7 +114,95 @@ try {
         throw "Expected $InstallOk once on session PATH, found $($PathMatches.Count)"
     }
 
-    # 3. Checksum mismatch must fail and leave no installed binary.
+    # 3. Existing REG_EXPAND_SZ user PATH is edited in place without flattening variables,
+    #    and a shadowing pearl.exe earlier on PATH causes the install dir to be placed first.
+    function Get-RawUserPathState {
+        $Key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+        if (-not $Key) {
+            return @{ Value = ''; Kind = [Microsoft.Win32.RegistryValueKind]::String }
+        }
+        try {
+            return @{
+                Value = [string]$Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                Kind  = $Key.GetValueKind('Path')
+            }
+        } finally {
+            $Key.Close()
+        }
+    }
+    function Set-RawUserExpandPath([string]$Value) {
+        $Key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if (-not $Key) {
+            throw 'Could not open HKCU\Environment for writing'
+        }
+        try {
+            $Key.SetValue('Path', $Value, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        } finally {
+            $Key.Close()
+        }
+    }
+
+    # 3a. No shadow: appends to existing REG_EXPAND_SZ user PATH without expanding variables.
+    $InstallExpand = Join-Path $WorkDir 'install-expand'
+    Set-RawUserExpandPath '%USERPROFILE%\pearl-keep'
+    $env:Path = $PreviousProcPath
+    $env:PEARL_INSTALL_DIR = $InstallExpand
+    & (Join-Path $RepoRoot 'install.ps1')
+    $NormalizedInstallExpand = (Resolve-Path -LiteralPath $InstallExpand).Path.TrimEnd('\')
+    $UserPathState = Get-RawUserPathState
+    if ($UserPathState.Kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+        throw "Expected REG_EXPAND_SZ to be preserved, got $($UserPathState.Kind)"
+    }
+    if ($UserPathState.Value -ine "%USERPROFILE%\pearl-keep;$NormalizedInstallExpand") {
+        throw "Unexpected user PATH after append: $($UserPathState.Value)"
+    }
+
+    # 3b. Shadowing pearl.exe earlier on user PATH: prepends new install dir ahead of it.
+    $ShadowDir = Join-Path $WorkDir 'shadow-bin'
+    New-Item -ItemType Directory -Force -Path $ShadowDir | Out-Null
+    Copy-Item -LiteralPath $Binary -Destination (Join-Path $ShadowDir 'pearl.exe')
+    $NormalizedShadowDir = (Resolve-Path -LiteralPath $ShadowDir).Path.TrimEnd('\')
+    $InstallPrepend = Join-Path $WorkDir 'install-prepend'
+    Set-RawUserExpandPath "$NormalizedShadowDir;%USERPROFILE%\pearl-keep"
+    $env:Path = "$NormalizedShadowDir;$PreviousProcPath"
+    $env:PEARL_INSTALL_DIR = $InstallPrepend
+    & (Join-Path $RepoRoot 'install.ps1')
+    $NormalizedInstallPrepend = (Resolve-Path -LiteralPath $InstallPrepend).Path.TrimEnd('\')
+    $UserPathState = Get-RawUserPathState
+    if ($UserPathState.Kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+        throw "Expected REG_EXPAND_SZ to be preserved when prepending, got $($UserPathState.Kind)"
+    }
+    $UserParts = @($UserPathState.Value -split ';')
+    if ($UserParts.Count -ne 3 -or $UserParts[0].TrimEnd('\') -ine $NormalizedInstallPrepend -or $UserParts[1].TrimEnd('\') -ine $NormalizedShadowDir -or $UserParts[2] -ine '%USERPROFILE%\pearl-keep') {
+        throw "Expected $NormalizedInstallPrepend prepended ahead of shadow in user PATH, got: $($UserPathState.Value)"
+    }
+    $ResolvedCmd = Get-Command 'pearl' -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    if ((Resolve-Path -LiteralPath $ResolvedCmd.Source).Path -ine (Resolve-Path -LiteralPath (Join-Path $InstallPrepend 'pearl.exe')).Path) {
+        throw "Expected pearl to resolve to $InstallPrepend\pearl.exe, got $($ResolvedCmd.Source)"
+    }
+
+    # 3c. Install dir already in user PATH behind a shadowing pearl.exe: moves it ahead without duplicating.
+    Set-RawUserExpandPath "$NormalizedShadowDir;$NormalizedInstallPrepend;%USERPROFILE%\pearl-keep"
+    $env:Path = "$NormalizedShadowDir;$NormalizedInstallPrepend;$PreviousProcPath"
+    & (Join-Path $RepoRoot 'install.ps1')
+    $UserPathState = Get-RawUserPathState
+    if ($UserPathState.Kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+        throw "Expected REG_EXPAND_SZ to be preserved when reordering, got $($UserPathState.Kind)"
+    }
+    $UserParts = @($UserPathState.Value -split ';')
+    if ($UserParts.Count -ne 3 -or $UserParts[0].TrimEnd('\') -ine $NormalizedInstallPrepend -or $UserParts[1].TrimEnd('\') -ine $NormalizedShadowDir -or $UserParts[2] -ine '%USERPROFILE%\pearl-keep') {
+        throw "Expected $NormalizedInstallPrepend moved ahead of shadow without duplicates, got: $($UserPathState.Value)"
+    }
+    $SessionMatches = @($env:Path -split ';' | Where-Object { $_.Trim().TrimEnd('\') -ieq $NormalizedInstallPrepend })
+    if ($SessionMatches.Count -ne 1) {
+        throw "Expected $NormalizedInstallPrepend once on session PATH after reorder, found $($SessionMatches.Count)"
+    }
+    $ResolvedCmd = Get-Command 'pearl' -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    if ((Resolve-Path -LiteralPath $ResolvedCmd.Source).Path -ine (Resolve-Path -LiteralPath (Join-Path $InstallPrepend 'pearl.exe')).Path) {
+        throw "Expected pearl to resolve to $InstallPrepend\pearl.exe after reorder, got $($ResolvedCmd.Source)"
+    }
+
+    # 4. Checksum mismatch must fail and leave no installed binary.
     "0000000000000000000000000000000000000000000000000000000000000000  $Asset" | Set-Content -LiteralPath "$AssetPath.sha256" -NoNewline
     $InstallBad = Join-Path $WorkDir 'install-bad'
     $env:PEARL_INSTALL_DIR = $InstallBad
@@ -131,7 +219,7 @@ try {
         throw 'install.ps1 left a binary behind after checksum failure'
     }
 
-    # 4. Empty checksum file must fail and leave no installed binary.
+    # 5. Empty checksum file must fail and leave no installed binary.
     Set-Content -LiteralPath "$AssetPath.sha256" -Value '' -NoNewline
     $InstallEmpty = Join-Path $WorkDir 'install-empty'
     $env:PEARL_INSTALL_DIR = $InstallEmpty
@@ -148,7 +236,7 @@ try {
         throw 'install.ps1 left a binary behind after empty checksum failure'
     }
 
-    # 5. Non-loopback HTTP download URL must be rejected.
+    # 6. Non-loopback HTTP download URL must be rejected.
     $env:PEARL_DOWNLOAD_BASE = 'http://example.com/releases'
     $InstallHttp = Join-Path $WorkDir 'install-http'
     $env:PEARL_INSTALL_DIR = $InstallHttp
