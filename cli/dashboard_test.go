@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -579,8 +580,9 @@ func TestJobsViewAutocompleteUsesEveryJobID(t *testing.T) {
 		{ID: "release prep", Status: store.JobCompleted, Prompt: "ship it", WorkspaceRoot: "/work/release"},
 	}
 	command := dashboardCommandSuggestionsWithJobs("jobs ", jobs)
-	if len(command) != 1 || command[0].usage != "view <job-id>" ||
-		command[0].completion != "jobs view " {
+	if len(command) != 2 || command[0].usage != "view <job-id>" ||
+		command[0].completion != "jobs view " ||
+		command[1].usage != "--all" || command[1].completion != "jobs --all" {
 		t.Fatalf("jobs suggestions = %#v", command)
 	}
 	jobIDs := dashboardCommandSuggestionsWithJobs("jobs view ", jobs)
@@ -1287,5 +1289,357 @@ func TestDashboardSuggestionsAndFillWorkWithPearlPrefix(t *testing.T) {
 	)
 	if !strings.Contains(bareOutput, "├") || !strings.Contains(bareOutput, "│ › run  Run or retry a job") {
 		t.Fatalf("dashboard with bare pearl is missing suggestions:\n%s", bareOutput)
+	}
+}
+
+func TestDashboardHistorySavesDraftAndStepsAcrossWrappedMultilineEntries(t *testing.T) {
+	var history dashboardHistory
+	history.add("status")
+	history.add("job \"line one\nline two that wraps past narrow width\"")
+	history.add("jobs")
+
+	var input composerBuffer
+	input.set("wip draft")
+	var scroll dashboardBodyScroll
+	selected := 0
+	var notice dashboardNotice
+
+	apply := func(action string) {
+		dashboardApplyComposerAction(action, 20, &input, &history, &scroll, &selected, &notice, nil)
+	}
+
+	// Entering history from a non-empty draft with no suggestions saves it.
+	apply("previous")
+	if input.text != "jobs" || !history.browsing {
+		t.Fatalf("first previous = %q browsing=%v", input.text, history.browsing)
+	}
+	// Stepping onto a multiline/wrapped entry must not trap Up/Down.
+	apply("previous")
+	if !strings.HasPrefix(input.text, "job \"line one\n") || !history.browsing {
+		t.Fatalf("second previous = %q browsing=%v", input.text, history.browsing)
+	}
+	apply("previous")
+	if input.text != "status" || !history.browsing {
+		t.Fatalf("third previous was trapped by multiline entry: %q", input.text)
+	}
+	// Stepping down past newest restores the saved draft.
+	apply("next")
+	apply("next")
+	apply("next")
+	if input.text != "wip draft" || history.browsing {
+		t.Fatalf("next past newest did not restore draft: %q browsing=%v", input.text, history.browsing)
+	}
+
+	// Moving cursor left exits history browsing so edits apply to the recalled command.
+	apply("previous")
+	apply("collapse")
+	if history.browsing || input.text != "jobs" || input.cursor != 3 {
+		t.Fatalf("cursor edit did not exit history browsing: %#v browsing=%v", input, history.browsing)
+	}
+}
+
+func TestDashboardEmptyComposerDelegatesHomeAndEndToBodyScroll(t *testing.T) {
+	var scroll dashboardBodyScroll
+	scroll.fit(numberedBody(30), "input\nstatus\n", 80, 10, false)
+	var input composerBuffer
+	var history dashboardHistory
+	selected := 0
+	var notice dashboardNotice
+
+	dashboardApplyComposerAction("home", 73, &input, &history, &scroll, &selected, &notice, nil)
+	if scroll.offset != 23 {
+		t.Fatalf("empty composer Home did not scroll body to top: offset=%d", scroll.offset)
+	}
+	dashboardApplyComposerAction("end", 73, &input, &history, &scroll, &selected, &notice, nil)
+	if scroll.offset != 0 {
+		t.Fatalf("empty composer End did not scroll body to bottom: offset=%d", scroll.offset)
+	}
+
+	// Non-empty composer keeps Home/End for cursor navigation.
+	input.set("status")
+	dashboardApplyComposerAction("home", 73, &input, &history, &scroll, &selected, &notice, nil)
+	if input.cursor != 0 || scroll.offset != 0 {
+		t.Fatalf("non-empty Home moved scroll instead of cursor: cursor=%d offset=%d", input.cursor, scroll.offset)
+	}
+}
+
+func TestDashboardEscapeTiers(t *testing.T) {
+	var history dashboardHistory
+	history.add("jobs")
+	var input composerBuffer
+	input.set("draft in progress")
+	commandView := dashboardCommandView{command: "status", output: "ok\n"}
+	selected := 2
+	notice := errorNotice("some notice")
+
+	// Tier 1: while browsing history, Esc restores the saved draft.
+	recalled, ok := history.previousFrom(input.text)
+	if !ok {
+		t.Fatal("expected history recall")
+	}
+	input.set(recalled)
+	dashboardHandleEscape(&input, &history, &commandView, &selected, &notice)
+	if input.text != "draft in progress" || history.browsing || selected != 0 || notice.text != "" {
+		t.Fatalf("tier 1 Esc failed: text=%q browsing=%v selected=%d notice=%q", input.text, history.browsing, selected, notice.text)
+	}
+	if commandView.command == "" {
+		t.Fatal("tier 1 Esc prematurely dismissed command output")
+	}
+
+	// Tier 2: with non-empty draft, Esc clears the draft.
+	dashboardHandleEscape(&input, &history, &commandView, &selected, &notice)
+	if input.text != "" || commandView.command == "" {
+		t.Fatalf("tier 2 Esc failed: text=%q command=%q", input.text, commandView.command)
+	}
+
+	// Tier 3: with empty draft and completed command output, Esc dismisses output.
+	dashboardHandleEscape(&input, &history, &commandView, &selected, &notice)
+	if commandView.command != "" {
+		t.Fatalf("tier 3 Esc did not dismiss completed output: %#v", commandView)
+	}
+
+	// Running command output must not be dismissed by Esc.
+	runningView := dashboardCommandView{command: "run docs", running: true}
+	dashboardHandleEscape(&input, &history, &runningView, &selected, &notice)
+	if runningView.command == "" || !runningView.running {
+		t.Fatalf("Esc dismissed running command output: %#v", runningView)
+	}
+}
+
+func TestDashboardValidateCommandPreservesDraftOnRejection(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		input      string
+		running    bool
+		wantAccept bool
+		wantClear  bool
+		wantNotice string
+		wantLevel  dashboardNoticeLevel
+	}{
+		{name: "blocked while running", input: "status", running: true, wantNotice: "Wait for the running command", wantLevel: noticeError},
+		{name: "parse error", input: `job "unclosed`, wantNotice: "missing closing", wantLevel: noticeError},
+		{name: "unknown command", input: `jbo "long prompt"`, wantNotice: "Invalid command", wantLevel: noticeError},
+		{name: "invalid jobs subcommand", input: "jobs bad", wantNotice: "Invalid command", wantLevel: noticeError},
+		{name: "invalid archive flag", input: "archive --nope", wantNotice: "Usage: archive [--all]", wantLevel: noticeError},
+		{name: "invalid autonomous flag", input: "autonomous --nope", wantNotice: "Usage: autonomous", wantLevel: noticeError},
+		{name: "invalid respond args", input: "respond", wantNotice: "Usage: respond <job-id>", wantLevel: noticeError},
+		{name: "invalid clear args", input: "clear extra", wantNotice: "Usage: clear", wantLevel: noticeError},
+		{name: "clear blocked while running", input: "clear", running: true, wantNotice: "Wait for the running command", wantLevel: noticeError},
+		{name: "bare slash rejected", input: "/", wantNotice: "Invalid command", wantLevel: noticeError},
+		{name: "bare pearl clears", input: "pearl", wantClear: true, wantNotice: "already open", wantLevel: noticeInfo},
+		{name: "dashboard clears", input: "dashboard", wantClear: true, wantNotice: "already open", wantLevel: noticeInfo},
+		{name: "valid status accepted", input: "status", wantAccept: true},
+		{name: "valid jobs --all accepted", input: "jobs --all", wantAccept: true},
+		{name: "valid clear accepted", input: "clear", wantAccept: true},
+		{name: "slash command accepted", input: "/jobs --all", wantAccept: true},
+		{name: "slash clear accepted", input: "/clear", wantAccept: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, notice, clearInput, accepted := dashboardValidateCommand(test.input, test.running)
+			if accepted != test.wantAccept || clearInput != test.wantClear {
+				t.Fatalf("validate(%q, running=%v) = accept:%v clear:%v notice:%+v",
+					test.input, test.running, accepted, clearInput, notice)
+			}
+			if test.wantNotice != "" {
+				if !strings.Contains(notice.text, test.wantNotice) {
+					t.Fatalf("notice = %q, want substring %q", notice.text, test.wantNotice)
+				}
+				if notice.level != test.wantLevel {
+					t.Fatalf("notice level = %d, want %d", notice.level, test.wantLevel)
+				}
+			}
+		})
+	}
+}
+
+func TestRenderDashboardNoticeSeverityColors(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 12, 30, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name      string
+		notice    string
+		level     dashboardNoticeLevel
+		wantColor string
+	}{
+		{name: "error", notice: "Invalid command", level: noticeError, wantColor: ansiRed},
+		{name: "success", notice: "Model: claude-opus-4-6", level: noticeSuccess, wantColor: ansiGreen},
+		{name: "info", notice: "Model unchanged: claude-opus-4-6", level: noticeInfo, wantColor: ansiCyan},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			colored := renderDashboardState(nil, now, 80, true, nil, "", test.notice, 0, dashboardCommandView{noticeLevel: test.level})
+			want := test.wantColor + test.notice + ansiReset
+			if !strings.Contains(colored, want) {
+				t.Fatalf("colored notice missing %q:\n%q", want, colored)
+			}
+			plain := renderDashboardState(nil, now, 80, false, nil, "", test.notice, 0, dashboardCommandView{noticeLevel: test.level})
+			if strings.Contains(plain, "\x1b[") || !strings.Contains(plain, test.notice) {
+				t.Fatalf("plain notice invalid:\n%q", plain)
+			}
+		})
+	}
+}
+
+func TestRenderDashboardWorkspaceEmptyAndWaitingInputHints(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 12, 30, 0, 0, time.UTC)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := filepath.Join(home, "pearl-cli")
+
+	// True first run: 0 jobs in workspace.
+	firstRun := renderDashboardState(nil, now, 100, false, nil, "", "", 0, dashboardCommandView{
+		model:     "gpt-5.4",
+		workspace: root,
+	})
+	for _, want := range []string{
+		"No active jobs. Pearl is waiting for work.",
+		`Try "job <prompt>", "autonomous", "model", or press Space for all commands`,
+		"Workspace: " + displayJobDirectory(root),
+	} {
+		if !strings.Contains(firstRun, want) {
+			t.Fatalf("first-run dashboard missing %q:\n%s", want, firstRun)
+		}
+	}
+
+	// Idle workspace with pending and finished jobs shows counts without leaking job IDs.
+	idleJobs := []store.Job{
+		{ID: "pending-one", Status: store.JobPending, WorkspaceRoot: root, Prompt: "secret pending"},
+		{ID: "done-one", Status: store.JobCompleted, WorkspaceRoot: root, Prompt: "secret done"},
+		{ID: "failed-one", Status: store.JobFailed, WorkspaceRoot: root, Prompt: "secret failed"},
+	}
+	idleWithHistory := renderDashboardState(idleJobs, now, 100, false, nil, "", "", 0, dashboardCommandView{
+		workspace: root,
+	})
+	if !strings.Contains(idleWithHistory, `1 pending · 2 finished — type "jobs" to browse or Space for commands`) {
+		t.Fatalf("idle summary hint missing:\n%s", idleWithHistory)
+	}
+	if strings.Contains(idleWithHistory, "pending-one") || strings.Contains(idleWithHistory, "done-one") {
+		t.Fatalf("idle summary leaked inactive job IDs:\n%s", idleWithHistory)
+	}
+
+	// Active waiting_input job shows respond command hint below Question.
+	waitingJobs := []store.Job{
+		{ID: "deploy prod", Status: store.JobWaitingInput, Question: "Which region?", WorkspaceRoot: root, CreatedAt: now},
+	}
+	waitingOutput := renderDashboardState(waitingJobs, now, 100, false, nil, "", "", 0, dashboardCommandView{
+		workspace: root,
+	})
+	if !strings.Contains(waitingOutput, "Question: Which region?\n  → respond deploy\\ prod\n") {
+		t.Fatalf("waiting job missing respond hint below question:\n%s", waitingOutput)
+	}
+}
+
+func TestDashboardAutocompleteNormalizationProgressiveTabSlashAndClear(t *testing.T) {
+	jobs := []store.Job{
+		{ID: "release prep", Status: store.JobPending, Prompt: "prepare release"},
+		{ID: "fix-auth-bug", Status: store.JobPending, Prompt: "fix auth"},
+		{ID: "auth-api", Status: store.JobPending, Prompt: "auth api"},
+	}
+
+	// Leading/double spaces and quotes normalize cleanly on Tab fill.
+	for input, want := range map[string]string{
+		"  r":         "run",
+		"run  rel":    `run release\ prep`,
+		`run "rel`:    `run release\ prep`,
+		`/run  "rel`:  `/run release\ prep`,
+		"run auth":    "run auth-api",
+		"run bug":     "run fix-auth-bug",
+		"/m":          "/model",
+		"/":           "/run",
+		"/jobs --a":   "/jobs --all",
+		"archive --a": "archive --all",
+		"cle":         "clear",
+		"run":         "run ",
+		"respond":     "respond ",
+		"jobs":        "jobs ",
+		"folder":      "folder ",
+		"pearl run":   "pearl run ",
+		"/run":        "/run ",
+		"status":      "status",
+		"clear":       "clear",
+	} {
+		if got := dashboardFillSuggestionWithJobs(input, 0, jobs); got != want {
+			t.Errorf("dashboardFillSuggestionWithJobs(%q, 0) = %q, want %q", input, got, want)
+		}
+	}
+
+	// Slash prefix lists all top-level commands on bare "/".
+	all := dashboardCommandSuggestions(" ")
+	if got := dashboardCommandSuggestions("/"); !slices.Equal(got, all) {
+		t.Fatalf("dashboardCommandSuggestions(\"/\") did not return all top-level commands: %#v", got)
+	}
+	if got := dashboardCommandSuggestions("/r"); !slices.Equal(got, dashboardCommandSuggestions("r")) {
+		t.Fatalf("dashboardCommandSuggestions(\"/r\") = %#v", got)
+	}
+	if got := dashboardCommandSuggestions("archive "); len(got) != 1 || got[0].usage != "--all" {
+		t.Fatalf("archive suggestions = %#v", got)
+	}
+}
+
+func TestDashboardAutocompleteFoldersAndSubstringJobMatching(t *testing.T) {
+	jobs := []store.Job{
+		{ID: "fix-auth-bug", Status: store.JobPending, Prompt: "fix auth"},
+		{ID: "auth-api", Status: store.JobPending, Prompt: "auth api"},
+		{ID: "billing-auth", Status: store.JobWaitingInput, Question: "Retry?"},
+		{ID: "auth-waiting", Status: store.JobWaitingInput, Question: "Proceed?"},
+	}
+	folders := []store.Folder{
+		{Name: "api-backend", WorkspaceRoot: "/work/api"},
+		{Name: "backend", WorkspaceRoot: "/work/backend"},
+		{Name: "my app", WorkspaceRoot: "/work/my-app"},
+	}
+
+	// Prefix matches rank before substring matches across run, jobs view, and respond.
+	runMatches := dashboardCommandSuggestionsWithJobs("run auth", jobs)
+	if len(runMatches) != 2 || runMatches[0].usage != "auth-api" || runMatches[1].usage != "fix-auth-bug" {
+		t.Fatalf("run substring ranking = %#v", runMatches)
+	}
+	viewMatches := dashboardCommandSuggestionsWithJobs("jobs view auth", jobs)
+	if len(viewMatches) != 4 || viewMatches[0].usage != "auth-api" || viewMatches[1].usage != "auth-waiting" {
+		t.Fatalf("jobs view substring ranking = %#v", viewMatches)
+	}
+	respondMatches := dashboardCommandSuggestionsWithJobs("respond auth", jobs)
+	if len(respondMatches) != 2 || respondMatches[0].usage != "auth-waiting" || respondMatches[1].usage != "billing-auth" {
+		t.Fatalf("respond substring ranking = %#v", respondMatches)
+	}
+
+	// Folder autocomplete for folder edit/remove and job ... --folder.
+	editMatches := dashboardCommandSuggestionsWithContext("folder edit back", jobs, folders)
+	if len(editMatches) != 2 || editMatches[0].usage != "backend" || editMatches[1].usage != "api-backend" {
+		t.Fatalf("folder edit suggestions = %#v", editMatches)
+	}
+	if got := dashboardFillSuggestionWithContext("folder edit back", 0, jobs, folders); got != "folder edit backend" {
+		t.Fatalf("folder edit fill = %q", got)
+	}
+	if got := dashboardFillSuggestionWithContext("folder remove my", 0, jobs, folders); got != `folder remove my\ app` {
+		t.Fatalf("folder remove fill = %q", got)
+	}
+
+	jobFolderMatches := dashboardCommandSuggestionsWithContext(`job "fix tests" --folder back`, jobs, folders)
+	if len(jobFolderMatches) != 2 || jobFolderMatches[0].usage != "backend" || jobFolderMatches[1].usage != "api-backend" {
+		t.Fatalf("job --folder suggestions = %#v", jobFolderMatches)
+	}
+	if got := dashboardFillSuggestionWithContext(`job "fix tests" --folder "my`, 0, jobs, folders); got != `job "fix tests" --folder my\ app` {
+		t.Fatalf("job --folder fill = %q", got)
+	}
+	if got := dashboardFillSuggestionWithContext(`job "fix tests" --folder back`, 1, jobs, folders); got != `job "fix tests" --folder api-backend` {
+		t.Fatalf("job --folder substring fill = %q", got)
+	}
+}
+
+func TestRenderDashboardDropdownStylesUsageAndDescriptionInColor(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 12, 30, 0, 0, time.UTC)
+	colored := renderDashboardState(nil, now, 80, true, nil, "r", "", 1, dashboardCommandView{})
+	if !strings.Contains(colored, ansiBold+ansiCyan+"› respond"+ansiReset+ansiCyan+"  Open the answer editor") {
+		t.Fatalf("selected suggestion missing bold-cyan usage + cyan description:\n%q", colored)
+	}
+	if !strings.Contains(colored, "  run"+ansiDim+"  Run or retry a job"+ansiReset) {
+		t.Fatalf("unselected suggestion missing bright usage + dim description:\n%q", colored)
+	}
+	// Stripping ANSI escapes from colored dropdown rows must preserve exact terminal width.
+	for _, line := range strings.Split(strings.TrimSuffix(colored, "\n"), "\n") {
+		plain := dashboardOutputText(line)
+		if strings.HasPrefix(plain, "│") && len([]rune(plain)) != 80 {
+			t.Fatalf("colored composer row width = %d, want 80: %q", len([]rune(plain)), plain)
+		}
 	}
 }
