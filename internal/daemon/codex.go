@@ -159,6 +159,9 @@ func (r CodexRunner) Run(
 	if err != nil {
 		return "", err
 	}
+	if err := validateProviderArguments(model, threadID); err != nil {
+		return "", err
+	}
 	prompt := resumePrompt(job, threadID, answer)
 	var transcript []codexTranscriptMessage
 	if threadID != "" {
@@ -201,7 +204,6 @@ func (r CodexRunner) Run(
 	command.Dir = job.ExecutionRoot()
 	command.Env = codexEnvironment(proxy.Key)
 	command.Stdin = strings.NewReader(prompt + codexQuestionReminder)
-	command.Cancel = func() error { return command.Process.Signal(os.Interrupt) }
 	command.WaitDelay = 5 * time.Second
 	var stderr codexTailBuffer
 	command.Stderr = &stderr
@@ -209,9 +211,11 @@ func (r CodexRunner) Run(
 	if err != nil {
 		return "", fmt.Errorf("connect to Codex: %w", err)
 	}
-	if err := command.Start(); err != nil {
+	stop, err := agent.StartProcessGroup(command)
+	if err != nil {
 		return "", fmt.Errorf("start Codex: %w", err)
 	}
+	defer stop()
 
 	parser := &codexEventParser{
 		ctx:           ctx,
@@ -524,7 +528,7 @@ type codexEventParser struct {
 func (p *codexEventParser) read(output io.Reader) error {
 	reader := bufio.NewReaderSize(output, 64<<10)
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readProviderLine(reader)
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
 			var event codexEvent
 			if json.Unmarshal(trimmed, &event) == nil {

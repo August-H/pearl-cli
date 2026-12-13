@@ -2,21 +2,28 @@ package agent
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/August-H/pearl-cli/agent_functions"
+	"github.com/August-H/pearl-cli/internal/pearlpaths"
+	"github.com/August-H/pearl-cli/internal/workspacepath"
 )
 
 const (
 	readSkillTool = "read_skill"
 	// maxSkillBytes caps one skill file; a skill is instructions, not data.
 	maxSkillBytes          = 256 << 10
+	maxSkillNameLen        = 128
 	maxSkillDescriptionLen = 200
 )
 
@@ -30,23 +37,52 @@ type Skill struct {
 
 // SkillsDirectory returns the folder Pearl loads skills from.
 func SkillsDirectory() (string, error) {
-	paths := pearlConfigFiles("skills", false)
-	if len(paths) == 0 {
-		return "", errors.New("could not determine the user config directory; set PEARL_CONFIG_DIR")
+	paths, err := pearlpaths.Resolve()
+	if err != nil {
+		return "", err
 	}
-	return paths[0], nil
+	return filepath.Join(paths.Directory, "skills"), nil
 }
 
 // EnsureSkillsDirectory creates the skills folder if needed and returns it.
 func EnsureSkillsDirectory() (string, error) {
-	directory, err := SkillsDirectory()
+	paths, err := pearlpaths.Resolve()
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(directory, 0o755); err != nil {
+	if err := pearlpaths.Ensure(paths); err != nil {
+		return "", err
+	}
+	directory := filepath.Join(paths.Directory, "skills")
+	if err := os.Mkdir(directory, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", fmt.Errorf("create skills folder: %w", err)
 	}
+	if err := checkSkillDirectory(directory); err != nil {
+		return "", err
+	}
 	return directory, nil
+}
+
+func checkSkillDirectory(directory string) error {
+	info, err := os.Lstat(directory)
+	if err != nil {
+		return err
+	}
+	if workspacepath.IsLink(info) || !info.IsDir() {
+		return fmt.Errorf("expected a directory without links: %s", directory)
+	}
+	return nil
+}
+
+func openSkillConfig(directory string) (*os.Root, error) {
+	config := filepath.Dir(directory)
+	if err := checkSkillDirectory(config); err != nil {
+		return nil, err
+	}
+	if err := checkSkillDirectory(directory); err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(config)
 }
 
 // LoadSkills lists the skills in the skills folder, sorted by name. A missing
@@ -56,14 +92,15 @@ func LoadSkills() ([]Skill, error) {
 	if err != nil {
 		return nil, err
 	}
-	return loadSkillsFrom(directory)
-}
-
-func loadSkillsFrom(directory string) ([]Skill, error) {
-	entries, err := os.ReadDir(directory)
+	root, err := openSkillConfig(directory)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), "skills")
 	if err != nil {
 		return nil, fmt.Errorf("read skills folder: %w", err)
 	}
@@ -74,11 +111,11 @@ func loadSkillsFrom(directory string) ([]Skill, error) {
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		path := filepath.Join(directory, name)
+		path := filepath.Join("skills", name)
 		fallback := strings.TrimSuffix(name, filepath.Ext(name))
 		switch {
 		case entry.IsDir():
-			path = skillFileInFolder(path)
+			path = skillFileInFolder(root, path)
 			fallback = name
 			if path == "" {
 				continue
@@ -86,7 +123,11 @@ func loadSkillsFrom(directory string) ([]Skill, error) {
 		case !strings.EqualFold(filepath.Ext(name), ".md") || strings.EqualFold(name, "README.md"):
 			continue
 		}
-		skill, err := readSkill(path, fallback)
+		contents, err := readSkillFile(root, path)
+		if err != nil {
+			continue
+		}
+		skill, err := readSkill(filepath.Join(root.Name(), path), fallback, contents)
 		if err != nil || seen[strings.ToLower(skill.Name)] {
 			continue
 		}
@@ -99,8 +140,8 @@ func loadSkillsFrom(directory string) ([]Skill, error) {
 	return skills, nil
 }
 
-func skillFileInFolder(folder string) string {
-	entries, err := os.ReadDir(folder)
+func skillFileInFolder(root *os.Root, folder string) string {
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(folder))
 	if err != nil {
 		return ""
 	}
@@ -114,11 +155,7 @@ func skillFileInFolder(folder string) string {
 
 // readSkill reads a skill's name and description from its front matter, or
 // falls back to the file name and the first line of text.
-func readSkill(path, fallbackName string) (Skill, error) {
-	contents, err := readSkillFile(path)
-	if err != nil {
-		return Skill{}, err
-	}
+func readSkill(path, fallbackName, contents string) (Skill, error) {
 	skill := Skill{Name: fallbackName, Path: path}
 	body := contents
 	if frontMatter, rest, found := splitFrontMatter(contents); found {
@@ -139,6 +176,9 @@ func readSkill(path, fallbackName string) (Skill, error) {
 			}
 		}
 	}
+	if utf8.RuneCountInString(skill.Name) > maxSkillNameLen || strings.IndexFunc(skill.Name, unicode.IsControl) >= 0 {
+		return Skill{}, errors.New("invalid skill name")
+	}
 	if skill.Description == "" {
 		scanner := bufio.NewScanner(strings.NewReader(body))
 		for scanner.Scan() {
@@ -155,19 +195,29 @@ func readSkill(path, fallbackName string) (Skill, error) {
 	return skill, nil
 }
 
-func readSkillFile(path string) (string, error) {
-	info, err := os.Stat(path)
+func (skill Skill) Read() (string, error) {
+	directory, err := SkillsDirectory()
 	if err != nil {
 		return "", err
 	}
-	if info.Size() > maxSkillBytes {
-		return "", fmt.Errorf("skill file is %d bytes; the limit is %d", info.Size(), maxSkillBytes)
+	name, err := filepath.Rel(directory, skill.Path)
+	if err != nil || !filepath.IsLocal(name) {
+		return "", errors.New("skill is outside the skills folder")
 	}
-	contents, err := os.ReadFile(path)
+	root, err := openSkillConfig(directory)
 	if err != nil {
 		return "", err
 	}
-	return string(bytes.ReplaceAll(contents, []byte("\r\n"), []byte("\n"))), nil
+	defer root.Close()
+	return readSkillFile(root, filepath.Join("skills", name))
+}
+
+func readSkillFile(root *os.Root, path string) (string, error) {
+	contents, err := agent_functions.ReadFileIn(root, path, maxSkillBytes)
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(contents, "\r\n", "\n"), nil
 }
 
 func splitFrontMatter(contents string) (frontMatter, body string, found bool) {
@@ -231,7 +281,7 @@ func runReadSkillTool(_ context.Context, call agentToolCall) agentToolResult {
 	name := strings.TrimSpace(arguments.Name)
 	for _, skill := range skills {
 		if strings.EqualFold(skill.Name, name) {
-			contents, err := readSkillFile(skill.Path)
+			contents, err := skill.Read()
 			if err != nil {
 				return agentToolResult{Error: err.Error()}
 			}

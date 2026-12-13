@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -65,6 +66,8 @@ func acpUpdate(body string) acpPromptAction {
 }
 
 func TestAntigravityRunnerRunsAJob(t *testing.T) {
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "must-not-reach-the-server")
+	t.Setenv("ANTHROPIC_API_KEY", "must-not-reach-the-server")
 	profile := setUpAntigravity(t, `{"model":"m","antigravity_model":"gemini-chosen","max_depth":5,"allow_unsandboxed_commands":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
 	filePath := filepath.Join(job.WorkspaceRoot, "a.go")
@@ -100,7 +103,7 @@ func TestAntigravityRunnerRunsAJob(t *testing.T) {
 	}
 	environment := readCodexRecord(t, record, ".env")
 	if strings.Contains(environment, "must-not-reach-the-server") {
-		t.Fatal("a Gemini API key would override the Google sign-in")
+		t.Fatal("unrelated credentials reached the server")
 	}
 	wantEnv := []string{"GEMINI_HOME=" + profile, "AGY_ACP_FORCE_FILE_STORAGE=1", "ANTIGRAVITY_HARNESS_PATH=" + install.Harness}
 	if runtime.GOOS != "windows" {
@@ -226,13 +229,24 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 		{"read outside", location("read", filepath.Join(other, "a.go")), true},
 		{"read Pearl's config", location("read", filepath.Join(config, ".env")), false},
 		{"path in tool input", acpToolCall{Kind: "edit", RawInput: map[string]any{"TargetFile": filepath.Join(other, "a")}}, false},
-		{"command without a path", acpToolCall{Kind: "execute", RawInput: map[string]any{"CommandLine": "go test"}}, true},
+		{"command without a path", acpToolCall{Kind: "execute", RawInput: map[string]any{"CommandLine": "go test"}}, false},
+		{"unrecognized", location("unknown", "a.go"), false},
+		{"network disabled", acpToolCall{Kind: "fetch"}, false},
+		{"no edit target", acpToolCall{Kind: "edit"}, false},
+		{"missing destination", location("move", "a.go"), false},
+		{"search config ancestor", location("search", filepath.Dir(config)), false},
+		{"nested safe edit", acpToolCall{Kind: "edit", RawInput: map[string]any{"edits": []any{map[string]any{"path": "a.go"}}}}, true},
+		{"nested denied edit", acpToolCall{Kind: "edit", RawInput: map[string]any{"path": "a.go", "edits": []any{map[string]any{"path": filepath.Join(other, "b.go")}}}}, false},
+		{"invalid target", acpToolCall{Kind: "edit", RawInput: map[string]any{"path": "a.go", "TargetFile": nil}}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if err := antigravityPermissionDenied(test.tool, workspace); (err == nil) != test.allowed {
+			if err := antigravityPermissionDenied(test.tool, workspace, false); (err == nil) != test.allowed {
 				t.Fatalf("decision = %v, want allowed=%v", err, test.allowed)
 			}
 		})
+	}
+	if err := antigravityPermissionDenied(acpToolCall{Kind: "fetch"}, workspace, true); err != nil {
+		t.Fatalf("explicit network access denied: %v", err)
 	}
 
 	session := &antigravitySession{parser: &codexEventParser{job: store.Job{WorkspaceRoot: workspace}}}
@@ -251,6 +265,17 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 	result, failure := request("fs/read_text_file", map[string]any{"path": path, "line": 2, "limit": 1})
 	if failure != nil || result.(map[string]string)["content"] != "two" {
 		t.Fatalf("read = %v, %v", result, failure)
+	}
+	result, failure = request("fs/read_text_file", map[string]any{"path": path, "line": 2, "limit": math.MaxInt})
+	if failure != nil || result.(map[string]string)["content"] != "two\nthree" {
+		t.Fatalf("large line limit = %v, %v", result, failure)
+	}
+	private := filepath.Join(config, "settings.json")
+	if err := os.WriteFile(private, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAgentTextFile(workspace, private, nil, nil); err == nil {
+		t.Fatal("file reader allowed a private config file")
 	}
 	outside := filepath.Join(other, "escape.txt")
 	if _, failure := request("fs/write_text_file", map[string]any{"path": outside, "content": "x"}); failure == nil {
@@ -283,7 +308,17 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 	if err := os.WriteFile(outsideSecret, []byte("outside-secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if text, err := readAgentTextFile(workspace, outsideSecret, nil, nil); err != nil || text != "outside-secret" {
+		t.Fatalf("ordinary outside read = %q, %v", text, err)
+	}
 	if runtime.GOOS != "windows" {
+		alias := filepath.Join(other, "alias")
+		if err := os.Symlink(config, alias); err != nil {
+			t.Fatal(err)
+		}
+		if _, failure := request("fs/read_text_file", map[string]any{"path": filepath.Join(alias, "settings.json")}); failure == nil {
+			t.Fatal("read denied file through outside directory alias")
+		}
 		symPath := filepath.Join(workspace, "sym.txt")
 		if err := os.Symlink(outsideSecret, symPath); err != nil {
 			t.Fatal(err)

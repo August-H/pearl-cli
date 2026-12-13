@@ -1,5 +1,17 @@
 # pearl-cli Security Audit — December 2026
 
+## Follow-up: provider and daemon hardening
+
+The findings and counts below are the original audit snapshot, not a count of open issues. This follow-up covers these controls:
+
+- **Provider startup (L2-01, L2-03, L2-13):** Claude jobs, orchestration, and model queries use user settings only, disable hooks, and request strict MCP configuration. Provider processes receive allowlisted environments. Claude and Codex reject option-like model and session arguments. Codex jobs use process-group cleanup.
+- **File access (L1-08, L1-09, L2-02, L2-05, L2-06):** Pearl creates private skill directories and reads skills through bounded, link-rejecting file operations. Antigravity file reads use the checked canonical path. Recursive search requests cannot cover protected credential directories. Claude file requests must identify the expected target unambiguously.
+- **Permissions (L2-07):** Pearl declines explicit Antigravity execution and unknown-tool approval requests. Network requests require `allow_command_network`. File approvals check nested targets. These checks apply when the provider asks for permission; they do not isolate the provider's own network connection or replace an OS sandbox.
+- **Input limits (L2-14):** Provider stdout messages are limited to 16 MiB per line. The daemon limits request bodies to 2 MiB, requires a single JSON value for JSON endpoints, and sets read and idle timeouts.
+- **Linux isolation (L1-02, partial):** Bubblewrap starts a new session, isolates IPC, and drops capabilities. This does not isolate all host Unix sockets. The macOS sandbox policy and release signing are outside this follow-up.
+
+## Original findings
+
 Seven parallel auditors each reviewed one layer of the codebase line by line. Every finding below was checked against the code and its callers.
 
 | Layer | Scope | Critical | High | Medium | Low/Info |

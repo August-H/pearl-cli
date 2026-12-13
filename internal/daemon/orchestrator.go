@@ -753,6 +753,9 @@ func askOrchestrator(ctx context.Context, session store.AutonomousSession, promp
 // askClaude asks the installed Claude Code one question with every tool turned off,
 // passing on its words as they arrive.
 func askClaude(ctx context.Context, model, workspace, prompt string, progress orchestratorProgress) (string, error) {
+	if err := validateProviderArguments(model, ""); err != nil {
+		return "", err
+	}
 	release, err := resource.Acquire(ctx)
 	if err != nil {
 		return "", err
@@ -764,8 +767,9 @@ func askClaude(ctx context.Context, model, workspace, prompt string, progress or
 	}
 	arguments := []string{
 		"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-		"--tools", "", "--strict-mcp-config", "--no-session-persistence",
+		"--tools", "", "--no-session-persistence",
 	}
+	arguments = append(arguments, claudeIsolationArguments(`{"disableAllHooks":true}`)...)
 	if model = strings.TrimSpace(model); model != "" {
 		arguments = append(arguments, "--model", model)
 	}
@@ -784,9 +788,14 @@ func askClaude(ctx context.Context, model, workspace, prompt string, progress or
 	if err != nil {
 		return "", fmt.Errorf("start Claude Code: %w", err)
 	}
-	defer stop()
-	result := readClaudeStream(stdout, progress)
+	result, err := readClaudeStream(stdout, progress)
+	if err != nil {
+		stop()
+		_ = command.Wait()
+		return "", fmt.Errorf("read Claude Code output: %w", err)
+	}
 	waitErr := command.Wait()
+	stop()
 	var report claudeEvent
 	if json.Unmarshal(result, &report) == nil {
 		var tokens int64
@@ -801,11 +810,11 @@ func askClaude(ctx context.Context, model, workspace, prompt string, progress or
 }
 
 // readClaudeStream passes on the words and returns the final result message.
-func readClaudeStream(output io.Reader, progress orchestratorProgress) []byte {
+func readClaudeStream(output io.Reader, progress orchestratorProgress) ([]byte, error) {
 	reader := bufio.NewReaderSize(output, 64<<10)
 	var result []byte
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readProviderLine(reader)
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
 			var message struct {
 				Type  string `json:"type"`
@@ -831,8 +840,11 @@ func readClaudeStream(output io.Reader, progress orchestratorProgress) []byte {
 				}
 			}
 		}
+		if errors.Is(err, io.EOF) {
+			return result, nil
+		}
 		if err != nil {
-			return result
+			return nil, err
 		}
 	}
 }

@@ -10,6 +10,9 @@ import (
 )
 
 func TestCommandEnvironmentKeepsOnlyAllowedNames(t *testing.T) {
+	if commandEnvironment([]string{"DATABASE_URL=hidden"}, nil) == nil {
+		t.Fatal("nil environment would inherit the parent environment")
+	}
 	kept := commandEnvironment([]string{
 		"PATH=/bin",
 		"HOME=/home/me",

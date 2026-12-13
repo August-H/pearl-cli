@@ -72,6 +72,20 @@ func TestDeniedCoversCredentialsAndPearlConfig(t *testing.T) {
 	}
 }
 
+func TestCustomProviderDirectoriesArePrivate(t *testing.T) {
+	for _, name := range []string{"PEARL_ANTIGRAVITY_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"} {
+		directory := filepath.Join(t.TempDir(), "provider")
+		t.Setenv(name, directory)
+		if !Denied(filepath.Join(directory, "credentials.json")) || !WriteDenied(directory) {
+			t.Errorf("%s is not protected", name)
+		}
+		parent := CanonicalPath(filepath.Dir(directory))
+		if !DeniedCanonical(parent, true) || DeniedCanonical(parent, false) {
+			t.Errorf("%s ancestor must block recursive access only", name)
+		}
+	}
+}
+
 func TestDanglingSymlinkIntoDeniedRootIsDenied(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need extra privileges on Windows")

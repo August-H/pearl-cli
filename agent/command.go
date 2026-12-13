@@ -162,7 +162,7 @@ func commandEnvironment(environment, extra []string) []string {
 	for _, name := range extra {
 		allowed[strings.ToUpper(strings.TrimSpace(name))] = true
 	}
-	var kept []string
+	kept := make([]string, 0, len(environment))
 	for _, value := range environment {
 		name, _, _ := strings.Cut(value, "=")
 		upper := strings.ToUpper(name)
@@ -178,6 +178,10 @@ func commandEnvironment(environment, extra []string) []string {
 func SafeCommandEnvironment(environment []string) []string {
 	policy, _ := loadCommandPolicy()
 	return commandEnvironment(environment, policy.AllowedEnv)
+}
+
+func ProviderEnvironment(names ...string) []string {
+	return commandEnvironment(os.Environ(), names)
 }
 
 func executeWorkspaceCommand(ctx context.Context, executable string, args []string, directory string, extraEnvironment []string) (commandResult, error) {

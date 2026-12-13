@@ -546,7 +546,10 @@ func TestReadClaudeStreamPassesOnWordsAndReturnsTheResult(t *testing.T) {
 		`{"type":"result","subtype":"success","result":"Hello there"}`,
 	}, "\n") + "\n"
 	var words []string
-	result := readClaudeStream(strings.NewReader(stream), func(kind, text string) { words = append(words, kind+":"+text) })
+	result, err := readClaudeStream(strings.NewReader(stream), func(kind, text string) { words = append(words, kind+":"+text) })
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Join(words, "|") != "thought:hmm|text:Hello |text:there" {
 		t.Errorf("words = %v", words)
 	}

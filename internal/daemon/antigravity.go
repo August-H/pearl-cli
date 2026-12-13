@@ -162,13 +162,11 @@ func AntigravityLogout() error {
 }
 
 func antigravityEnvironment(install AntigravityInstall, profile string, browser bool) []string {
-	// Credentials in the environment would override the Google sign-in.
-	environment := environmentWithout(
-		"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
-		"GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI", "GCLOUD_PROJECT",
-		"CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH", "GEMINI_HOME",
-		"AGY_ACP_FORCE_FILE_STORAGE", "ANTIGRAVITY_HARNESS_PATH", "BROWSER", "PYTHONUNBUFFERED",
-	)
+	var loginVariables []string
+	if browser {
+		loginVariables = []string{"DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"}
+	}
+	environment := agent.ProviderEnvironment(loginVariables...)
 	temporary := filepath.Join(profile, "tmp")
 	environment = append(environment,
 		"GEMINI_HOME="+profile,
@@ -294,7 +292,10 @@ func (r AntigravityRunner) Run(
 	command.Dir = execRoot
 	command.Env = antigravityEnvironment(install, profile, false)
 
-	session := &antigravitySession{parser: run.parser, tools: map[string]*acpToolCall{}, recorded: map[string]bool{}}
+	session := &antigravitySession{
+		parser: run.parser, tools: map[string]*acpToolCall{}, recorded: map[string]bool{},
+		allowNetwork: permissions.AllowNetwork,
+	}
 	runContext, cancelRun := context.WithCancel(run.ctx)
 	defer cancelRun()
 	var needsSignIn sync.Once
@@ -345,12 +346,12 @@ func antigravityInstructions() string {
 	skills, _ := agent.LoadSkills()
 	remaining := antigravitySkillsMaxBytes
 	for _, skill := range skills {
-		data, err := os.ReadFile(skill.Path)
+		data, err := skill.Read()
 		if err != nil || len(data) > remaining {
 			continue
 		}
 		remaining -= len(data)
-		instructions += "\n\nThe user saved this skill. Follow it when it fits the task.\n<skill name=\"" + skill.Name + "\">\n" + string(data) + "\n</skill>"
+		instructions += "\n\nThe user saved this skill. Follow it when it fits the task.\n<skill name=\"" + skill.Name + "\">\n" + data + "\n</skill>"
 	}
 	return instructions
 }
@@ -397,16 +398,17 @@ type acpToolCall struct {
 // antigravitySession handles one job's conversation. Its lock covers everything
 // shared between the job's goroutine and the one reading server messages.
 type antigravitySession struct {
-	lock      sync.Mutex
-	client    *acpClient
-	parser    *codexEventParser
-	sessionID string
-	message   strings.Builder
-	thought   strings.Builder
-	tools     map[string]*acpToolCall
-	recorded  map[string]bool
-	written   map[string]bool
-	question  string
+	allowNetwork bool
+	lock         sync.Mutex
+	client       *acpClient
+	parser       *codexEventParser
+	sessionID    string
+	message      strings.Builder
+	thought      strings.Builder
+	tools        map[string]*acpToolCall
+	recorded     map[string]bool
+	written      map[string]bool
+	question     string
 }
 
 func (s *antigravitySession) attach(client *acpClient) {
@@ -781,9 +783,6 @@ func (s *antigravitySession) request(method string, params json.RawMessage) (any
 		if json.Unmarshal(params, &input) != nil || !filepath.IsAbs(input.Path) {
 			return nil, &acpError{Code: -32602, Message: "a read needs an absolute path"}
 		}
-		if err := agentMayRead(workspace, input.Path); err != nil {
-			return nil, &acpError{Code: -32602, Message: err.Error()}
-		}
 		content, err := readAgentTextFile(workspace, input.Path, input.Line, input.Limit)
 		if err != nil {
 			return nil, &acpError{Code: -32002, Message: err.Error()}
@@ -842,22 +841,25 @@ func writeAgentTextFile(workspace, path, content string) (string, error) {
 }
 
 func readAgentTextFile(workspace, path string, line, limit *int) (string, error) {
-	var (
-		root *os.Root
-		name string
-		err  error
-	)
+	var canonical string
+	var err error
 	if canonWS, rel, ok := workspaceRelativePath(workspace, path); ok {
-		if _, err := workspacepath.Resolve(canonWS, rel); err != nil {
-			return "", err
-		}
-		root, err = os.OpenRoot(canonWS)
-		name = rel
+		canonical, err = workspacepath.Resolve(canonWS, rel)
 	} else {
-		canonical := workspacepath.CanonicalPath(path)
-		root, err = os.OpenRoot(filepath.Dir(canonical))
-		name = filepath.Base(canonical)
+		canonical, err = workspacepath.Canonical(path)
 	}
+	if err != nil {
+		return "", err
+	}
+	if err := checkAgentRead(path, canonical, false); err != nil {
+		return "", err
+	}
+	volume := filepath.VolumeName(canonical) + string(filepath.Separator)
+	name, err := filepath.Rel(volume, canonical)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(volume)
 	if err != nil {
 		return "", errors.New("file not found")
 	}
@@ -876,7 +878,7 @@ func readAgentTextFile(workspace, path string, line, limit *int) (string, error)
 	}
 	end := len(lines)
 	if limit != nil && *limit >= 0 {
-		end = min(start+*limit, len(lines))
+		end = start + min(*limit, len(lines)-start)
 	}
 	return strings.Join(lines[start:end], "\n"), nil
 }
@@ -911,7 +913,7 @@ func (s *antigravitySession) permission(params json.RawMessage) any {
 		return cancelled
 	}
 	kind := "allow_once"
-	if antigravityPermissionDenied(request.ToolCall, s.parser.job.ExecutionRoot()) != nil {
+	if antigravityPermissionDenied(request.ToolCall, s.parser.job.ExecutionRoot(), s.allowNetwork) != nil {
 		kind = "reject_once"
 	}
 	for _, option := range request.Options {
@@ -922,30 +924,77 @@ func (s *antigravitySession) permission(params json.RawMessage) any {
 	return cancelled
 }
 
-// antigravityPermissionDenied applies Pearl's path rules to a tool call. The
-// sandbox around the server is what confines commands; this refuses earlier, and
-// covers systems where the user opted out of the sandbox.
-func antigravityPermissionDenied(tool acpToolCall, workspace string) error {
-	var paths []string
-	for _, location := range tool.Locations {
-		paths = append(paths, location.Path)
-	}
-	for key, value := range tool.RawInput {
-		lower := strings.ToLower(key)
-		if text, ok := value.(string); ok && text != "" && (strings.Contains(lower, "path") || strings.Contains(lower, "file")) {
-			paths = append(paths, text)
+func antigravityPermissionDenied(tool acpToolCall, workspace string, allowNetwork bool) error {
+	switch tool.Kind {
+	case "read", "search", "edit", "delete", "move":
+	case "fetch", "network":
+		if !allowNetwork {
+			return errors.New("network access is off for Pearl jobs")
 		}
+	default:
+		return fmt.Errorf("Pearl cannot approve %q in unattended jobs", tool.Kind)
+	}
+	paths := make(map[string]bool)
+	for _, location := range tool.Locations {
+		paths[location.Path] = true
+	}
+	if err := collectPermissionPaths(tool.RawInput, false, paths, 0); err != nil {
+		return err
+	}
+	if len(paths) > 128 {
+		return errors.New("too many paths in permission request")
+	}
+	if (len(paths) == 0 && tool.Kind != "fetch" && tool.Kind != "network") || (tool.Kind == "move" && len(paths) < 2) {
+		return errors.New("missing file paths in permission request")
 	}
 	changes := tool.Kind == "edit" || tool.Kind == "delete" || tool.Kind == "move"
-	for _, path := range paths {
+	for path := range paths {
+		if strings.TrimSpace(path) == "" {
+			return errors.New("empty path in permission request")
+		}
 		var err error
 		if changes {
 			err = agentMayWrite(workspace, path)
 		} else {
-			err = agentMayRead(workspace, path)
+			err = agentMayRead(workspace, path, tool.Kind == "search")
 		}
 		if err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func collectPermissionPaths(value any, pathField bool, paths map[string]bool, depth int) error {
+	if depth > 16 || len(paths) > 128 {
+		return errors.New("permission request is too complex")
+	}
+	switch input := value.(type) {
+	case map[string]any:
+		if pathField {
+			return errors.New("invalid path in permission request")
+		}
+		for key, child := range input {
+			key = strings.ToLower(key)
+			isPath := strings.Contains(key, "path") || strings.Contains(key, "file") ||
+				strings.HasSuffix(key, "directory") || key == "cwd" || key == "source" || key == "destination" || key == "from" || key == "to"
+			if err := collectPermissionPaths(child, isPath, paths, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range input {
+			if err := collectPermissionPaths(child, pathField, paths, depth+1); err != nil {
+				return err
+			}
+		}
+	case string:
+		if pathField {
+			paths[input] = true
+		}
+	default:
+		if pathField {
+			return errors.New("invalid path in permission request")
 		}
 	}
 	return nil
@@ -1100,7 +1149,7 @@ func (c *acpClient) readMessages(stdout io.Reader, onLog func(string)) {
 	reader := bufio.NewReaderSize(stdout, 64<<10)
 	var failure error
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readProviderLine(reader)
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
 			var message acpMessage
 			if json.Unmarshal(trimmed, &message) == nil && message.JSONRPC != "" {

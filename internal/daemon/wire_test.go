@@ -18,6 +18,34 @@ import (
 	"github.com/August-H/pearl-cli/internal/store"
 )
 
+func TestProviderLineBounds(t *testing.T) {
+	reader := bufio.NewReaderSize(strings.NewReader(strings.Repeat("a", 5000)+"\nfinal"), 64)
+	line, err := readProviderLine(reader)
+	if err != nil || len(line) != 5001 {
+		t.Fatalf("fragmented line length = %d, %v", len(line), err)
+	}
+	last, err := readProviderLine(reader)
+	if err != io.EOF || string(last) != "final" || line[0] != 'a' {
+		t.Fatalf("final line = %q, %v", last, err)
+	}
+	tooLarge := strings.NewReader(strings.Repeat("a", maxProviderLineBytes+1))
+	if line, err := readProviderLine(bufio.NewReader(tooLarge)); err == nil || err == io.EOF || line != nil {
+		t.Fatalf("oversized line length = %d, %v", len(line), err)
+	}
+}
+
+func TestDaemonRejectsTrailingAndOversizedJSON(t *testing.T) {
+	handler := (&Server{}).routes()
+	for _, suffix := range []string{"{}", "garbage", strings.Repeat(" ", 2<<20)} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(`{"prompt":"test"}`+suffix))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest || strings.Contains(response.Body.String(), "workspace_root") {
+			t.Fatalf("trailing data reached job validation: %d, %s", response.Code, response.Body.String())
+		}
+	}
+}
+
 func TestCompressedEventsFlushBeforeJobFinishes(t *testing.T) {
 	root := t.TempDir()
 	state, err := store.Open(filepath.Join(root, "pearl.db"))
