@@ -797,11 +797,16 @@ type codexTailBuffer struct {
 }
 
 func (b *codexTailBuffer) Write(chunk []byte) (int, error) {
-	b.data = append(b.data, chunk...)
-	if len(b.data) > codexStderrTailBytes {
-		b.data = b.data[len(b.data)-codexStderrTailBytes:]
+	size := len(chunk)
+	if size > codexStderrTailBytes {
+		chunk = chunk[size-codexStderrTailBytes:]
 	}
-	return len(chunk), nil
+	if drop := len(b.data) + len(chunk) - codexStderrTailBytes; drop > 0 {
+		kept := copy(b.data, b.data[drop:])
+		b.data = b.data[:kept]
+	}
+	b.data = append(b.data, chunk...)
+	return size, nil
 }
 
 func (b *codexTailBuffer) String() string {

@@ -6,9 +6,37 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"strings"
 )
+
+func writeJobStream(writer http.ResponseWriter, request *http.Request, details jobDetailsResponse, transcript string) {
+	var output io.Writer = writer
+	writer.Header().Add("Vary", "Accept-Encoding")
+	if acceptsGzip(request) {
+		writer.Header().Set("Content-Encoding", "gzip")
+		compressed := gzip.NewWriter(writer)
+		defer compressed.Close()
+		output = compressed
+	}
+	stream := multipart.NewWriter(output)
+	writer.Header().Set("Content-Type", "multipart/mixed; boundary="+stream.Boundary())
+	header := textproto.MIMEHeader{"Content-Type": {"application/json"}}
+	metadata, err := stream.CreatePart(header)
+	if err != nil || json.NewEncoder(metadata).Encode(details) != nil {
+		return
+	}
+	content, err := stream.CreatePart(header)
+	if err != nil {
+		return
+	}
+	if _, err := io.Copy(content, struct{ io.Reader }{strings.NewReader(transcript)}); err == nil {
+		_ = stream.Close()
+	}
+}
 
 func acceptsGzip(request *http.Request) bool {
 	for _, encoding := range strings.Split(request.Header.Get("Accept-Encoding"), ",") {

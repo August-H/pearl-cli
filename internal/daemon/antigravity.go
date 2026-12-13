@@ -591,7 +591,8 @@ func (s *antigravitySession) notification(method string, params json.RawMessage)
 
 func (s *antigravitySession) toolUpdate(data json.RawMessage) error {
 	var update acpToolCall
-	if json.Unmarshal(data, &update) != nil || update.ToolCallID == "" || strings.HasPrefix(update.ToolCallID, antigravityQuestionPrefix) {
+	if json.Unmarshal(data, &update) != nil || update.ToolCallID == "" ||
+		s.recorded[update.ToolCallID] || strings.HasPrefix(update.ToolCallID, antigravityQuestionPrefix) {
 		return nil
 	}
 	tool, known := s.tools[update.ToolCallID]
@@ -625,7 +626,8 @@ func (s *antigravitySession) toolUpdate(data json.RawMessage) error {
 			return err
 		}
 	}
-	if (tool.Status == "completed" || tool.Status == "failed") && !s.recorded[tool.ToolCallID] {
+	if tool.Status == "completed" || tool.Status == "failed" {
+		delete(s.tools, tool.ToolCallID)
 		s.recorded[tool.ToolCallID] = true
 		return s.toolFinished(tool)
 	}
@@ -653,32 +655,26 @@ func (t *acpToolCall) path() string {
 	return ""
 }
 
-// exitCode returns the command's exit code, if the server reported one.
-func (t *acpToolCall) exitCode() (int, bool) {
-	var raw map[string]any
-	if json.Unmarshal(t.RawOutput, &raw) != nil {
-		return 0, false
+func (t *acpToolCall) result() (string, int) {
+	// A failed tool reports a plain string here, and others report an object.
+	var output any
+	if json.Unmarshal(t.RawOutput, &output) != nil {
+		output = nil
 	}
+	if message, _ := output.(string); message != "" {
+		return message, 0
+	}
+	raw, _ := output.(map[string]any)
+	var exitCode int
 	for _, key := range []string{"exitCode", "exit_code"} {
 		if value, ok := raw[key].(float64); ok {
-			return int(value), true
+			exitCode = int(value)
+			break
 		}
 	}
-	return 0, false
-}
-
-func (t *acpToolCall) output() string {
-	// A failed tool reports a plain string here, and others report an object.
-	var message string
-	if json.Unmarshal(t.RawOutput, &message) == nil && message != "" {
-		return message
-	}
-	var raw map[string]any
-	if json.Unmarshal(t.RawOutput, &raw) == nil {
-		for _, key := range []string{"combinedOutput", "combined_output", "output"} {
-			if value, _ := raw[key].(string); value != "" {
-				return value
-			}
+	for _, key := range []string{"combinedOutput", "combined_output", "output"} {
+		if value, _ := raw[key].(string); value != "" {
+			return value, exitCode
 		}
 	}
 	parts := make([]string, 0, len(t.Content))
@@ -687,7 +683,7 @@ func (t *acpToolCall) output() string {
 			parts = append(parts, item.Content.Text)
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(parts, "\n"), exitCode
 }
 
 func (s *antigravitySession) toolStarted(tool *acpToolCall) error {
@@ -722,10 +718,8 @@ func (s *antigravitySession) toolStarted(tool *acpToolCall) error {
 }
 
 func (s *antigravitySession) toolFinished(tool *acpToolCall) error {
-	success := tool.Status == "completed"
-	if code, ok := tool.exitCode(); ok && code != 0 {
-		success = false
-	}
+	output, exitCode := tool.result()
+	success := tool.Status == "completed" && exitCode == 0
 	// When a step is denied, the server marks every open tool call as failed,
 	// including writes Pearl already made for it.
 	if tool.Kind == "edit" && s.written[workspacepath.CanonicalPath(agentPath(s.parser.job.ExecutionRoot(), tool.path()))] {
@@ -733,7 +727,7 @@ func (s *antigravitySession) toolFinished(tool *acpToolCall) error {
 	}
 	failure := ""
 	if !success {
-		failure = strings.TrimSpace(tool.output())
+		failure = strings.TrimSpace(output)
 		if failure == "" {
 			failure = "tool failed"
 		}
@@ -763,7 +757,7 @@ func (s *antigravitySession) toolFinished(tool *acpToolCall) error {
 	case "":
 		name = "tool"
 	}
-	return s.parser.recordTool(tool.ToolCallID, name, arguments, codexTruncate(tool.output()), success, failure)
+	return s.parser.recordTool(tool.ToolCallID, name, arguments, codexTruncate(output), success, failure)
 }
 
 // request answers what the server asks of Pearl.

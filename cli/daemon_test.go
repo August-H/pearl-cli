@@ -3,17 +3,65 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestJobViewFallsBackToOlderDaemonJSON(t *testing.T) {
+	var details jobDetails
+	details.Job.ID = "legacy"
+	details.Transcript = []byte(`[{"role":"assistant","content":"saved message"}]`)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/jobs/legacy/details" || request.URL.Query().Get("view") != "stream" {
+			t.Errorf("unexpected request: %s", request.URL)
+		}
+		_ = json.NewEncoder(writer).Encode(details)
+	}))
+	defer server.Close()
+	client := &daemonClient{http: &http.Client{Transport: testDaemonTransport{server: server.URL}}}
+	want, err := buildJobViewSections(details)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, sections, err := client.jobView(t.Context(), details.Job.ID)
+	if err != nil || got.Job.ID != details.Job.ID || !reflect.DeepEqual(sections, want) {
+		t.Fatalf("legacy job view: %+v, %v", sections, err)
+	}
+}
+
+func TestJobViewStreamMatchesFullDetails(t *testing.T) {
+	client := startTestDaemon(t, jobDetailsRunner{})
+	job, err := client.submitNamed(t.Context(), "streamed", "update the docs", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.startJob(t.Context(), job.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitForTestJobStatus(t, client, job.ID, "completed")
+	full, err := client.jobDetails(t.Context(), job.ID)
+	if err != nil || len(full.Transcript) == 0 {
+		t.Fatalf("full transcript unavailable: %v", err)
+	}
+	want, err := buildJobViewSections(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata, sections, err := client.jobView(t.Context(), job.ID)
+	if err != nil || metadata.Transcript != nil || !reflect.DeepEqual(sections, want) {
+		t.Fatalf("streamed sections: %+v, %v", sections, err)
+	}
+}
 
 func TestDaemonSnapshotRevalidation(t *testing.T) {
 	var requests atomic.Int32
@@ -72,7 +120,7 @@ func TestOversizedDaemonSnapshotIsNotTruncatedOrCached(t *testing.T) {
 	defer server.Close()
 	client := &daemonClient{http: &http.Client{Transport: testDaemonTransport{server: server.URL}}}
 	jobs, err := client.archivedJobs(t.Context())
-	if err != nil || len(jobs) != 1 || len(jobs[0].Prompt) != maxSnapshotBytes+1 || client.snapshot("/v1/archive").tag != "" {
+	if err != nil || len(jobs) != 1 || len(jobs[0].Prompt) != maxSnapshotBytes+1 || client.snapshot("/v1/archive?view=summary").tag != "" {
 		t.Fatalf("oversized response mishandled: %v", err)
 	}
 }

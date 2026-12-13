@@ -71,13 +71,38 @@ func filterJobsForWorkspace(jobs []store.Job, workspace string) []store.Job {
 	if workspace == "" {
 		return jobs
 	}
-	scoped := make([]store.Job, 0, len(jobs))
-	for _, job := range jobs {
-		if jobBelongsToWorkspace(job.WorkspaceRoot, workspace) {
-			scoped = append(scoped, job)
+	belongs := jobsWorkspaceMatcher(workspace)
+	count := 0
+	for index := range jobs {
+		if belongs(jobs[index].WorkspaceRoot) {
+			count++
+		}
+	}
+	if count == len(jobs) {
+		return jobs
+	}
+	scoped := make([]store.Job, 0, count)
+	for index := range jobs {
+		if belongs(jobs[index].WorkspaceRoot) {
+			scoped = append(scoped, jobs[index])
 		}
 	}
 	return scoped
+}
+
+func jobsWorkspaceMatcher(workspace string) func(string) bool {
+	matches := make(map[string]bool)
+	return func(root string) bool {
+		if workspace == "" || root == workspace {
+			return true
+		}
+		if match, ok := matches[root]; ok {
+			return match
+		}
+		match := jobBelongsToWorkspace(root, workspace)
+		matches[root] = match
+		return match
+	}
 }
 
 func jobBelongsToWorkspace(workspaceRoot, root string) bool {

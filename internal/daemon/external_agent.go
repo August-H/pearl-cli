@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,16 +22,20 @@ import (
 
 const maxProviderLineBytes = 16 << 20
 
+// The returned line is valid only until the next read from reader.
 func readProviderLine(reader *bufio.Reader) ([]byte, error) {
-	var line []byte
+	var line bytes.Buffer
 	for {
 		part, err := reader.ReadSlice('\n')
-		if len(part) > maxProviderLineBytes-len(line) {
+		if len(part) > maxProviderLineBytes-line.Len() {
 			return nil, errors.New("provider message exceeds 16 MiB")
 		}
-		line = append(line, part...)
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return line, err
+		if line.Len() == 0 && err != bufio.ErrBufferFull {
+			return part, err
+		}
+		line.Write(part)
+		if err != bufio.ErrBufferFull {
+			return line.Bytes(), err
 		}
 	}
 }

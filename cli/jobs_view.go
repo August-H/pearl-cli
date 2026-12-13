@@ -102,12 +102,8 @@ func viewJob(jobID string) int {
 		return printError("Jobs", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	details, err := client.jobDetails(ctx, jobID)
+	details, sections, err := client.jobView(ctx, jobID)
 	cancel()
-	if err != nil {
-		return printError("Jobs", err)
-	}
-	sections, err := buildJobViewSections(details)
 	if err != nil {
 		return printError("Jobs", err)
 	}
@@ -125,12 +121,8 @@ func viewJob(jobID string) int {
 
 func viewJobInteractiveWithClient(client *daemonClient, jobID, quitLabel string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	details, err := client.jobDetails(ctx, jobID)
+	details, sections, err := client.jobView(ctx, jobID)
 	cancel()
-	if err != nil {
-		return err
-	}
-	sections, err := buildJobViewSections(details)
 	if err != nil {
 		return err
 	}
@@ -153,6 +145,14 @@ func writeJobDetails(output io.Writer, details jobDetails, sections []jobViewSec
 }
 
 func buildJobViewSections(details jobDetails) ([]jobViewSection, error) {
+	var transcript io.Reader
+	if len(details.Transcript) > 0 {
+		transcript = bytes.NewReader(details.Transcript)
+	}
+	return buildJobViewSectionsFrom(details, transcript)
+}
+
+func buildJobViewSectionsFrom(details jobDetails, transcript io.Reader) ([]jobViewSection, error) {
 	job := details.Job
 	overview := []string{
 		"Status: " + job.Status,
@@ -247,19 +247,18 @@ func buildJobViewSections(details jobDetails) ([]jobViewSection, error) {
 		Lines:   toolLines,
 	})
 
-	var transcript []jobTranscriptMessage
-	if len(details.Transcript) > 0 {
-		if err := json.Unmarshal(details.Transcript, &transcript); err != nil {
+	var transcriptLines []string
+	var messageCount int
+	if transcript != nil {
+		var err error
+		transcriptLines, messageCount, err = readJobTranscriptLines(transcript)
+		if err != nil {
 			return nil, fmt.Errorf("decode job transcript: %w", err)
 		}
 	}
-	var transcriptOutput strings.Builder
-	for _, message := range transcript {
-		writeTranscriptMessage(&transcriptOutput, message)
-	}
 	sections = append(sections, jobViewSection{
-		Title: "Transcript", Summary: jobViewCountSummary(len(transcript), "message", "messages"),
-		Lines: jobViewValueLines(transcriptOutput.String()),
+		Title: "Transcript", Summary: jobViewCountSummary(messageCount, "message", "messages"),
+		Lines: transcriptLines,
 	})
 	if len(details.Models) > 0 {
 		title := "Model used"
@@ -274,7 +273,7 @@ func buildJobViewSections(details jobDetails) ([]jobViewSection, error) {
 			Title: title, Summary: jobViewOneLine(strings.Join(details.Models, ", ")), Lines: lines,
 		})
 	}
-	if len(transcript) == 0 && job.Result != "" {
+	if messageCount == 0 && job.Result != "" {
 		sections = append(sections, jobViewSection{
 			Title: "Result", Summary: jobViewOneLine(job.Result), Lines: jobViewValueLines(job.Result),
 		})
@@ -295,42 +294,90 @@ func jobViewHarness(job store.Job) string {
 	}
 }
 
-func writeJobViewSection(output io.Writer, title, value string) {
-	fmt.Fprintf(output, "\n%s\n", title)
-	value = strings.TrimSpace(jobViewText(value))
-	if value == "" {
-		fmt.Fprintln(output, "  None")
-		return
+func readJobTranscriptLines(input io.Reader) ([]string, int, error) {
+	decoder := json.NewDecoder(input)
+	start, err := decoder.Token()
+	if err != nil {
+		return nil, 0, err
 	}
-	for _, line := range strings.Split(value, "\n") {
-		fmt.Fprintln(output, "  "+line)
+	var lines []string
+	count := 0
+	switch start {
+	case json.Delim('['):
+		for decoder.More() {
+			var message jobTranscriptMessage
+			if err := decoder.Decode(&message); err != nil {
+				return nil, 0, err
+			}
+			lines = appendTranscriptMessage(lines, message)
+			count++
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil, 0, err
+		}
+	case nil:
+	default:
+		return nil, 0, fmt.Errorf("expected an array of messages")
 	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err != nil {
+			return nil, 0, err
+		}
+		return nil, 0, fmt.Errorf("unexpected data after transcript")
+	}
+	for len(lines) > 0 {
+		last := len(lines) - 1
+		lines[last] = strings.TrimRightFunc(lines[last], unicode.IsSpace)
+		if lines[last] != "" {
+			break
+		}
+		lines = lines[:last]
+	}
+	return lines, count, nil
 }
 
-func writeTranscriptMessage(output io.Writer, message jobTranscriptMessage) {
+func appendTranscriptMessage(lines []string, message jobTranscriptMessage) []string {
+	appendHeader := func(title string) {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		for line := range strings.SplitSeq(jobViewText(title), "\n") {
+			lines = append(lines, line)
+		}
+	}
+	appendSection := func(title, value string) {
+		appendHeader(title)
+		value = strings.TrimSpace(jobViewText(value))
+		if value == "" {
+			value = "None"
+		}
+		for line := range strings.SplitSeq(value, "\n") {
+			lines = append(lines, "  "+line)
+		}
+	}
 	role := strings.ToLower(strings.TrimSpace(message.Role))
 	if role == "assistant" && strings.TrimSpace(message.Reasoning) != "" {
-		writeJobViewSection(output, "[assistant reasoning]", message.Reasoning)
+		appendSection("[assistant reasoning]", message.Reasoning)
 	}
 	if strings.TrimSpace(message.Content) != "" {
 		title := "[" + role + "]"
 		if role == "tool" && message.Name != "" {
-			title = "[tool result: " + jobViewText(message.Name) + "]"
+			title = "[tool result: " + message.Name + "]"
 		}
 		content := message.Content
 		if role == "tool" {
 			content = readableStoredToolResult(content)
 		}
-		writeJobViewSection(output, title, content)
+		appendSection(title, content)
 	}
 	for _, call := range message.ToolCalls {
 		summary := toolArgumentsSummary(call.Function.Arguments)
 		if summary != "" {
 			summary = " " + summary
 		}
-		fmt.Fprintf(output, "\n[tool call] %s%s\n",
-			jobViewText(call.Function.Name), jobViewText(summary))
+		appendHeader("[tool call] " + call.Function.Name + summary)
 	}
+	return lines
 }
 
 func jobViewValueLines(value string) []string {
@@ -381,8 +428,8 @@ func changedFilesForJob(executions []store.ToolExecution) []jobFileChange {
 	var changes []jobFileChange
 	indexes := make(map[string]int)
 	for _, execution := range executions {
-		if !toolExecutionSucceeded(execution.Result) ||
-			(execution.ToolName != "create_file" && execution.ToolName != "write_to_file" && execution.ToolName != "apply_patch") {
+		if (execution.ToolName != "create_file" && execution.ToolName != "write_to_file" && execution.ToolName != "apply_patch") ||
+			!toolExecutionSucceeded(execution.Result) {
 			continue
 		}
 		var arguments struct {
@@ -467,7 +514,10 @@ func jobChangeSections(details jobDetails) []jobViewSection {
 }
 
 func toolExecutionSucceeded(value string) bool {
-	var result storedToolResult
+	var result struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
 	return json.Unmarshal([]byte(value), &result) == nil && result.Success && result.Error == ""
 }
 

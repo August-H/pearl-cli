@@ -403,10 +403,18 @@ func scanJob(scanner interface{ Scan(...any) error }) (Job, error) {
 	return job, err
 }
 
-const jobColumns = `id, prompt, workspace_root, status, result, error,
-cancel_requested, input_question, human_only, input_tool_call_id, input_response,
-created_at, started_at, finished_at, archived_at, harness, folder, provider, model, verification, verification_command,
-assigned_provider, assigned_model,
+const jobIdentityColumns = `id, prompt, workspace_root, status, `
+const jobMetadataColumns = `created_at, started_at, finished_at, archived_at, harness, folder, provider, model, verification, `
+
+const jobColumns = jobIdentityColumns + `result, error,
+cancel_requested, input_question, human_only, input_tool_call_id, input_response, ` +
+	jobMetadataColumns + `verification_command, assigned_provider, assigned_model,
 use_worktree, worktree_root, worktree_path, worktree_branch, merge_status, merge_commit, merge_error`
+
+const jobSummaryColumns = jobIdentityColumns + `'' AS result, '' AS error,
+cancel_requested, input_question, human_only, '' AS input_tool_call_id, '' AS input_response, ` +
+	jobMetadataColumns + `'' AS verification_command, assigned_provider, assigned_model,
+use_worktree, '' AS worktree_root, '' AS worktree_path, '' AS worktree_branch,
+merge_status, '' AS merge_commit, '' AS merge_error`
 
 func isNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }

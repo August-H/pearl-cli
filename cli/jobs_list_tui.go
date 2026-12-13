@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,6 +72,7 @@ type jobsListState struct {
 	mode           jobsListMode
 	jobs           []store.Job
 	entries        []jobsListEntry
+	unfiltered     []jobsListEntry
 	openFolder     string
 	filtering      bool
 	filter         string
@@ -89,26 +91,29 @@ func newJobsListState(jobs []store.Job, mode jobsListMode) *jobsListState {
 }
 
 func (s *jobsListState) refresh() {
-	entries := buildJobsListEntries(s.jobs, s.mode.folders, s.mode.workspace, s.openFolder)
-	if query := strings.TrimSpace(s.filter); query != "" {
-		entries = filterJobsListEntries(entries, query)
-	}
-	s.entries = entries
-	s.selected = min(max(0, s.selected), max(0, len(s.entries)-1))
+	s.entries = buildJobsListEntries(s.jobs, s.mode.folders, s.mode.workspace, s.openFolder)
+	s.unfiltered = nil
+	s.applyFilter()
 }
 
-func filterJobsListEntries(entries []jobsListEntry, query string) []jobsListEntry {
-	tokens := strings.Fields(strings.ToLower(query))
+func (s *jobsListState) applyFilter() {
+	tokens := strings.Fields(strings.ToLower(s.filter))
 	if len(tokens) == 0 {
-		return entries
-	}
-	filtered := make([]jobsListEntry, 0, len(entries))
-	for _, entry := range entries {
-		if jobsListEntryMatches(entry, tokens) {
-			filtered = append(filtered, entry)
+		if s.unfiltered != nil {
+			s.entries, s.unfiltered = s.unfiltered, nil
+		}
+	} else {
+		if s.unfiltered == nil {
+			s.unfiltered, s.entries = s.entries, nil
+		}
+		s.entries = s.entries[:0]
+		for _, entry := range s.unfiltered {
+			if jobsListEntryMatches(entry, tokens) {
+				s.entries = append(s.entries, entry)
+			}
 		}
 	}
-	return filtered
+	s.selected = min(max(0, s.selected), max(0, len(s.entries)-1))
 }
 
 func jobsListEntryMatches(entry jobsListEntry, tokens []string) bool {
@@ -125,13 +130,23 @@ func jobsListEntryMatches(entry jobsListEntry, tokens []string) bool {
 			verification = "tests " + job.Verification
 		}
 		searchable = strings.ToLower(
-			job.ID + " " + job.Status + " " + job.Prompt + " " +
+			job.ID + " " + job.Status + " " +
 				job.WorkspaceRoot + " " + workspaceBoardLabel(job.WorkspaceRoot) + " " +
 				job.Folder + " " + verification,
 		)
 	}
+	var prompt string
 	for _, token := range tokens {
-		if !strings.Contains(searchable, token) {
+		if strings.Contains(searchable, token) {
+			continue
+		}
+		if entry.isFolder() {
+			return false
+		}
+		if prompt == "" {
+			prompt = strings.ToLower(entry.job.Prompt)
+		}
+		if !strings.Contains(prompt, token) {
 			return false
 		}
 	}
@@ -215,7 +230,7 @@ func (s *jobsListState) screen(width, height int, color bool) jobsListScreen {
 	if s.mode.refreshJobs != nil {
 		footer += " · r refresh"
 	}
-	if entry, ok := s.current(); s.confirmArchive && ok {
+	if entry, ok := s.current(); s.confirmArchive && ok && !entry.isFolder() {
 		footer = fmt.Sprintf("Archive %s? y confirm · n cancel", jobViewText(entry.job.ID))
 	} else if s.filtering {
 		footer = fmt.Sprintf("/%s█ · Enter lock · Esc clear", s.filter)
@@ -303,7 +318,7 @@ func (s *jobsListState) handle(character rune, action string, now time.Time) (jo
 			s.filtering = false
 			s.filter = ""
 			s.selected, s.scroll, s.notice = 0, 0, ""
-			s.refresh()
+			s.applyFilter()
 			return jobsListResult{}, false, true
 		case '\r', '\n':
 			s.filtering = false
@@ -315,7 +330,7 @@ func (s *jobsListState) handle(character rune, action string, now time.Time) (jo
 			}
 			s.filter = string(runes[:len(runes)-1])
 			s.selected, s.scroll = 0, 0
-			s.refresh()
+			s.applyFilter()
 			return jobsListResult{}, false, true
 		case 21: // Ctrl+U
 			if s.filter == "" {
@@ -323,13 +338,13 @@ func (s *jobsListState) handle(character rune, action string, now time.Time) (jo
 			}
 			s.filter = ""
 			s.selected, s.scroll = 0, 0
-			s.refresh()
+			s.applyFilter()
 			return jobsListResult{}, false, true
 		default:
 			if character >= 32 && character != 127 {
 				s.filter += string(character)
 				s.selected, s.scroll = 0, 0
-				s.refresh()
+				s.applyFilter()
 				return jobsListResult{}, false, true
 			}
 			return jobsListResult{}, false, false
@@ -343,7 +358,7 @@ func (s *jobsListState) handle(character rune, action string, now time.Time) (jo
 			if s.filter != "" {
 				s.filter = ""
 				s.selected, s.scroll, s.notice = 0, 0, ""
-				s.refresh()
+				s.applyFilter()
 				return jobsListResult{}, false, true
 			}
 			if s.openFolder == "" {
@@ -405,7 +420,7 @@ func (s *jobsListState) handle(character rune, action string, now time.Time) (jo
 		if entry.isFolder() {
 			return jobsListResult{Preload: jobsListFolderJobCommand(entry.folder.Name)}, true, false
 		}
-		if command := jobsListPreloadCommand(entry.job); command != "" {
+		if command := jobsListPreloadCommand(*entry.job); command != "" {
 			return jobsListResult{Preload: command}, true, false
 		}
 		return jobsListResult{}, false, false
@@ -492,7 +507,7 @@ func (s *jobsListState) archiveSelected() {
 	}
 	for index, job := range s.jobs {
 		if job.ID == jobID {
-			s.jobs = append(s.jobs[:index], s.jobs[index+1:]...)
+			s.jobs = slices.Delete(s.jobs, index, index+1)
 			break
 		}
 	}
@@ -712,8 +727,8 @@ func renderJobsListScreenCore(
 	showWorkspace bool,
 ) jobsListScreen {
 	entries := make([]jobsListEntry, len(jobs))
-	for index, job := range jobs {
-		entries[index] = jobsListEntry{job: job}
+	for index := range jobs {
+		entries[index] = jobsListEntry{job: &jobs[index]}
 	}
 	if footer == "" {
 		footer = jobsListFooter(jobs, selected, quitLabel)
@@ -785,7 +800,7 @@ func renderJobsListEntriesScreen(
 		if entry.isFolder() {
 			fmt.Fprintln(&frame, renderJobsListFolderRow(entry, layout, index == selected, color))
 		} else {
-			fmt.Fprintln(&frame, renderJobsListRow(entry.job, layout, index == selected, color))
+			fmt.Fprintln(&frame, renderJobsListRow(*entry.job, layout, index == selected, color))
 		}
 	}
 	usedRows := end - scroll
@@ -953,7 +968,8 @@ func renderJobsListRow(
 		line += "  " + jobsListCell(workspaceBoardLabel(job.WorkspaceRoot), layout.WorkspaceWidth)
 	}
 	if layout.PromptWidth > 0 {
-		line += "  " + renderJobsListPromptCell(dashboardText(job.Prompt), testsFailed, layout.PromptWidth, color)
+		prompt := dashboardTextPrefix(job.Prompt, layout.PromptWidth+1)
+		line += "  " + renderJobsListPromptCell(prompt, testsFailed, layout.PromptWidth, color)
 	}
 	return line
 }

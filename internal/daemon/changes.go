@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/workspacechanges"
@@ -23,10 +24,27 @@ func (m *Manager) beginChanges(ctx context.Context, job store.Job) (store.OpenCh
 	write, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	run.ID, err = m.store.BeginChangeRun(write, job.ID, run.Baseline, run.Report)
+	if err == nil && run.Baseline != nil {
+		for name := range run.Baseline.Files {
+			if !utf8.ValidString(name) {
+				return run, nil
+			}
+		}
+		run.Baseline = nil
+	}
 	return run, err
 }
 
 func finishChanges(state *store.Store, run store.OpenChangeRun, recovered bool) error {
+	if !recovered && run.Baseline == nil {
+		read, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		baseline, err := state.LoadChangeBaseline(read, run.ID)
+		cancel()
+		if err != nil {
+			return err
+		}
+		run.Baseline = baseline
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	report := run.Report
