@@ -1,78 +1,344 @@
 # Pearl CLI installer for Windows: downloads the latest release binary,
-# verifies its SHA-256 checksum, and installs it into a user-owned directory.
+# verifies its SHA-256 checksum, and installs or updates it in a user-owned
+# directory.
 #
 # Usage:
 #   irm https://raw.githubusercontent.com/August-H/pearl-cli/main/install.ps1 | iex
 #
 # Optional environment overrides (useful for mirrors and testing):
 #   PEARL_INSTALL_DIR   target directory (default: %USERPROFILE%\bin)
-#   PEARL_DOWNLOAD_BASE asset base URL
+#   PEARL_DOWNLOAD_BASE asset base URL (must use https://, or http:// on loopback)
 
-$ErrorActionPreference = "Stop"
+& {
+    $ErrorActionPreference = "Stop"
+    $ProgressPreference = "SilentlyContinue"
 
-$Repo = "August-H/pearl-cli"
-$DownloadBase = if ($env:PEARL_DOWNLOAD_BASE) {
-    $env:PEARL_DOWNLOAD_BASE
-} else {
-    "https://github.com/$Repo/releases/latest/download"
-}
-$InstallDir = if ($env:PEARL_INSTALL_DIR) {
-    $env:PEARL_INSTALL_DIR
-} else {
-    Join-Path $HOME "bin"
-}
+    function Resolve-LongPath([string]$Path) {
+        $Full = [IO.Path]::GetFullPath($Path)
+        if ($Full -notmatch "~") {
+            return $Full
+        }
+        $Root = [IO.Path]::GetPathRoot($Full)
+        $Rest = $Full.Substring($Root.Length)
+        $Current = $Root
+        foreach ($Part in ($Rest -split "[\\/]+")) {
+            if (-not $Part) { continue }
+            $Next = Join-Path $Current $Part
+            if ($Part -match "~" -and (Test-Path -LiteralPath $Current)) {
+                try {
+                    $Entries = @([IO.Directory]::GetFileSystemEntries($Current, $Part))
+                    if ($Entries.Count -eq 1) {
+                        $Current = $Entries[0]
+                        continue
+                    }
+                } catch {
+                }
+            }
+            $Current = $Next
+        }
+        return $Current
+    }
 
-if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
-    Write-Warning "Pearl ships x64 Windows binaries; they run on Arm through emulation."
-}
-$Asset = "pearl-windows-amd64.exe"
+    $Repo = "August-H/pearl-cli"
+    $DownloadBase = if ($env:PEARL_DOWNLOAD_BASE -and $env:PEARL_DOWNLOAD_BASE.Trim()) {
+        $env:PEARL_DOWNLOAD_BASE.Trim().TrimEnd("/")
+    } else {
+        "https://github.com/$Repo/releases/latest/download"
+    }
 
-$TempDir = Join-Path ([IO.Path]::GetTempPath()) ("pearl-install-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
-try {
-    $BinaryPath = Join-Path $TempDir $Asset
-    $ChecksumPath = "$BinaryPath.sha256"
+    $BaseUri = $null
+    if (-not [Uri]::TryCreate($DownloadBase, [UriKind]::Absolute, [ref]$BaseUri)) {
+        throw "Invalid download URL: $DownloadBase"
+    }
+    $IsLoopback = ($BaseUri.Host -eq "localhost") -or $BaseUri.IsLoopback
+    if ($BaseUri.Scheme -ne "https" -and -not ($BaseUri.Scheme -eq "http" -and $IsLoopback)) {
+        throw "Download URL must use https:// (got $DownloadBase)"
+    }
 
-    Write-Host "Downloading Pearl ($Asset)..."
+    $HomeDir = if ($HOME) { $HOME } else { $env:USERPROFILE }
+    $InstallDir = if ($env:PEARL_INSTALL_DIR -and $env:PEARL_INSTALL_DIR.Trim()) {
+        $env:PEARL_INSTALL_DIR.Trim()
+    } else {
+        Join-Path $HomeDir "bin"
+    }
+
+    if (-not [Environment]::Is64BitOperatingSystem) {
+        throw "Unsupported architecture: Pearl requires 64-bit Windows."
+    }
+    $Arch = if ($env:PROCESSOR_ARCHITEW6432) {
+        $env:PROCESSOR_ARCHITEW6432
+    } else {
+        $env:PROCESSOR_ARCHITECTURE
+    }
+    if ($Arch -eq "ARM64") {
+        Write-Warning "Pearl ships x64 Windows binaries; they run on Arm through emulation."
+    }
+    $Asset = "pearl-windows-amd64.exe"
+
+    # Enforce TLS 1.2+ (Windows PowerShell 5.1 can otherwise default to TLS 1.0).
+    $PreviousTls = [Net.ServicePointManager]::SecurityProtocol
+    $TlsProtocols = [Net.SecurityProtocolType]::Tls12
+    if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
+        $TlsProtocols = $TlsProtocols -bor [Net.SecurityProtocolType]::Tls13
+    }
+    [Net.ServicePointManager]::SecurityProtocol = $TlsProtocols
+
+    $TempDir = Join-Path ([IO.Path]::GetTempPath()) ("pearl-install-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
     try {
-        Invoke-WebRequest -UseBasicParsing "$DownloadBase/$Asset" -OutFile $BinaryPath
-        Invoke-WebRequest -UseBasicParsing "$DownloadBase/$Asset.sha256" -OutFile $ChecksumPath
-    } catch {
-        Write-Error @"
-Could not download $DownloadBase/$Asset.
+        $BinaryPath = Join-Path $TempDir $Asset
+        $ChecksumPath = "$BinaryPath.sha256"
+        $BinaryUrl = "$DownloadBase/$Asset"
+        $ChecksumUrl = "$DownloadBase/$Asset.sha256"
+
+        Write-Host "Downloading Pearl ($Asset)..."
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $BinaryUrl -OutFile $BinaryPath
+            Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUrl -OutFile $ChecksumPath
+        } catch {
+            throw @"
+Could not download Pearl from $DownloadBase ($($_.Exception.Message)).
 Check https://github.com/$Repo/releases for available releases,
 or build from source: go build -o pearl.exe ./cmd/pearl
 "@
+        }
+
+        $ChecksumRaw = Get-Content -LiteralPath $ChecksumPath -Raw
+        $Expected = ""
+        if ($null -ne $ChecksumRaw) {
+            $Tokens = $ChecksumRaw.Trim() -split "\s+"
+            if ($Tokens.Count -gt 0) {
+                $Expected = $Tokens[0].ToLowerInvariant()
+            }
+        }
+        if ($Expected -notmatch "^[0-9a-f]{64}$") {
+            throw "Invalid SHA-256 checksum file from $ChecksumUrl; refusing to install."
+        }
+        $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $BinaryPath).Hash.ToLowerInvariant()
+        if ($Actual -ne $Expected) {
+            throw "Checksum mismatch; refusing to install.`n  expected $Expected`n  actual   $Actual"
+        }
+
+        $InstallDir = (New-Item -ItemType Directory -Force -Path $InstallDir).FullName
+        if ($InstallDir.Length -gt 3) {
+            $InstallDir = $InstallDir.TrimEnd("\")
+        }
+        $Target = Join-Path $InstallDir "pearl.exe"
+        $TargetFullPath = Resolve-LongPath $Target
+        $WasInstalled = Test-Path -LiteralPath $Target
+        $PreviousVersion = ""
+        $RestartDaemon = $false
+        $RunningJobId = ""
+
+        if ($WasInstalled) {
+            $SavedEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $PrevLine = (& $Target version 2>$null | Select-Object -First 1)
+                if ($LASTEXITCODE -eq 0 -and $PrevLine -match "^pearl version (.+)$") {
+                    $PreviousVersion = $Matches[1].Trim()
+                }
+            } catch {
+                $PreviousVersion = ""
+            } finally {
+                $ErrorActionPreference = $SavedEAP
+            }
+
+            $TargetRunning = @(Get-Process -Name "pearl" -ErrorAction SilentlyContinue | Where-Object {
+                try {
+                    $_.Path -and ((Resolve-LongPath $_.Path) -ieq $TargetFullPath)
+                } catch {
+                    $false
+                }
+            }).Count -gt 0
+
+            if ($TargetRunning) {
+                $SavedEAP = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    $StatusJson = (& $Target daemon status --json 2>$null | Out-String)
+                    if ($LASTEXITCODE -eq 0 -and $StatusJson.Trim()) {
+                        $DaemonStatus = $StatusJson | ConvertFrom-Json
+                        if ($DaemonStatus.current_job_id) {
+                            $RunningJobId = [string]$DaemonStatus.current_job_id
+                        } else {
+                            & $Target daemon stop 2>$null | Out-Null
+                            if ($LASTEXITCODE -eq 0) {
+                                $RestartDaemon = $true
+                            }
+                        }
+                    }
+                } catch {
+                    # Fall back to in-place rename replacement below.
+                } finally {
+                    $ErrorActionPreference = $SavedEAP
+                }
+            }
+        }
+
+        # Rename any existing binary aside first so replacement works on Windows even
+        # when pearl.exe is still open in another process, and roll back on failure.
+        $BackupPath = $null
+        if ($WasInstalled) {
+            $BackupPath = "$Target.old"
+            if (Test-Path -LiteralPath $BackupPath) {
+                try {
+                    Remove-Item -LiteralPath $BackupPath -Force
+                } catch {
+                    $BackupPath = "$Target.old." + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+                }
+            }
+            Move-Item -LiteralPath $Target -Destination $BackupPath -Force
+        }
+        try {
+            Move-Item -LiteralPath $BinaryPath -Destination $Target -Force
+        } catch {
+            if ($BackupPath -and (Test-Path -LiteralPath $BackupPath) -and -not (Test-Path -LiteralPath $Target)) {
+                try {
+                    Move-Item -LiteralPath $BackupPath -Destination $Target -Force
+                } catch {
+                }
+            }
+            throw
+        }
+        if ($BackupPath -and (Test-Path -LiteralPath $BackupPath)) {
+            $Attempts = if ($RestartDaemon) { 10 } else { 1 }
+            for ($i = 0; $i -lt $Attempts; $i++) {
+                try {
+                    Remove-Item -LiteralPath $BackupPath -Force
+                    break
+                } catch {
+                    if ($i + 1 -lt $Attempts) {
+                        Start-Sleep -Milliseconds 50
+                    }
+                }
+            }
+        }
+
+        $NormalizedInstallDir = $InstallDir.TrimEnd("\")
+        $RawUserPath = ""
+        $PathValueKind = [Microsoft.Win32.RegistryValueKind]::String
+        $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
+        if ($EnvKey) {
+            try {
+                if ($EnvKey.GetValueNames() -contains "Path") {
+                    $RawUserPath = [string]$EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    $PathValueKind = $EnvKey.GetValueKind("Path")
+                }
+            } finally {
+                $EnvKey.Close()
+            }
+        } else {
+            $RawUserPath = [string][Environment]::GetEnvironmentVariable("Path", "User")
+        }
+
+        $AlreadyInUserPath = $false
+        foreach ($Entry in ($RawUserPath -split ";")) {
+            $Trimmed = $Entry.Trim().Trim('"')
+            if (-not $Trimmed) { continue }
+            $Expanded = [Environment]::ExpandEnvironmentVariables($Trimmed).TrimEnd("\")
+            if ($Expanded -ieq $NormalizedInstallDir) {
+                $AlreadyInUserPath = $true
+                break
+            }
+        }
+        if (-not $AlreadyInUserPath) {
+            $TrimmedUserPath = $RawUserPath.TrimEnd(";")
+            $NewUserPath = if ($TrimmedUserPath) { "$TrimmedUserPath;$InstallDir" } else { $InstallDir }
+            if ($PathValueKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                $WriteKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+                if ($WriteKey) {
+                    try {
+                        $WriteKey.SetValue("Path", $NewUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                    } finally {
+                        $WriteKey.Close()
+                    }
+                } else {
+                    [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+                }
+            } else {
+                [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+            }
+            Write-Host "Added $InstallDir to your user PATH; open a new terminal to pick it up."
+        }
+
+        $AlreadyInSessionPath = $false
+        foreach ($Entry in ($env:Path -split ";")) {
+            $Trimmed = $Entry.Trim().Trim('"')
+            if (-not $Trimmed) { continue }
+            if ($Trimmed.TrimEnd("\") -ieq $NormalizedInstallDir) {
+                $AlreadyInSessionPath = $true
+                break
+            }
+        }
+        if (-not $AlreadyInSessionPath) {
+            $env:Path = if ($env:Path) { "$($env:Path.TrimEnd(';'));$InstallDir" } else { $InstallDir }
+        }
+
+        $Version = ""
+        $SavedEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $VersionLine = (& $Target version 2>$null | Select-Object -First 1)
+            if ($LASTEXITCODE -eq 0 -and $VersionLine) {
+                if ($VersionLine -match "^pearl version (.+)$") {
+                    $Version = $Matches[1].Trim()
+                } else {
+                    $Version = $VersionLine.Trim()
+                }
+            } elseif ($LASTEXITCODE -ne 0) {
+                Write-Warning "Pearl was installed at $Target, but 'pearl version' exited with code $LASTEXITCODE."
+            }
+        } catch {
+            Write-Warning "Pearl was installed but could not be executed; it may be blocked by antivirus."
+        } finally {
+            $ErrorActionPreference = $SavedEAP
+        }
+
+        if ($WasInstalled) {
+            if ($PreviousVersion -and $Version -and $PreviousVersion -ne $Version) {
+                Write-Host "Updated $Target ($PreviousVersion -> $Version)"
+            } elseif ($Version) {
+                Write-Host "Updated $Target ($Version)"
+            } else {
+                Write-Host "Updated $Target"
+            }
+        } elseif ($Version) {
+            Write-Host "Installed $Target ($Version)"
+        } else {
+            Write-Host "Installed $Target"
+        }
+
+        if ($RunningJobId) {
+            Write-Host "Job $RunningJobId is still running on the old version; run `"pearl daemon restart`" after it finishes."
+        } elseif ($RestartDaemon) {
+            $SavedEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & $Target daemon start
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning 'Could not restart the Pearl daemon; run "pearl daemon start" manually.'
+                }
+            } catch {
+                Write-Warning 'Could not restart the Pearl daemon; run "pearl daemon start" manually.'
+            } finally {
+                $ErrorActionPreference = $SavedEAP
+            }
+        }
+
+        $ResolvedPearl = Get-Command "pearl" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ResolvedPearl -and $ResolvedPearl.Source) {
+            $ResolvedFull = Resolve-LongPath $ResolvedPearl.Source
+            if ($ResolvedFull -ine $TargetFullPath) {
+                Write-Warning "Another pearl binary ($($ResolvedPearl.Source)) appears earlier on your PATH than $Target."
+            }
+        }
+
+        if (-not $WasInstalled) {
+            Write-Host 'Next step: run "pearl auth login chatgpt" (or claude / antigravity), then "pearl model".'
+        }
+    } finally {
+        [Net.ServicePointManager]::SecurityProtocol = $PreviousTls
+        Remove-Item -Recurse -Force -LiteralPath $TempDir -ErrorAction SilentlyContinue
     }
-
-    $Expected = (Get-Content $ChecksumPath).Split(" ")[0].Trim().ToLower()
-    $Actual = (Get-FileHash -Algorithm SHA256 $BinaryPath).Hash.ToLower()
-    if ($Actual -ne $Expected) {
-        Write-Error "Checksum mismatch; refusing to install.`n  expected $Expected`n  actual   $Actual"
-    }
-
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $Target = Join-Path $InstallDir "pearl.exe"
-    Unblock-File $BinaryPath
-    Move-Item -Force $BinaryPath $Target
-
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (($UserPath -split ";") -notcontains $InstallDir) {
-        $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
-        [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-        Write-Host "Added $InstallDir to your user PATH; open a new terminal to pick it up."
-    }
-    $env:Path = "$env:Path;$InstallDir"
-
-    $Version = ""
-    try {
-        $Version = (& $Target version | Select-Object -First 1)
-    } catch {
-        Write-Warning "Pearl was installed but could not be executed; it may be blocked by antivirus."
-    }
-    Write-Host "Installed $Target $Version"
-
-    Write-Host 'Next step: run "pearl auth login chatgpt" (or claude / antigravity), then "pearl model".'
-} finally {
-    Remove-Item -Recurse -Force $TempDir
 }
