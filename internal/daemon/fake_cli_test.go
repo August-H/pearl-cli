@@ -24,6 +24,7 @@ type fakeCLISpec struct {
 	RecordPrefix string `json:"record_prefix,omitempty"`
 	ExitCode     int    `json:"exit_code,omitempty"`
 	SleepSeconds int    `json:"sleep_seconds,omitempty"`
+	CoverDir     string `json:"cover_dir,omitempty"`
 
 	// claude / claude_simple
 	AuthStdout  string   `json:"auth_stdout,omitempty"`
@@ -90,9 +91,16 @@ func maybeRunFakeCLI() {
 		runFakeACP(binaryPath, spec)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown fake CLI mode %q\n", spec.Mode)
-		os.Exit(2)
+		exitFakeCLI(spec.CoverDir, 2)
 	}
-	os.Exit(spec.ExitCode)
+	exitFakeCLI(spec.CoverDir, spec.ExitCode)
+}
+
+func exitFakeCLI(coverDir string, code int) {
+	if coverDir != "" && os.Getenv("GOCOVERDIR") == "" {
+		_ = os.Setenv("GOCOVERDIR", coverDir)
+	}
+	os.Exit(code)
 }
 
 func nilPath() string { return "" }
@@ -129,6 +137,9 @@ func writeFakeCLIBinary(t *testing.T, directory, name string, spec fakeCLISpec) 
 			}
 		}
 	}
+	if testing.CoverMode() != "" && spec.CoverDir == "" {
+		spec.CoverDir = t.TempDir()
+	}
 	encoded, err := json.Marshal(spec)
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +171,7 @@ func appendLineFile(path, line string) {
 func runFakeClaudeSimple(spec fakeCLISpec) {
 	if spec.AuthStdout != "" && len(os.Args) > 1 && os.Args[1] == "auth" {
 		fmt.Fprintln(os.Stdout, spec.AuthStdout)
-		os.Exit(0)
+		exitFakeCLI(spec.CoverDir, 0)
 	}
 	if spec.ReadStdinTo != "" {
 		scanner := bufio.NewScanner(os.Stdin)
@@ -230,7 +241,7 @@ func runFakeCodex(spec fakeCLISpec) {
 
 func runFakeCodexAppServer(spec fakeCLISpec) {
 	if spec.RequireArg1 != "" && (len(os.Args) < 2 || os.Args[1] != spec.RequireArg1) {
-		os.Exit(9)
+		exitFakeCLI(spec.CoverDir, 9)
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 4<<20)
