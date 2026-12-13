@@ -123,6 +123,20 @@ func viewJob(jobID string) int {
 	return 0
 }
 
+func viewJobInteractiveWithClient(client *daemonClient, jobID, quitLabel string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	details, err := client.jobDetails(ctx, jobID)
+	cancel()
+	if err != nil {
+		return err
+	}
+	sections, err := buildJobViewSections(details)
+	if err != nil {
+		return err
+	}
+	return runJobDetailsTUIWithQuitLabel(os.Stdin, os.Stdout, details.Job, sections, quitLabel)
+}
+
 func writeJobDetails(output io.Writer, details jobDetails, sections []jobViewSection) error {
 	fmt.Fprintf(output, "Job: %s\n", jobViewText(details.Job.ID))
 	for _, section := range sections {
@@ -201,13 +215,14 @@ func buildJobViewSections(details jobDetails) ([]jobViewSection, error) {
 	if job.Question != "" {
 		sections = append(sections, jobViewSection{
 			Title: "Waiting for input", Summary: jobViewOneLine(job.Question),
-			Lines: jobViewValueLines(job.Question),
+			Lines: jobViewValueLines(job.Question), Expanded: true,
 		})
 	}
 	if job.Error != "" {
 		message := formatAgentError(job.Error)
 		sections = append(sections, jobViewSection{
 			Title: "Error", Summary: jobViewOneLine(message), Lines: jobViewValueLines(message),
+			Expanded: true,
 		})
 	}
 
@@ -423,12 +438,18 @@ func jobChangeSections(details jobDetails) []jobViewSection {
 			changeLines = append(changeLines, jobViewText(note))
 		}
 		if len(run.Report.Changes) > 0 {
+			if len(diffLines) > 0 {
+				diffLines = append(diffLines, "")
+			}
 			diffLines = append(diffLines, heading)
 		}
-		for _, change := range run.Report.Changes {
+		for changeIndex, change := range run.Report.Changes {
 			paths[change.Path] = true
 			label := fmt.Sprintf("%-8s %s", change.Action, jobViewText(change.Path))
 			changeLines = append(changeLines, label)
+			if changeIndex > 0 {
+				diffLines = append(diffLines, "")
+			}
 			diffLines = append(diffLines, label)
 			if change.Diff != "" {
 				diffLines = append(diffLines, jobViewValueLines(change.Diff)...)

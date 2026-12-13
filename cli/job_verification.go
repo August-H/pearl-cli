@@ -13,6 +13,19 @@ func jobVerificationLabel(job store.Job) string {
 	return "not run"
 }
 
+func jobVerificationColor(status string) string {
+	switch status {
+	case "passed":
+		return ansiGreen
+	case "failed":
+		return ansiRed
+	case "running":
+		return ansiYellow
+	default:
+		return ansiDim
+	}
+}
+
 func jobRunDetails(job store.Job) string {
 	var parts []string
 	if job.Provider != "" {

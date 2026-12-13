@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"slices"
@@ -359,6 +360,7 @@ func runJob(args []string) int {
 	}
 	fmt.Println("Job:", job.ID)
 	if *detach {
+		fmt.Printf("Attach: pearl attach %s\n", dashboardEscapeCommandArgument(job.ID))
 		return 0
 	}
 	return attachWithClientAfter(client, job.ID, eventSequence)
@@ -429,130 +431,155 @@ func attachWithClient(client *daemonClient, jobID string) int {
 func attachWithClientAfter(client *daemonClient, jobID string, after int64) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	currentSection := ""
-	live := false
-	var models []string
-	err := client.streamEvents(ctx, jobID, after, func(event store.Event) error {
-		switch event.Type {
-		case "run_config":
-			var config struct {
-				Provider string `json:"provider"`
-				Model    string `json:"model"`
-				Harness  string `json:"harness"`
-			}
-			if json.Unmarshal([]byte(event.Data), &config) == nil {
-				fmt.Printf("\n[run] %s · %s · Harness: %s\n", billingLabel(config.Provider), modelLabel(config.Model), harnessLabel(config.Harness))
-				currentSection = ""
-			}
-		case "verification":
-			var check verification.Check
-			if json.Unmarshal([]byte(event.Data), &check) == nil && check.Status != "not_run" {
-				fmt.Printf("\n[tests] %s: %s\n", check.Status, dashboardText(check.Command))
-				currentSection = ""
-			}
-		case "recovery":
-			fmt.Printf("\n[recovery] %s\n", event.Data)
-			currentSection = ""
-		case "worktree":
-			if currentSection != "" {
-				fmt.Println()
-				currentSection = ""
-			}
-			fmt.Printf("[worktree] %s\n", event.Data)
-		case "merge":
-			if currentSection != "" {
-				fmt.Println()
-				currentSection = ""
-			}
-			fmt.Printf("[merge] %s\n", event.Data)
-		case "live":
-			live = true
-		case "reasoning", "answer":
-			if currentSection != event.Type {
-				if currentSection != "" {
-					fmt.Println()
-				}
-				fmt.Printf("[%s]\n", event.Type)
-				currentSection = event.Type
-			}
-			fmt.Print(event.Data)
-		case "tool":
-			if currentSection != "" {
-				fmt.Println()
-				currentSection = ""
-			}
-			fmt.Printf("[tool] %s\n", event.Data)
-		case "tool_cached":
-			fmt.Printf("[tool cached] %s\n", event.Data)
-		case "context":
-			if currentSection != "" {
-				fmt.Println()
-				currentSection = ""
-			}
-			fmt.Printf("[context] %s\n", event.Data)
-		case "review":
-			if currentSection != "" {
-				fmt.Println()
-				currentSection = ""
-			}
-			fmt.Printf("[review] %s\n", event.Data)
-		case "model":
-			if model := strings.TrimSpace(event.Data); model != "" && !slices.Contains(models, model) {
-				models = append(models, model)
-			}
-		case "input_required":
-			if currentSection != "" {
-				fmt.Println()
-				currentSection = ""
-			}
-			fmt.Printf("[input required]\n%s\n", event.Data)
-		case "user_input":
-			if currentSection != "" {
-				fmt.Println()
-				currentSection = ""
-			}
-			fmt.Printf("[user input]\n%s\n", event.Data)
-		case "error":
-			if !live {
-				return nil
-			}
-			if currentSection != "" {
-				fmt.Println()
-				currentSection = ""
-			}
-			fmt.Fprintln(os.Stderr, "Agent error:", formatAgentError(event.Data))
+	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
+		term.IsTerminal(int(os.Stdout.Fd()))
+	return attachWithClientContext(ctx, client, jobID, after, os.Stdout, os.Stderr, color)
+}
+
+type attachStreamPrinter struct {
+	out            io.Writer
+	errOut         io.Writer
+	color          bool
+	currentSection string
+	live           bool
+	models         []string
+}
+
+func (p *attachStreamPrinter) paint(code, value string) string {
+	return dashboardPaint(p.color, code, value)
+}
+
+func (p *attachStreamPrinter) endSection() {
+	if p.currentSection != "" {
+		fmt.Fprintln(p.out)
+		p.currentSection = ""
+	}
+}
+
+func (p *attachStreamPrinter) handle(event store.Event) error {
+	switch event.Type {
+	case "run_config":
+		var config struct {
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+			Harness  string `json:"harness"`
+		}
+		if json.Unmarshal([]byte(event.Data), &config) == nil {
+			line := fmt.Sprintf("[run] %s · %s · Harness: %s",
+				billingLabel(config.Provider), modelLabel(config.Model), harnessLabel(config.Harness))
+			fmt.Fprintf(p.out, "\n%s\n", p.paint(ansiDim, line))
+			p.currentSection = ""
+		}
+	case "verification":
+		var check verification.Check
+		if json.Unmarshal([]byte(event.Data), &check) == nil && check.Status != "not_run" {
+			prefix := p.paint(jobVerificationColor(check.Status), "[tests] "+check.Status)
+			fmt.Fprintf(p.out, "\n%s: %s\n", prefix, dashboardText(check.Command))
+			p.currentSection = ""
+		}
+	case "recovery":
+		fmt.Fprintf(p.out, "\n%s\n", p.paint(ansiYellow, "[recovery] "+event.Data))
+		p.currentSection = ""
+	case "worktree":
+		p.endSection()
+		fmt.Fprintln(p.out, p.paint(ansiCyan, "[worktree] "+event.Data))
+	case "merge":
+		p.endSection()
+		fmt.Fprintln(p.out, p.paint(ansiCyan, "[merge] "+event.Data))
+	case "live":
+		p.live = true
+	case "reasoning":
+		if p.currentSection != "reasoning" {
+			p.endSection()
+			fmt.Fprintln(p.out, p.paint(ansiDim, "[reasoning]"))
+			p.currentSection = "reasoning"
+		}
+		fmt.Fprint(p.out, p.paint(ansiDim, event.Data))
+	case "answer":
+		if p.currentSection != "answer" {
+			p.endSection()
+			fmt.Fprintln(p.out, p.paint(ansiBold+ansiCyan, "[answer]"))
+			p.currentSection = "answer"
+		}
+		fmt.Fprint(p.out, event.Data)
+	case "tool":
+		p.endSection()
+		fmt.Fprintln(p.out, p.paint(ansiDim, "[tool] "+event.Data))
+	case "tool_cached":
+		p.endSection()
+		fmt.Fprintln(p.out, p.paint(ansiDim, "[tool cached] "+event.Data))
+	case "context":
+		p.endSection()
+		fmt.Fprintln(p.out, p.paint(ansiDim, "[context] "+event.Data))
+	case "review":
+		p.endSection()
+		fmt.Fprintln(p.out, p.paint(ansiDim, "[review] "+event.Data))
+	case "model":
+		if model := strings.TrimSpace(event.Data); model != "" && !slices.Contains(p.models, model) {
+			p.models = append(p.models, model)
+		}
+	case "input_required":
+		p.endSection()
+		fmt.Fprintf(p.out, "%s\n%s\n", p.paint(ansiBold+ansiMagenta, "[input required]"), event.Data)
+	case "user_input":
+		p.endSection()
+		fmt.Fprintf(p.out, "%s\n%s\n", p.paint(ansiBold+ansiBlue, "[user input]"), event.Data)
+	case "error":
+		if !p.live {
 			return nil
 		}
+		p.endSection()
+		fmt.Fprintln(p.errOut, "Agent error:", formatAgentError(event.Data))
 		return nil
-	})
-	if currentSection != "" {
-		fmt.Println()
 	}
-	if len(models) > 0 {
-		color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
-			term.IsTerminal(int(os.Stdout.Fd()))
-		fmt.Println()
-		fmt.Println(dashboardPaint(color, ansiBlue, attachModelLine(models)))
+	return nil
+}
+
+func attachWithClientContext(
+	ctx context.Context,
+	client *daemonClient,
+	jobID string,
+	after int64,
+	out, errOut io.Writer,
+	color bool,
+) int {
+	printer := &attachStreamPrinter{out: out, errOut: errOut, color: color}
+	err := client.streamEvents(ctx, jobID, after, printer.handle)
+	printer.endSection()
+	if len(printer.models) > 0 {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, dashboardPaint(color, ansiBlue, attachModelLine(printer.models)))
 	}
-	if err != nil && !errors.Is(err, context.Canceled) {
-		return printError("Attach", err)
+	detached := errors.Is(err, context.Canceled)
+	if err != nil && !detached {
+		fmt.Fprintf(errOut, "Attach error: %v\n", err)
+		return 1
 	}
 	job, err := client.job(context.Background(), jobID)
 	if err != nil {
-		return printError("Job", err)
+		fmt.Fprintf(errOut, "Job error: %v\n", err)
+		return 1
+	}
+	if detached && (job.Status == store.JobRunning || job.Status == store.JobQueued) {
+		commandID := dashboardEscapeCommandArgument(job.ID)
+		fmt.Fprintf(out,
+			"Detached. Job %s is still %s in the background.\n  Reattach: pearl attach %s\n  Cancel:   pearl cancel %s\n",
+			job.ID, job.Status, commandID, commandID,
+		)
+		return 0
 	}
 	if job.Status == store.JobCompleted {
-		fmt.Println("Tests:", jobVerificationLabel(job))
+		fmt.Fprintf(out, "Tests: %s\n", dashboardPaint(color, jobVerificationColor(job.Verification), jobVerificationLabel(job)))
 		return 0
 	}
 	if job.Status == store.JobWaitingInput {
-		fmt.Printf("Job is paused. Open the answer editor with:\n  pearl respond %s\n", job.ID)
+		fmt.Fprintf(out, "Job is paused. Open the answer editor with:\n  pearl respond %s\n", job.ID)
 		return 0
 	}
 	if job.Error != "" {
-		fmt.Fprintln(os.Stderr, "Job", job.Status+":", formatAgentError(job.Error))
+		fmt.Fprintln(errOut, "Job", job.Status+":", formatAgentError(job.Error))
 	} else {
-		fmt.Fprintln(os.Stderr, "Job status:", job.Status)
+		fmt.Fprintln(errOut, "Job status:", job.Status)
 	}
 	return 1
 }
@@ -582,6 +609,16 @@ func listJobs(showAll bool) int {
 		return printError("Jobs", err)
 	}
 	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+		refresh := func() ([]store.Job, []store.Folder, error) {
+			requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			refreshed, refreshErr := client.jobs(requestContext)
+			if refreshErr != nil {
+				return nil, nil, refreshErr
+			}
+			folders, _ := client.folders(requestContext)
+			return refreshed, folders, nil
+		}
 		mode := jobsListMode{
 			title: "Pearl", allowActions: true, workspace: currentWorkspace(),
 			archiveJob: func(jobID string) error {
@@ -589,6 +626,7 @@ func listJobs(showAll bool) int {
 				defer cancel()
 				return client.archiveJob(requestContext, jobID)
 			},
+			refreshJobs: refresh,
 			moveFolder: func(name, directory string) (store.Folder, error) {
 				requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -602,20 +640,30 @@ func listJobs(showAll bool) int {
 		requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		mode.folders, _ = client.folders(requestContext)
 		cancel()
-		selection, err := runJobsListTUIWithMode(os.Stdin, os.Stdout, jobs, mode)
-		if err != nil {
-			return printError("Jobs", err)
-		}
-		if selection.Preload != "" {
-			if err := preloadTerminalInput(os.Stdin, "pearl "+selection.Preload); err != nil {
-				return printError("Preload", err)
+		state := newJobsListState(jobs, mode)
+		for {
+			selection, err := runJobsListTUIWithState(os.Stdin, os.Stdout, state)
+			if err != nil {
+				return printError("Jobs", err)
 			}
-			return 0
+			if selection.Preload != "" {
+				if err := preloadTerminalInput(os.Stdin, "pearl "+selection.Preload); err != nil {
+					return printError("Preload", err)
+				}
+				return 0
+			}
+			if selection.JobID == "" {
+				return 0
+			}
+			if err := viewJobInteractiveWithClient(client, selection.JobID, "Esc back"); err != nil {
+				state.notice = "View failed: " + dashboardText(err.Error())
+			} else {
+				state.notice = ""
+			}
+			if refreshed, folders, refreshErr := refresh(); refreshErr == nil {
+				state.setJobs(refreshed, folders)
+			}
 		}
-		if selection.JobID != "" {
-			return viewJob(selection.JobID)
-		}
-		return 0
 	}
 	if !showAll {
 		jobs = filterJobsForWorkspace(jobs, currentWorkspace())
@@ -658,22 +706,45 @@ func listArchivedJobs(showAll bool) int {
 	if err != nil {
 		return printError("Archive", err)
 	}
+	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+		refresh := func() ([]store.Job, []store.Folder, error) {
+			requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			refreshed, refreshErr := client.archivedJobs(requestContext)
+			if refreshErr != nil {
+				return nil, nil, refreshErr
+			}
+			return refreshed, nil, nil
+		}
+		mode := jobsListMode{
+			title:       "Pearl archive",
+			workspace:   currentWorkspace(),
+			refreshJobs: refresh,
+		}
+		if showAll {
+			mode.title, mode.showWorkspace, mode.workspace = "Pearl archive · all workspaces", true, ""
+		}
+		state := newJobsListState(jobs, mode)
+		for {
+			selection, err := runJobsListTUIWithState(os.Stdin, os.Stdout, state)
+			if err != nil {
+				return printError("Archive", err)
+			}
+			if selection.JobID == "" {
+				return 0
+			}
+			if err := viewJobInteractiveWithClient(client, selection.JobID, "Esc back"); err != nil {
+				state.notice = "View failed: " + dashboardText(err.Error())
+			} else {
+				state.notice = ""
+			}
+			if refreshed, _, refreshErr := refresh(); refreshErr == nil {
+				state.setJobs(refreshed, nil)
+			}
+		}
+	}
 	if !showAll {
 		jobs = filterJobsForWorkspace(jobs, currentWorkspace())
-	}
-	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
-		listTUI := runArchivedJobsListTUI
-		if showAll {
-			listTUI = runArchivedJobsListTUIShowingWorkspace
-		}
-		selection, err := listTUI(os.Stdin, os.Stdout, jobs)
-		if err != nil {
-			return printError("Archive", err)
-		}
-		if selection.JobID != "" {
-			return viewJob(selection.JobID)
-		}
-		return 0
 	}
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
 		term.IsTerminal(int(os.Stdout.Fd()))
@@ -771,6 +842,15 @@ func respondWithClient(client *daemonClient, jobID, response string) int {
 }
 
 func changeJob(jobID, action string) int {
+	return changeJobWithEnsureDaemon(jobID, action, ensureDaemonRunning)
+}
+
+func changeJobWithEnsureDaemon(jobID, action string, ensureDaemon func() error) int {
+	if action == "retry" {
+		if err := ensureDaemon(); err != nil {
+			return printError("Job", err)
+		}
+	}
 	client, err := newDaemonClient()
 	if err != nil {
 		return printError("Job", err)

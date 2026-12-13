@@ -6,9 +6,16 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/August-H/pearl-cli/internal/store"
 	"golang.org/x/term"
+)
+
+const (
+	jobViewHighlightOn  = "\x1b[7m"
+	jobViewHighlightOff = "\x1b[27m"
 )
 
 type jobViewScreen struct {
@@ -16,12 +23,399 @@ type jobViewScreen struct {
 	TotalLines      int
 	BodyHeight      int
 	HeaderPositions []int
+	MatchLines      []int
+}
+
+type jobViewSearchState struct {
+	Searching  bool
+	Query      string
+	MatchIndex int
+	HasHidden  bool
+}
+
+// jobViewState is the interactive job details view, decoupled from terminal I/O.
+type jobViewState struct {
+	job          store.Job
+	sections     []jobViewSection
+	quitLabel    string
+	selected     int
+	scroll       int
+	bodyHeight   int
+	totalLines   int
+	lastWidth    int
+	searching    bool
+	query        string
+	matchLines   []int
+	matchIndex   int
+	keepSelected bool
+}
+
+func newJobViewState(job store.Job, sections []jobViewSection, quitLabel string) *jobViewState {
+	if quitLabel == "" {
+		quitLabel = "Esc exit"
+	}
+	return &jobViewState{
+		job:          job,
+		sections:     sections,
+		quitLabel:    quitLabel,
+		matchIndex:   -1,
+		keepSelected: true,
+	}
+}
+
+func (s *jobViewState) effectiveWidth() int {
+	if s.lastWidth > 0 {
+		return s.lastWidth
+	}
+	return 80
+}
+
+func (s *jobViewState) hasCollapsedSections() bool {
+	for _, section := range s.sections {
+		if !section.Expanded {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *jobViewState) recomputeMatches(width int) {
+	if s.query == "" {
+		s.matchLines = nil
+		s.matchIndex = -1
+		return
+	}
+	plainLines, _ := jobViewDisplayLines(s.sections, max(20, width), s.selected, false)
+	s.matchLines = jobViewFindMatches(plainLines, s.query)
+	if len(s.matchLines) == 0 {
+		s.matchIndex = -1
+		return
+	}
+	if s.matchIndex < 0 || s.matchIndex >= len(s.matchLines) {
+		s.matchIndex = 0
+	}
+}
+
+func (s *jobViewState) jumpToFirstMatchFromScroll() {
+	if len(s.matchLines) == 0 {
+		s.matchIndex = -1
+		return
+	}
+	s.matchIndex = 0
+	for index, line := range s.matchLines {
+		if line >= s.scroll {
+			s.matchIndex = index
+			break
+		}
+	}
+	s.scrollToMatch()
+}
+
+func (s *jobViewState) scrollToMatch() {
+	if s.matchIndex < 0 || s.matchIndex >= len(s.matchLines) {
+		return
+	}
+	line := s.matchLines[s.matchIndex]
+	if s.bodyHeight <= 0 {
+		s.scroll = line
+		return
+	}
+	if line < s.scroll || line >= s.scroll+s.bodyHeight {
+		s.scroll = max(0, line-s.bodyHeight/3)
+	}
+}
+
+func (s *jobViewState) screen(width, height int, color bool) jobViewScreen {
+	width = max(20, width)
+	height = max(8, height)
+	s.lastWidth = width
+	search := jobViewSearchState{
+		Searching:  s.searching,
+		Query:      s.query,
+		MatchIndex: s.matchIndex,
+		HasHidden:  s.hasCollapsedSections(),
+	}
+	screen := renderJobViewScreenWithSearch(
+		s.job, s.sections, width, height, s.selected, s.scroll, color, s.quitLabel, search,
+	)
+	if s.keepSelected && s.selected >= 0 && s.selected < len(screen.HeaderPositions) {
+		header := screen.HeaderPositions[s.selected]
+		if header < s.scroll {
+			s.scroll = header
+		} else if header >= s.scroll+screen.BodyHeight {
+			s.scroll = header - screen.BodyHeight + 1
+		}
+		screen = renderJobViewScreenWithSearch(
+			s.job, s.sections, width, height, s.selected, s.scroll, color, s.quitLabel, search,
+		)
+	}
+	s.keepSelected = false
+	maxScroll := max(0, screen.TotalLines-screen.BodyHeight)
+	s.scroll = min(max(0, s.scroll), maxScroll)
+	s.bodyHeight = screen.BodyHeight
+	s.totalLines = screen.TotalLines
+	s.matchLines = screen.MatchLines
+	if len(s.matchLines) == 0 {
+		s.matchIndex = -1
+	} else if s.matchIndex < 0 || s.matchIndex >= len(s.matchLines) {
+		s.matchIndex = 0
+	}
+	return screen
+}
+
+// handle applies one keypress or escape-sequence action and returns whether the
+// view should exit and whether it should redraw.
+func (s *jobViewState) handle(character rune, action string) (bool, bool) {
+	if s.searching {
+		if action != "" {
+			switch action {
+			case "scroll_up":
+				s.scroll = max(0, s.scroll-1)
+				return false, true
+			case "scroll_down":
+				s.scroll++
+				return false, true
+			case "page_up":
+				s.scroll = max(0, s.scroll-max(1, s.bodyHeight-1))
+				return false, true
+			case "page_down":
+				s.scroll += max(1, s.bodyHeight-1)
+				return false, true
+			default:
+				return false, false
+			}
+		}
+		switch character {
+		case 3, 4:
+			return true, false
+		case escapeKey:
+			s.searching = false
+			s.query = ""
+			s.matchLines = nil
+			s.matchIndex = -1
+			return false, true
+		case '\r', '\n':
+			s.searching = false
+			return false, true
+		case 8, 127:
+			runes := []rune(s.query)
+			if len(runes) == 0 {
+				return false, false
+			}
+			s.query = string(runes[:len(runes)-1])
+			s.recomputeMatches(s.effectiveWidth())
+			s.jumpToFirstMatchFromScroll()
+			return false, true
+		case 21: // Ctrl+U
+			if s.query == "" {
+				return false, false
+			}
+			s.query = ""
+			s.matchLines = nil
+			s.matchIndex = -1
+			return false, true
+		default:
+			if character >= 32 && character != 127 {
+				s.query += string(character)
+				s.recomputeMatches(s.effectiveWidth())
+				s.jumpToFirstMatchFromScroll()
+				return false, true
+			}
+			return false, false
+		}
+	}
+
+	if action == "" {
+		switch character {
+		case 3, 4:
+			return true, false
+		case escapeKey:
+			if s.query != "" {
+				s.query = ""
+				s.matchLines = nil
+				s.matchIndex = -1
+				return false, true
+			}
+			return true, false
+		case '/':
+			s.searching = true
+			s.query = ""
+			s.matchLines = nil
+			s.matchIndex = -1
+			return false, true
+		case 'n':
+			action = "next_match"
+		case 'N':
+			action = "prev_match"
+		case '\r', '\n', ' ':
+			action = "toggle"
+		case '\t':
+			action = "next_section"
+		case 'j':
+			action = "scroll_down"
+		case 'k':
+			action = "scroll_up"
+		case 'a', 'A':
+			action = "expand_all"
+		case 'c', 'C':
+			action = "collapse_all"
+		case 'g':
+			action = "home"
+		case 'G':
+			action = "end"
+		}
+	}
+
+	switch action {
+	case "previous":
+		if s.selected > 0 {
+			s.selected--
+			s.keepSelected = true
+			return false, true
+		}
+		if len(s.sections) > 0 && s.sections[0].Expanded && s.scroll > 0 {
+			s.scroll--
+			return false, true
+		}
+		return false, false
+	case "next":
+		if s.selected < len(s.sections)-1 {
+			s.selected++
+			s.keepSelected = true
+			return false, true
+		}
+		if len(s.sections) > 0 && s.sections[s.selected].Expanded {
+			maxScroll := max(0, s.totalLines-s.bodyHeight)
+			if s.totalLines == 0 || s.scroll < maxScroll {
+				s.scroll++
+				return false, true
+			}
+		}
+		return false, false
+	case "previous_field":
+		if s.selected > 0 {
+			s.selected--
+			s.keepSelected = true
+			return false, true
+		}
+		return false, false
+	case "next_section":
+		if s.selected < len(s.sections)-1 {
+			s.selected++
+			s.keepSelected = true
+			return false, true
+		}
+		return false, false
+	case "toggle":
+		if len(s.sections) == 0 {
+			return false, false
+		}
+		s.sections[s.selected].Expanded = !s.sections[s.selected].Expanded
+		s.keepSelected = true
+		if s.query != "" {
+			s.recomputeMatches(s.effectiveWidth())
+		}
+		return false, true
+	case "expand":
+		if len(s.sections) == 0 || s.sections[s.selected].Expanded {
+			return false, false
+		}
+		s.sections[s.selected].Expanded = true
+		s.keepSelected = true
+		if s.query != "" {
+			s.recomputeMatches(s.effectiveWidth())
+		}
+		return false, true
+	case "collapse":
+		if len(s.sections) == 0 || !s.sections[s.selected].Expanded {
+			return false, false
+		}
+		s.sections[s.selected].Expanded = false
+		s.keepSelected = true
+		if s.query != "" {
+			s.recomputeMatches(s.effectiveWidth())
+		}
+		return false, true
+	case "expand_all":
+		for index := range s.sections {
+			s.sections[index].Expanded = true
+		}
+		s.keepSelected = true
+		if s.query != "" {
+			s.recomputeMatches(s.effectiveWidth())
+		}
+		return false, true
+	case "collapse_all":
+		for index := range s.sections {
+			s.sections[index].Expanded = false
+		}
+		s.keepSelected = true
+		if s.query != "" {
+			s.recomputeMatches(s.effectiveWidth())
+		}
+		return false, true
+	case "scroll_up":
+		s.scroll = max(0, s.scroll-1)
+		return false, true
+	case "scroll_down":
+		s.scroll++
+		return false, true
+	case "page_up":
+		s.scroll = max(0, s.scroll-max(1, s.bodyHeight-1))
+		return false, true
+	case "page_down":
+		s.scroll += max(1, s.bodyHeight-1)
+		return false, true
+	case "home":
+		s.scroll = 0
+		return false, true
+	case "end":
+		s.scroll = max(0, s.totalLines-s.bodyHeight)
+		return false, true
+	case "next_match":
+		if s.query == "" {
+			return false, false
+		}
+		s.recomputeMatches(s.effectiveWidth())
+		if len(s.matchLines) == 0 {
+			return false, false
+		}
+		s.matchIndex = (s.matchIndex + 1) % len(s.matchLines)
+		s.scrollToMatch()
+		return false, true
+	case "prev_match":
+		if s.query == "" {
+			return false, false
+		}
+		s.recomputeMatches(s.effectiveWidth())
+		if len(s.matchLines) == 0 {
+			return false, false
+		}
+		if s.matchIndex <= 0 {
+			s.matchIndex = len(s.matchLines) - 1
+		} else {
+			s.matchIndex--
+		}
+		s.scrollToMatch()
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 func runJobDetailsTUI(
 	input, output *os.File,
 	job store.Job,
 	sections []jobViewSection,
+) error {
+	return runJobDetailsTUIWithQuitLabel(input, output, job, sections, "Esc exit")
+}
+
+func runJobDetailsTUIWithQuitLabel(
+	input, output *os.File,
+	job store.Job,
+	sections []jobViewSection,
+	quitLabel string,
 ) error {
 	terminalState, err := term.MakeRaw(int(input.Fd()))
 	if err != nil {
@@ -32,10 +426,9 @@ func runJobDetailsTUI(
 	fmt.Fprint(output, "\x1b[?1049h\x1b[?25l")
 	defer fmt.Fprint(output, "\x1b[?25h\x1b[?1049l")
 
-	selected := 0
-	scroll := 0
+	state := newJobViewState(job, sections, quitLabel)
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
-	draw := func(keepSelectionVisible bool) jobViewScreen {
+	draw := func() {
 		width, height, sizeErr := term.GetSize(int(output.Fd()))
 		if sizeErr != nil || width <= 0 {
 			width = 80
@@ -43,112 +436,79 @@ func runJobDetailsTUI(
 		if sizeErr != nil || height <= 0 {
 			height = 24
 		}
-		screen := renderJobViewScreen(
-			job, sections, width, height, selected, scroll, color,
-		)
-		if keepSelectionVisible && selected >= 0 && selected < len(screen.HeaderPositions) {
-			header := screen.HeaderPositions[selected]
-			if header < scroll {
-				scroll = header
-			} else if header >= scroll+screen.BodyHeight {
-				scroll = header - screen.BodyHeight + 1
-			}
-			screen = renderJobViewScreen(
-				job, sections, width, height, selected, scroll, color,
-			)
-		}
-		maxScroll := max(0, screen.TotalLines-screen.BodyHeight)
-		scroll = min(max(0, scroll), maxScroll)
-		fmt.Fprint(output, "\x1b[H\x1b[2J", dashboardTerminalFrame(screen.Frame))
-		return screen
+		screen := state.screen(width, height, color)
+		fmt.Fprint(output, "\x1b[H", listTerminalFrame(screen.Frame))
 	}
-	screen := draw(true)
+	draw()
 
+	resize, stopResize := watchDashboardResize()
+	defer stopResize()
+
+	type keyResult struct {
+		character rune
+		err       error
+	}
 	reader := bufio.NewReader(input)
+	nextKey := make(chan struct{}, 1)
+	inputReady := make(chan keyResult, 1)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+	go func() {
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-nextKey:
+			}
+			character, readErr := readTerminalKey(reader)
+			select {
+			case inputReady <- keyResult{character: character, err: readErr}:
+			case <-doneCh:
+				return
+			}
+		}
+	}()
+	nextKey <- struct{}{}
+
 	escapeSequence := ""
 	for {
-		character, err := readTerminalKey(reader)
-		if err != nil {
-			return err
-		}
-		action := ""
-		if escapeSequence != "" {
-			escapeSequence += string(character)
-			var complete bool
-			action, complete = jobViewEscapeAction(escapeSequence)
-			if !complete {
+		select {
+		case <-resize:
+			draw()
+		case result := <-inputReady:
+			if result.err != nil {
+				return result.err
+			}
+			character := result.character
+			action := ""
+			if escapeSequence != "" {
+				escapeSequence += string(character)
+				var complete bool
+				action, complete = jobViewEscapeAction(escapeSequence)
+				if !complete {
+					nextKey <- struct{}{}
+					continue
+				}
+				escapeSequence = ""
+				if action == "" {
+					nextKey <- struct{}{}
+					continue
+				}
+				character = 0
+			} else if character == '\x1b' {
+				escapeSequence = "\x1b"
+				nextKey <- struct{}{}
 				continue
 			}
-			escapeSequence = ""
-		} else if character == '\x1b' {
-			escapeSequence = "\x1b"
-			continue
-		} else {
-			switch character {
-			case 3, 4, escapeKey:
+			done, redraw := state.handle(character, action)
+			if done {
 				return nil
-			case '\r', '\n', ' ':
-				action = "toggle"
-			case '\t':
-				action = "next"
-			case 'j':
-				action = "scroll_down"
-			case 'k':
-				action = "scroll_up"
-			case 'a', 'A':
-				action = "expand_all"
-			case 'c', 'C':
-				action = "collapse_all"
-			case 'g':
-				action = "home"
-			case 'G':
-				action = "end"
 			}
+			if redraw {
+				draw()
+			}
+			nextKey <- struct{}{}
 		}
-
-		keepSelectionVisible := false
-		switch action {
-		case "previous":
-			selected = max(0, selected-1)
-			keepSelectionVisible = true
-		case "next":
-			selected = min(len(sections)-1, selected+1)
-			keepSelectionVisible = true
-		case "toggle":
-			sections[selected].Expanded = !sections[selected].Expanded
-			keepSelectionVisible = true
-		case "expand":
-			sections[selected].Expanded = true
-			keepSelectionVisible = true
-		case "collapse":
-			sections[selected].Expanded = false
-			keepSelectionVisible = true
-		case "expand_all":
-			for index := range sections {
-				sections[index].Expanded = true
-			}
-			keepSelectionVisible = true
-		case "collapse_all":
-			for index := range sections {
-				sections[index].Expanded = false
-			}
-			keepSelectionVisible = true
-		case "scroll_up":
-			scroll--
-		case "scroll_down":
-			scroll++
-		case "page_up":
-			scroll -= max(1, screen.BodyHeight-1)
-		case "page_down":
-			scroll += max(1, screen.BodyHeight-1)
-		case "home":
-			scroll = 0
-		case "end":
-			scroll = max(0, screen.TotalLines-screen.BodyHeight)
-		default:
-			continue
-		}
-		screen = draw(keepSelectionVisible)
 	}
 }
 
@@ -239,10 +599,36 @@ func renderJobViewScreenWithQuitLabel(
 	color bool,
 	quitLabel string,
 ) jobViewScreen {
+	return renderJobViewScreenWithSearch(
+		job, sections, width, height, selected, scroll, color, quitLabel, jobViewSearchState{},
+	)
+}
+
+func renderJobViewScreenWithSearch(
+	job store.Job,
+	sections []jobViewSection,
+	width, height, selected, scroll int,
+	color bool,
+	quitLabel string,
+	search jobViewSearchState,
+) jobViewScreen {
 	width = max(20, width)
 	height = max(8, height)
 	bodyHeight := height - 4
 	bodyLines, headerPositions := jobViewDisplayLines(sections, width, selected, color)
+	var matchLines []int
+	if search.Query != "" {
+		plainLines := bodyLines
+		if color {
+			plainLines, _ = jobViewDisplayLines(sections, width, selected, false)
+		}
+		matchLines = jobViewFindMatches(plainLines, search.Query)
+		if color && len(matchLines) > 0 {
+			for _, lineIndex := range matchLines {
+				bodyLines[lineIndex] = jobViewHighlightMatch(bodyLines[lineIndex], search.Query)
+			}
+		}
+	}
 	maxScroll := max(0, len(bodyLines)-bodyHeight)
 	scroll = min(max(0, scroll), maxScroll)
 	end := min(len(bodyLines), scroll+bodyHeight)
@@ -271,16 +657,54 @@ func renderJobViewScreenWithQuitLabel(
 		fmt.Fprintln(&frame)
 	}
 	fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, divider))
-	hint := quitLabel + " · ↑/↓ section · Enter toggle · j/k scroll · PgUp/PgDn · a all · c close"
+
+	hint, footerStyle := jobViewFooter(quitLabel, search, len(matchLines))
 	position := fmt.Sprintf("%d-%d/%d", min(scroll+1, len(bodyLines)), end, len(bodyLines))
-	if len([]rune(hint))+len([]rune(position))+1 <= width {
-		hint += strings.Repeat(" ", width-len([]rune(hint))-len([]rune(position))) + position
-	}
-	fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, dashboardTruncate(hint, width)))
+	hint = jobViewFooterWithRight(hint, position, width)
+	fmt.Fprintln(&frame, dashboardPaint(color, footerStyle, hint))
 	return jobViewScreen{
 		Frame: frame.String(), TotalLines: len(bodyLines), BodyHeight: bodyHeight,
-		HeaderPositions: headerPositions,
+		HeaderPositions: headerPositions, MatchLines: matchLines,
 	}
+}
+
+func jobViewFooter(quitLabel string, search jobViewSearchState, matchCount int) (string, string) {
+	if search.Searching {
+		status := ""
+		if search.Query != "" {
+			if matchCount > 0 {
+				index := max(0, min(search.MatchIndex, matchCount-1))
+				status = fmt.Sprintf(" (%d/%d)", index+1, matchCount)
+			} else if search.HasHidden {
+				status = " (no matches · a expand all)"
+			} else {
+				status = " (no matches)"
+			}
+		}
+		return fmt.Sprintf("/%s█%s · Enter lock · Esc clear", search.Query, status), ansiCyan
+	}
+	if search.Query != "" {
+		status := "no matches"
+		if matchCount > 0 {
+			index := max(0, min(search.MatchIndex, matchCount-1))
+			status = fmt.Sprintf("%d/%d", index+1, matchCount)
+		} else if search.HasHidden {
+			status = "no matches · a expand all"
+		}
+		return fmt.Sprintf("/%s (%s) · n/N jump · Esc clear · / search", search.Query, status), ansiCyan
+	}
+	return quitLabel + " · ↑/↓ section · Enter toggle · j/k scroll · / search · a all · c close", ansiDim
+}
+
+func jobViewFooterWithRight(hint, right string, width int) string {
+	rightRunes := len([]rune(right))
+	if width > rightRunes+2 {
+		maxHint := width - rightRunes - 1
+		hint = dashboardTruncate(hint, maxHint)
+		padding := width - len([]rune(hint)) - rightRunes
+		return hint + strings.Repeat(" ", max(1, padding)) + right
+	}
+	return dashboardTruncate(hint, width)
 }
 
 func jobViewDisplayLines(
@@ -298,7 +722,7 @@ func jobViewDisplayLines(
 		}
 		header := marker + " " + section.Title
 		if section.Summary != "" {
-			header += "  " + section.Summary
+			header += "  " + jobViewExpandTabs(section.Summary)
 		}
 		header = dashboardTruncate(header, width)
 		style := ansiBold
@@ -313,21 +737,318 @@ func jobViewDisplayLines(
 		if len(content) == 0 {
 			content = []string{"None recorded"}
 		}
-		for _, line := range content {
-			wrapped := jobViewWrapLine(line, max(1, width-2))
-			for _, wrappedLine := range wrapped {
-				displayLine := "  " + wrappedLine
-				if color && section.Title == "Overview" &&
-					strings.HasPrefix(wrappedLine, "Status: ") {
-					status := strings.TrimPrefix(wrappedLine, "Status: ")
-					displayLine = "  Status: " +
-						dashboardPaint(true, jobStatusColor(status), status)
+		inReasoning := false
+		for _, rawLine := range content {
+			expanded := jobViewExpandTabs(rawLine)
+			lineStyle := ""
+			if section.Title == "Transcript" {
+				if style, ok := jobViewTranscriptHeaderStyle(expanded); ok {
+					lineStyle = style
+					inReasoning = expanded == "[assistant reasoning]"
+				} else if inReasoning {
+					lineStyle = ansiDim
 				}
+			}
+			wrapped := jobViewWrapLine(expanded, max(1, width-2))
+			for wrappedIndex, wrappedLine := range wrapped {
+				displayLine := jobViewStyleLine(
+					section.Title, expanded, wrappedLine,
+					wrappedIndex == len(wrapped)-1, lineStyle, color,
+				)
 				lines = append(lines, displayLine)
 			}
 		}
 	}
 	return lines, headerPositions
+}
+
+func jobViewExpandTabs(value string) string {
+	if !strings.ContainsRune(value, '\t') {
+		return value
+	}
+	return strings.ReplaceAll(value, "\t", "    ")
+}
+
+func jobViewTranscriptHeaderStyle(line string) (string, bool) {
+	switch {
+	case line == "[assistant reasoning]":
+		return ansiDim + ansiYellow, true
+	case line == "[user]":
+		return ansiBold + ansiBlue, true
+	case line == "[assistant]":
+		return ansiBold + ansiGreen, true
+	case strings.HasPrefix(line, "[tool call]"):
+		return ansiBold + ansiCyan, true
+	case strings.HasPrefix(line, "[tool result:"):
+		return ansiBold + ansiYellow, true
+	case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]"):
+		return ansiBold, true
+	default:
+		return "", false
+	}
+}
+
+func jobViewStyleLine(
+	sectionTitle, logicalLine, wrappedLine string,
+	isLastWrapped bool,
+	transcriptStyle string,
+	color bool,
+) string {
+	if !color || wrappedLine == "" {
+		return "  " + wrappedLine
+	}
+	switch sectionTitle {
+	case "Overview":
+		if strings.HasPrefix(wrappedLine, "Status: ") {
+			status := strings.TrimPrefix(wrappedLine, "Status: ")
+			return "  Status: " + dashboardPaint(true, jobStatusColor(status), status)
+		}
+		if strings.HasPrefix(wrappedLine, "Tests: ") {
+			value := strings.TrimPrefix(wrappedLine, "Tests: ")
+			return "  Tests: " + dashboardPaint(true, jobViewVerificationColor(value), value)
+		}
+		if strings.HasPrefix(wrappedLine, "Merge: ") {
+			value := strings.TrimPrefix(wrappedLine, "Merge: ")
+			return "  Merge: " + dashboardPaint(true, jobViewMergeColor(value), value)
+		}
+		if strings.HasPrefix(wrappedLine, "Merge error: ") {
+			value := strings.TrimPrefix(wrappedLine, "Merge error: ")
+			return "  Merge error: " + dashboardPaint(true, ansiRed, value)
+		}
+	case "Error":
+		return "  " + dashboardPaint(true, ansiRed, wrappedLine)
+	case "Waiting for input":
+		return "  " + dashboardPaint(true, ansiMagenta, wrappedLine)
+	case "Changed files":
+		if strings.HasPrefix(logicalLine, "Run ") && strings.Contains(logicalLine, " · ") {
+			return "  " + dashboardPaint(true, ansiBold+ansiCyan, wrappedLine)
+		}
+		if styled, ok := jobViewStyleChangeAction(wrappedLine, false); ok {
+			return "  " + styled
+		}
+		if strings.HasPrefix(logicalLine, "Based on tool records") ||
+			logicalLine == "No file changes captured." ||
+			strings.HasPrefix(logicalLine, "Changes will be captured") {
+			return "  " + dashboardPaint(true, ansiDim, wrappedLine)
+		}
+	case "Diffs":
+		if strings.HasPrefix(logicalLine, "Run ") && strings.Contains(logicalLine, " · ") {
+			return "  " + dashboardPaint(true, ansiBold+ansiCyan, wrappedLine)
+		}
+		if styled, ok := jobViewStyleChangeAction(wrappedLine, true); ok {
+			return "  " + styled
+		}
+		switch {
+		case strings.HasPrefix(logicalLine, "diff --git "),
+			strings.HasPrefix(logicalLine, "+++ "),
+			strings.HasPrefix(logicalLine, "--- "):
+			return "  " + dashboardPaint(true, ansiBold, wrappedLine)
+		case strings.HasPrefix(logicalLine, "@@"):
+			return "  " + dashboardPaint(true, ansiCyan, wrappedLine)
+		case strings.HasPrefix(logicalLine, "+"):
+			return "  " + dashboardPaint(true, ansiGreen, wrappedLine)
+		case strings.HasPrefix(logicalLine, "-"):
+			return "  " + dashboardPaint(true, ansiRed, wrappedLine)
+		}
+	case "Tool activity":
+		if isLastWrapped {
+			if prefix, ok := strings.CutSuffix(wrappedLine, "  ok"); ok {
+				return "  " + prefix + "  " + dashboardPaint(true, ansiGreen, "ok")
+			}
+			if prefix, ok := strings.CutSuffix(wrappedLine, "  failed"); ok {
+				return "  " + prefix + "  " + dashboardPaint(true, ansiRed, "failed")
+			}
+			if wrappedLine == "ok" && strings.HasSuffix(logicalLine, "  ok") {
+				return "  " + dashboardPaint(true, ansiGreen, "ok")
+			}
+			if wrappedLine == "failed" && strings.HasSuffix(logicalLine, "  failed") {
+				return "  " + dashboardPaint(true, ansiRed, "failed")
+			}
+		}
+	case "Transcript":
+		if transcriptStyle != "" {
+			return "  " + dashboardPaint(true, transcriptStyle, wrappedLine)
+		}
+	}
+	return "  " + wrappedLine
+}
+
+func jobViewVerificationColor(value string) string {
+	switch value {
+	case "passed":
+		return ansiGreen
+	case "failed":
+		return ansiRed
+	case "running":
+		return ansiYellow
+	default:
+		return ansiDim
+	}
+}
+
+func jobViewMergeColor(value string) string {
+	switch {
+	case strings.HasPrefix(value, store.MergeMerged):
+		return ansiGreen
+	case strings.HasPrefix(value, store.MergeConflict), strings.HasPrefix(value, store.MergeFailed):
+		return ansiRed
+	case strings.HasPrefix(value, store.MergeQueued),
+		strings.HasPrefix(value, store.MergeMerging),
+		strings.HasPrefix(value, store.MergeResolving):
+		return ansiYellow
+	default:
+		return ansiDim
+	}
+}
+
+func jobViewStyleChangeAction(line string, boldPath bool) (string, bool) {
+	for _, entry := range []struct {
+		prefix string
+		color  string
+	}{
+		{"created ", ansiGreen},
+		{"modified ", ansiYellow},
+		{"deleted ", ansiRed},
+	} {
+		if strings.HasPrefix(line, entry.prefix) {
+			action := strings.TrimSpace(entry.prefix)
+			rest := strings.TrimPrefix(line, action)
+			if boldPath {
+				return dashboardPaint(true, entry.color, action) + dashboardPaint(true, ansiBold, rest), true
+			}
+			return dashboardPaint(true, entry.color, action) + rest, true
+		}
+	}
+	return "", false
+}
+
+func jobViewFindMatches(plainLines []string, query string) []int {
+	queryRunes := jobViewLowerRunes(query)
+	if len(queryRunes) == 0 {
+		return nil
+	}
+	var matches []int
+	for index, line := range plainLines {
+		if jobViewContainsFold(jobViewLowerRunes(line), queryRunes) {
+			matches = append(matches, index)
+		}
+	}
+	return matches
+}
+
+func jobViewLowerRunes(value string) []rune {
+	runes := []rune(value)
+	for index, r := range runes {
+		runes[index] = unicode.ToLower(r)
+	}
+	return runes
+}
+
+func jobViewContainsFold(haystack, needle []rune) bool {
+	if len(needle) == 0 || len(needle) > len(haystack) {
+		return false
+	}
+	limit := len(haystack) - len(needle)
+	for start := 0; start <= limit; start++ {
+		matched := true
+		for offset, want := range needle {
+			if haystack[start+offset] != want {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+// jobViewHighlightMatch highlights case-insensitive occurrences of query inside
+// an ANSI-styled line without corrupting existing SGR color escapes.
+func jobViewHighlightMatch(styledLine, query string) string {
+	needle := jobViewLowerRunes(query)
+	if len(needle) == 0 {
+		return styledLine
+	}
+	var visible []rune
+	for i := 0; i < len(styledLine); {
+		if styledLine[i] == '\x1b' && i+1 < len(styledLine) && styledLine[i+1] == '[' {
+			end := i + 2
+			for end < len(styledLine) && styledLine[end] != 'm' {
+				end++
+			}
+			if end < len(styledLine) {
+				i = end + 1
+				continue
+			}
+		}
+		r, size := utf8.DecodeRuneInString(styledLine[i:])
+		visible = append(visible, unicode.ToLower(r))
+		i += size
+	}
+	if len(needle) > len(visible) {
+		return styledLine
+	}
+	mark := make([]bool, len(visible))
+	foundAny := false
+	limit := len(visible) - len(needle)
+	for start := 0; start <= limit; start++ {
+		matched := true
+		for offset, want := range needle {
+			if visible[start+offset] != want {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			foundAny = true
+			for offset := range needle {
+				mark[start+offset] = true
+			}
+		}
+	}
+	if !foundAny {
+		return styledLine
+	}
+
+	var out strings.Builder
+	out.Grow(len(styledLine) + 16)
+	visibleIdx := 0
+	inHighlight := false
+	for i := 0; i < len(styledLine); {
+		if styledLine[i] == '\x1b' && i+1 < len(styledLine) && styledLine[i+1] == '[' {
+			end := i + 2
+			for end < len(styledLine) && styledLine[end] != 'm' {
+				end++
+			}
+			if end < len(styledLine) {
+				seq := styledLine[i : end+1]
+				out.WriteString(seq)
+				if inHighlight && seq == ansiReset {
+					out.WriteString(jobViewHighlightOn)
+				}
+				i = end + 1
+				continue
+			}
+		}
+		r, size := utf8.DecodeRuneInString(styledLine[i:])
+		wantHighlight := mark[visibleIdx]
+		if wantHighlight && !inHighlight {
+			out.WriteString(jobViewHighlightOn)
+			inHighlight = true
+		} else if !wantHighlight && inHighlight {
+			out.WriteString(jobViewHighlightOff)
+			inHighlight = false
+		}
+		out.WriteRune(r)
+		visibleIdx++
+		i += size
+	}
+	if inHighlight {
+		out.WriteString(jobViewHighlightOff)
+	}
+	return out.String()
 }
 
 func jobViewWrapLine(value string, width int) []string {
