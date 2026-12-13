@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           # Native builds: the runner toolchain compiles SQLite directly.
-          - os: macos-14 # Apple silicon
+          - os: macos-15 # Apple silicon
             goos: darwin
             goarch: arm64
             packages: ""

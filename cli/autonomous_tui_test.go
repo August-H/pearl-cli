@@ -449,8 +449,11 @@ func TestAutonomousJobSelectionAndInlineSubViews(t *testing.T) {
 	if result := screen.handleKey('\r'); result != autonomousScreenSubmitResponse || screen.responseView.answer.text != "main" {
 		t.Fatalf("Enter in response view = %v, text=%q", result, screen.responseView.answer.text)
 	}
+	if result := screen.handleKey(escapeKey); result != autonomousScreenRedraw || screen.responseView == nil || !screen.responseView.confirmDiscard || screen.responseView.answer.text != "main" {
+		t.Fatalf("first Esc should preserve the draft and request confirmation: result=%v, responseView=%v", result, screen.responseView)
+	}
 	if result := screen.handleKey(escapeKey); result != autonomousScreenRefresh || screen.responseView != nil {
-		t.Fatalf("Esc in response view = %v, responseView=%v", result, screen.responseView)
+		t.Fatalf("second Esc in response view = %v, responseView=%v", result, screen.responseView)
 	}
 }
 
@@ -482,10 +485,11 @@ func TestAutonomousPasteBufferTerminatesEvenWhenOversized(t *testing.T) {
 	// Split escape sequence across a bufio.Reader chunk boundary arrives as escapeKey (-1) + "[201~".
 	paste.start()
 	for _, ch := range "chunked" {
-		got, tooBig, done = paste.push(ch)
+		if _, _, done = paste.push(ch); done {
+			t.Fatal("chunked paste terminated prematurely")
+		}
 	}
-	got, tooBig, done = paste.push(escapeKey)
-	if done {
+	if _, _, done = paste.push(escapeKey); done {
 		t.Fatal("paste ended on lone escapeKey")
 	}
 	for _, ch := range "[201~" {
