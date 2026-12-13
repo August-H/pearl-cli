@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"syscall"
 	"unicode/utf8"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,36 +19,16 @@ func statTimesNano(st *unix.Stat_t) (mtime, ctime int64) {
 	return st.Mtim.Nano(), st.Ctim.Nano()
 }
 
-func isDotOrDotDot(name []byte) bool {
-	return (len(name) == 1 && name[0] == '.') || (len(name) == 2 && name[0] == '.' && name[1] == '.')
+func statModePerm(st *unix.Stat_t) uint32 {
+	return uint32(st.Mode) & 0o777 //nolint:unconvert // Mode is uint16 on darwin/freebsd and uint32 on linux/solaris
 }
 
-func classifyDType(dir *verifiedDir, name []byte, dType uint8) entryKind {
-	switch dType {
-	case unix.DT_REG:
-		return kindRegular
-	case unix.DT_DIR:
-		return kindDir
-	case unix.DT_UNKNOWN:
-		var st unix.Stat_t
-		nameStr := unsafe.String(unsafe.SliceData(name), len(name))
-		err := fstatatNoFollow(dir.fd, nameStr, &st)
-		runtime.KeepAlive(dir.file)
-		if err != nil {
-			return kindSkip
-		}
-		switch st.Mode & unix.S_IFMT {
-		case unix.S_IFREG:
-			return kindRegular
-		case unix.S_IFDIR:
-			return kindDir
-		default:
-			return kindSkip
-		}
-	default:
-		// DT_LNK, DT_FIFO, DT_SOCK, DT_BLK, DT_CHR, DT_WHT
-		return kindSkip
-	}
+func statNlink(st *unix.Stat_t) uint64 {
+	return uint64(st.Nlink) //nolint:unconvert // Nlink is uint16 on darwin, uint32 on linux/arm64, uint64 on linux/amd64
+}
+
+func statDev(st *unix.Stat_t) uint64 {
+	return uint64(st.Dev) //nolint:unconvert // Dev is int32 on darwin and uint64 on linux/freebsd/solaris
 }
 
 const isWindowsOS = false
@@ -243,9 +222,9 @@ func inspectAndCaptureFile(
 		if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
 			return fileResult{status: resultSkip}
 		}
-		mode := uint32(st.Mode) & 0o777
-		size := int64(st.Size)
-		nlink := uint64(st.Nlink)
+		mode := statModePerm(&st)
+		size := st.Size
+		nlink := statNlink(&st)
 		if nlink > 1 {
 			return fileResult{
 				file:   File{Mode: mode, Size: size, Omitted: omitHardLinked},
@@ -265,8 +244,8 @@ func inspectAndCaptureFile(
 			mode == prev.Mode &&
 			mtime == prev.ModTimeUnixNano &&
 			ctime == prev.ChangeTimeUnixNano &&
-			uint64(st.Ino) == prev.Inode &&
-			uint64(st.Dev) == prev.Device &&
+			st.Ino == prev.Inode &&
+			statDev(&st) == prev.Device &&
 			mtime < racyCutoff &&
 			ctime < racyCutoff {
 			return fileResult{
@@ -294,9 +273,9 @@ func inspectAndCaptureFile(
 		if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
 			return fileResult{status: resultSkip}
 		}
-		mode := uint32(st.Mode) & 0o777
-		size := int64(st.Size)
-		if uint64(st.Nlink) > 1 {
+		mode := statModePerm(&st)
+		size := st.Size
+		if statNlink(&st) > 1 {
 			return fileResult{
 				file:   File{Mode: mode, Size: size, Omitted: omitHardLinked},
 				status: resultOK,
@@ -340,10 +319,10 @@ func inspectAndCaptureFile(
 			if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
 				return fileResult{status: resultSkip}
 			}
-			mode := uint32(st.Mode) & 0o777
-			size := int64(st.Size)
+			mode := statModePerm(&st)
+			size := st.Size
 			switch {
-			case uint64(st.Nlink) > 1:
+			case statNlink(&st) > 1:
 				return fileResult{file: File{Mode: mode, Size: size, Omitted: omitHardLinked}, status: resultOK}
 			case size > maxFileBytes:
 				return fileResult{file: File{Mode: mode, Size: size, Omitted: omitExceedsFileLimit}, status: resultOK}
@@ -363,9 +342,9 @@ func inspectAndCaptureFile(
 		_ = unix.Close(fd)
 		return fileResult{status: resultSkip}
 	}
-	mode := uint32(st.Mode) & 0o777
-	size := int64(st.Size)
-	nlink := uint64(st.Nlink)
+	mode := statModePerm(&st)
+	size := st.Size
+	nlink := statNlink(&st)
 	if nlink == 0 {
 		_ = unix.Close(fd)
 		return fileResult{status: resultSkip}
@@ -427,8 +406,8 @@ func inspectAndCaptureFile(
 		Binary:             binary,
 		ModTimeUnixNano:    mtime,
 		ChangeTimeUnixNano: ctime,
-		Inode:              uint64(st.Ino),
-		Device:             uint64(st.Dev),
+		Inode:              st.Ino,
+		Device:             statDev(&st),
 	}
 	if !binary {
 		f.Text = slab.allocString(data)
