@@ -18,3 +18,7 @@ func verifyCredentialFileMode(info os.FileInfo) error {
 	}
 	return nil
 }
+
+func replaceFile(src, dst string) error {
+	return os.Rename(src, dst)
+}

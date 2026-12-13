@@ -48,8 +48,17 @@ func (s *credentials) active() *Account {
 	return nil
 }
 
-// withCredentials serializes rotation across the CLI and daemon processes.
+var credentialsGate = make(chan struct{}, 1)
+
+// withCredentials serializes rotation across goroutines in this process as well
+// as across the CLI and daemon processes.
 func (c *Client) withCredentials(ctx context.Context, fn func(string, *credentials) error) error {
+	select {
+	case credentialsGate <- struct{}{}:
+		defer func() { <-credentialsGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	paths, err := pearlpaths.Resolve()
 	if err != nil {
 		return err
@@ -171,7 +180,7 @@ func saveCredentials(dir string, saved *credentials) error {
 		return err
 	}
 	target := filepath.Join(dir, "chatgpt.json")
-	if err := os.Rename(tmpName, target); err != nil {
+	if err := replaceFile(tmpName, target); err != nil {
 		return err
 	}
 	renamed = true
