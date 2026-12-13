@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
 	"github.com/August-H/pearl-cli/internal/resource"
 	"github.com/August-H/pearl-cli/internal/verification"
 	"github.com/August-H/pearl-cli/internal/workspacepath"
-	"strings"
-	"time"
 )
 
 func (s *Store) CreateJob(ctx context.Context, prompt, workspaceRoot string) (Job, error) {
@@ -161,9 +164,10 @@ func (s *Store) ArchiveJob(ctx context.Context, id string) error {
 	defer transaction.Rollback()
 	var status string
 	var archived sql.NullString
+	var hasLegacyBlob int
 	err = transaction.QueryRowContext(
-		ctx, "SELECT status, archived_at FROM jobs WHERE id = ?", id,
-	).Scan(&status, &archived)
+		ctx, "SELECT status, archived_at, (transcript IS NOT NULL OR agent_context IS NOT NULL) FROM jobs WHERE id = ?", id,
+	).Scan(&status, &archived, &hasLegacyBlob)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("job %q not found", id)
 	}
@@ -177,8 +181,28 @@ func (s *Store) ArchiveJob(ctx context.Context, id string) error {
 		return fmt.Errorf("job %q cannot be archived while status is %q", id, status)
 	}
 	archivedAt := nowText()
+
+	// Archived jobs can never resume, so drop compactable agent_context while
+	// keeping the full audit transcript, events, tool executions, and diffs.
+	reclaimed := false
+	if hasLegacyBlob != 0 {
+		var legacyTranscript []byte
+		if err := transaction.QueryRowContext(ctx, "SELECT transcript FROM jobs WHERE id = ?", id).Scan(&legacyTranscript); err != nil {
+			return err
+		}
+		if len(legacyTranscript) > 0 {
+			if _, err := transaction.ExecContext(ctx, `
+INSERT INTO job_payloads(job_id, transcript, agent_context) VALUES (?, ?, NULL)
+ON CONFLICT(job_id) DO UPDATE SET
+    transcript = COALESCE(job_payloads.transcript, excluded.transcript),
+    agent_context = NULL`, id, compressBlob(legacyTranscript)); err != nil {
+				return err
+			}
+		}
+		reclaimed = true
+	}
 	result, err := transaction.ExecContext(ctx,
-		"UPDATE jobs SET archived_at = ? WHERE id = ? AND archived_at IS NULL",
+		"UPDATE jobs SET archived_at = ?, transcript = NULL, agent_context = NULL WHERE id = ? AND archived_at IS NULL",
 		archivedAt, id,
 	)
 	if err != nil {
@@ -191,10 +215,25 @@ func (s *Store) ArchiveJob(ctx context.Context, id string) error {
 	if affected != 1 {
 		return fmt.Errorf("job %q was not archived", id)
 	}
+	payloadRes, err := transaction.ExecContext(ctx,
+		"UPDATE job_payloads SET agent_context = NULL WHERE job_id = ? AND agent_context IS NOT NULL", id,
+	)
+	if err != nil {
+		return err
+	}
+	if n, err := payloadRes.RowsAffected(); err == nil && n > 0 {
+		reclaimed = true
+	}
 	if _, err := appendEventTx(ctx, transaction, id, "archived", archivedAt); err != nil {
 		return err
 	}
-	return transaction.Commit()
+	if err := transaction.Commit(); err != nil {
+		return err
+	}
+	if reclaimed {
+		_, _ = s.db.ExecContext(ctx, "PRAGMA incremental_vacuum(256)")
+	}
+	return nil
 }
 
 func (s *Store) QueueJob(ctx context.Context, id string) (Job, int64, error) {
@@ -244,8 +283,11 @@ started_at = NULL, finished_at = NULL WHERE id = ? AND status = ? AND archived_a
 }
 
 func (s *Store) GetJob(ctx context.Context, id string) (Job, error) {
-	job, err := scanJob(s.db.QueryRowContext(ctx,
-		"SELECT "+jobColumns+" FROM jobs WHERE id = ?", id))
+	st, err := s.prepared(ctx, stmtGetJob)
+	if err != nil {
+		return Job{}, err
+	}
+	job, err := scanPackedJobRow(st.QueryRowContext(context.Background(), id))
 	if isNotFound(err) {
 		return Job{}, fmt.Errorf("job %q not found", id)
 	}
@@ -253,8 +295,12 @@ func (s *Store) GetJob(ctx context.Context, id string) (Job, error) {
 }
 
 func (s *Store) JobStatus(ctx context.Context, id string) (string, error) {
+	st, err := s.prepared(ctx, stmtJobStatus)
+	if err != nil {
+		return "", err
+	}
 	var status string
-	err := s.db.QueryRowContext(ctx, "SELECT status FROM jobs WHERE id = ?", id).Scan(&status)
+	err = st.QueryRowContext(context.Background(), id).Scan(&status)
 	if isNotFound(err) {
 		return "", fmt.Errorf("job %q not found", id)
 	}
@@ -266,27 +312,29 @@ func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 }
 
 func (s *Store) ListJobsPage(ctx context.Context, limit, offset int) ([]Job, error) {
-	return s.listJobsPage(ctx, limit, offset, jobColumns)
+	return s.listJobsPage(ctx, limit, offset, stmtListJobsPage, false)
 }
 
 func (s *Store) ListJobSummaries(ctx context.Context, limit, offset int) ([]Job, error) {
-	return s.listJobsPage(ctx, limit, offset, jobSummaryColumns)
+	return s.listJobsPage(ctx, limit, offset, stmtListJobSummaries, true)
 }
 
-func (s *Store) listJobsPage(ctx context.Context, limit, offset int, columns string) ([]Job, error) {
+func (s *Store) listJobsPage(ctx context.Context, limit, offset int, id stmtID, summary bool) ([]Job, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT "+columns+" FROM jobs WHERE archived_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-		limit, offset)
+	st, err := s.prepared(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return scanJobs(rows)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), limit, offset).Scan(&packed); err != nil {
+		return nil, err
+	}
+	return unpackJobs(packed, min(limit, 64), summary)
 }
 
 const (
@@ -296,200 +344,257 @@ const (
 )
 
 func (s *Store) ListArchivedJobs(ctx context.Context, limit int) ([]Job, error) {
-	return s.listArchivedJobs(ctx, limit, jobColumns)
+	return s.listArchivedJobs(ctx, limit, stmtListArchivedJobs, false)
 }
 
 func (s *Store) ListArchivedJobSummaries(ctx context.Context, limit int) ([]Job, error) {
-	return s.listArchivedJobs(ctx, limit, jobSummaryColumns)
+	return s.listArchivedJobs(ctx, limit, stmtListArchivedJobSummaries, true)
 }
 
-func (s *Store) listArchivedJobs(ctx context.Context, limit int, columns string) ([]Job, error) {
+func (s *Store) listArchivedJobs(ctx context.Context, limit int, id stmtID, summary bool) ([]Job, error) {
 	if limit <= 0 {
 		limit = 50
 	} else if limit > 500 {
 		limit = 500
 	}
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT "+columns+" FROM jobs WHERE archived_at IS NOT NULL ORDER BY archived_at DESC LIMIT ?",
-		limit)
+	st, err := s.prepared(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return scanJobs(rows)
-}
-
-func scanJobs(rows *sql.Rows) ([]Job, error) {
-	defer rows.Close()
-	var jobs []Job
-	for rows.Next() {
-		job, err := scanJob(rows)
-		if err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, job)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), limit).Scan(&packed); err != nil {
+		return nil, err
 	}
-	return jobs, rows.Err()
+	return unpackJobs(packed, min(limit, 64), summary)
 }
 
 func (s *Store) ListActiveJobs(ctx context.Context) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT `+jobColumns+` FROM jobs
-WHERE archived_at IS NULL AND status IN (?, ?, ?)
-ORDER BY CASE status
-    WHEN ? THEN 0
-    WHEN ? THEN 1
-    ELSE 2
-END, created_at
-LIMIT ?`,
-		JobRunning, JobQueued, JobWaitingInput,
-		JobRunning, JobWaitingInput,
-		maxActiveJobs,
-	)
+	st, err := s.prepared(ctx, stmtListActiveJobs)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var jobs []Job
-	for rows.Next() {
-		job, err := scanJob(rows)
-		if err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, job)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), maxActiveJobs, maxActiveJobs, maxActiveJobs, maxActiveJobs).Scan(&packed); err != nil {
+		return nil, err
 	}
-	return jobs, rows.Err()
+	return unpackJobs(packed, 64, false)
 }
 
 func (s *Store) CountJobs(ctx context.Context, status string) (int, error) {
+	st, err := s.prepared(ctx, stmtCountJobs)
+	if err != nil {
+		return 0, err
+	}
 	var count int
-	err := s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM jobs WHERE archived_at IS NULL AND status = ?", status,
-	).Scan(&count)
+	err = st.QueryRowContext(context.Background(), status).Scan(&count)
 	return count, err
 }
 
-// jobHasARunSlot says whether a queued job may start. Ordinary jobs run one at a
-// time. A session's subagents run side by side, up to its Max Subagents, and don't
-// wait for ordinary jobs. It takes the running status twice.
-const jobHasARunSlot = `(
-    (id NOT IN (SELECT job_id FROM autonomous_jobs) AND NOT EXISTS (
-        SELECT 1 FROM jobs AS running
-        WHERE running.status = ? AND running.id NOT IN (SELECT job_id FROM autonomous_jobs)
-    ))
-    OR EXISTS (
-        SELECT 1 FROM autonomous_jobs AS mine
-        JOIN autonomous_sessions AS session ON session.id = mine.session_id
-        WHERE mine.job_id = jobs.id
-        AND (session.max_tokens = 0 OR session.max_tokens > (SELECT COALESCE(SUM(tokens),0) FROM resource_usage WHERE session_id=mine.session_id))
-        AND (session.max_cost_usd = 0 OR session.max_cost_usd > (SELECT COALESCE(SUM(cost_usd),0) FROM resource_usage WHERE session_id=mine.session_id))
-        AND (
-            SELECT COUNT(*) FROM autonomous_jobs AS sibling
-            JOIN jobs AS running ON running.id = sibling.job_id
-            WHERE sibling.session_id = mine.session_id AND running.status = ?
-        ) < session.max_subagents
-    )
-)`
-
 // ClaimNextJob starts the oldest queued job that has a slot free.
+// Ordinary jobs run one at a time. A session's subagents run side by side,
+// up to its Max Subagents, and don't wait for ordinary jobs.
 func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
-	transaction, err := s.db.BeginTx(ctx, nil)
+	if err := ctx.Err(); err != nil {
+		return Job{}, false, err
+	}
+	stateSt, err := s.prepared(ctx, stmtClaimState)
+	if err != nil {
+		return Job{}, false, err
+	}
+	updateSt, err := s.prepared(ctx, stmtClaimUpdateJob)
+	if err != nil {
+		return Job{}, false, err
+	}
+	eventSt, err := s.prepared(ctx, stmtAppendEvent)
+	if err != nil {
+		return Job{}, false, err
+	}
+
+	bg := context.Background()
+	transaction, err := s.db.BeginTx(bg, nil)
 	if err != nil {
 		return Job{}, false, err
 	}
 	defer transaction.Rollback()
-	if err := checkResourceBudget(ctx, transaction, ""); err != nil {
-		if errors.Is(err, resource.ErrBudgetExceeded) {
-			return Job{}, false, nil
+
+	// Single query fetches daemon limits, daemon usage, packed running jobs,
+	// and packed queued candidates with session slot & budget eligibility.
+	txStateSt := transaction.StmtContext(bg, stateSt)
+	var maxConcurrency int
+	var maxTokens, usedTokens int64
+	var maxCostUSD, usedCostUSD float64
+	var runningPacked, candidatesPacked string
+	err = txStateSt.QueryRowContext(bg).Scan(&maxConcurrency, &maxTokens, &maxCostUSD, &usedTokens, &usedCostUSD, &runningPacked, &candidatesPacked)
+	_ = txStateSt.Close()
+	if err != nil {
+		return Job{}, false, err
+	}
+	if maxTokens > 0 || maxCostUSD > 0 {
+		if err := budgetError(resource.Usage{Tokens: usedTokens, CostUSD: usedCostUSD}, maxTokens, maxCostUSD, "daemon"); err != nil {
+			if errors.Is(err, resource.ErrBudgetExceeded) {
+				return Job{}, false, nil
+			}
+			return Job{}, false, err
 		}
-		return Job{}, false, err
 	}
-	var running, limit int
-	if err := transaction.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM jobs WHERE status=?), max_concurrency FROM resource_limits WHERE id=1`, JobRunning).Scan(&running, &limit); err != nil {
-		return Job{}, false, err
-	}
-	if running >= limit {
+	if candidatesPacked == "" {
 		return Job{}, false, nil
 	}
 
-	// Check every eligible candidate: a blocked workspace must not hold up jobs
-	// in other checkouts. Jobs with isolated Git worktrees run in their own
-	// directories and do not contend for the shared workspace lock.
-	occupiedRows, err := transaction.QueryContext(ctx, "SELECT workspace_root FROM jobs WHERE status = ? AND use_worktree = 0", JobRunning)
-	if err != nil {
-		return Job{}, false, err
-	}
-	defer occupiedRows.Close()
-	var occupied []string
-	for occupiedRows.Next() {
-		var root string
-		if err := occupiedRows.Scan(&root); err != nil {
-			return Job{}, false, err
-		}
-		occupied = append(occupied, workspacepath.CanonicalPath(root))
-	}
-	if err := occupiedRows.Err(); err != nil {
-		return Job{}, false, err
-	}
-	occupiedRows.Close()
-	candidateRows, err := transaction.QueryContext(ctx,
-		"SELECT "+jobColumns+" FROM jobs WHERE archived_at IS NULL AND status = ? AND "+jobHasARunSlot+" ORDER BY created_at, id",
-		JobQueued, JobRunning, JobRunning)
-	if err != nil {
-		return Job{}, false, err
-	}
-	defer candidateRows.Close()
-	var job Job
-	found := false
-	for candidateRows.Next() {
-		candidate, err := scanJob(candidateRows)
+	var runningCount int
+	var ordinaryRunning bool
+	var occupiedRaw []string
+	var occupiedCanon []string
+	var sessionRunning map[string]int
+	for pos := 0; pos < len(runningPacked); {
+		root, err := readPackedField(runningPacked, &pos)
 		if err != nil {
 			return Job{}, false, err
 		}
-		blocked := false
-		if !candidate.UseWorktree {
-			for _, root := range occupied {
-				if workspacepath.ContainsPath(root, candidate.WorkspaceRoot) || workspacepath.ContainsPath(candidate.WorkspaceRoot, root) {
-					blocked = true
-					break
-				}
+		flags, err := readPackedFlags(runningPacked, &pos, 1)
+		if err != nil {
+			return Job{}, false, err
+		}
+		sessionID, err := readPackedField(runningPacked, &pos)
+		if err != nil {
+			return Job{}, false, err
+		}
+		runningCount++
+		if flags[0] == '0' {
+			occupiedRaw = append(occupiedRaw, root)
+		}
+		if sessionID == "" {
+			ordinaryRunning = true
+		} else {
+			if sessionRunning == nil {
+				sessionRunning = make(map[string]int, 4)
+			}
+			sessionRunning[sessionID]++
+		}
+	}
+	if runningCount >= maxConcurrency {
+		return Job{}, false, nil
+	}
+
+	var winnerID string
+	var canonCache map[string]string
+	for pos := 0; pos < len(candidatesPacked); {
+		id, err := readPackedField(candidatesPacked, &pos)
+		if err != nil {
+			return Job{}, false, err
+		}
+		root, err := readPackedField(candidatesPacked, &pos)
+		if err != nil {
+			return Job{}, false, err
+		}
+		wtFlags, err := readPackedFlags(candidatesPacked, &pos, 1)
+		if err != nil {
+			return Job{}, false, err
+		}
+		sessionID, err := readPackedField(candidatesPacked, &pos)
+		if err != nil {
+			return Job{}, false, err
+		}
+		maxSubagents, err := readPackedInt(candidatesPacked, &pos)
+		if err != nil {
+			return Job{}, false, err
+		}
+		budgetExceeded, err := readPackedFlags(candidatesPacked, &pos, 1)
+		if err != nil {
+			return Job{}, false, err
+		}
+		if sessionID == "" {
+			if ordinaryRunning {
+				continue
+			}
+		} else {
+			if budgetExceeded[0] != '0' || sessionRunning[sessionID] >= int(maxSubagents) {
+				continue
 			}
 		}
-		if !blocked {
-			job, found = candidate, true
-			break
+		if wtFlags[0] == '0' && len(occupiedRaw) > 0 {
+			if occupiedCanon == nil {
+				occupiedCanon = make([]string, len(occupiedRaw))
+				for i, r := range occupiedRaw {
+					occupiedCanon[i] = normalizeCanonicalForOverlap(workspacepath.CanonicalPath(r))
+				}
+			}
+			candCanon, ok := canonCache[root]
+			if !ok {
+				candCanon = normalizeCanonicalForOverlap(workspacepath.CanonicalPath(root))
+				if canonCache == nil {
+					canonCache = make(map[string]string, 4)
+				}
+				canonCache[root] = candCanon
+			}
+			if isCanonicalWorkspaceOccupied(occupiedCanon, candCanon) {
+				continue
+			}
 		}
+		winnerID = id
+		break
 	}
-	if err := candidateRows.Err(); err != nil {
-		return Job{}, false, err
-	}
-	candidateRows.Close()
-	if !found {
+
+	if winnerID == "" {
 		return Job{}, false, nil
 	}
 
 	started := time.Now().UTC()
-	result, err := transaction.ExecContext(ctx, `
-UPDATE jobs SET status = ?, started_at = ?, finished_at = NULL, error = '', human_only = 0, verification = '', verification_command = '', provider = '', model = '', merge_status = '', merge_commit = '', merge_error = ''
-WHERE id = ? AND status = ?`, JobRunning, started.Format(time.RFC3339Nano), job.ID, JobQueued)
+	startedStr := started.Format(time.RFC3339Nano)
+	txUpdateSt := transaction.StmtContext(bg, updateSt)
+	var jobPacked string
+	err = txUpdateSt.QueryRowContext(bg, JobRunning, startedStr, winnerID, JobQueued).Scan(&jobPacked)
+	_ = txUpdateSt.Close()
+	if errors.Is(err, sql.ErrNoRows) {
+		return Job{}, false, nil
+	}
 	if err != nil {
 		return Job{}, false, err
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected != 1 {
+	job, err := unpackSingleJob(jobPacked)
+	if err != nil {
 		return Job{}, false, err
 	}
-	if _, err := appendEventTx(ctx, transaction, job.ID, "status", JobRunning); err != nil {
+	txEventSt := transaction.StmtContext(bg, eventSt)
+	_, err = txEventSt.ExecContext(bg, job.ID, "status", JobRunning, nowText())
+	_ = txEventSt.Close()
+	if err != nil {
 		return Job{}, false, err
 	}
 	if err := transaction.Commit(); err != nil {
 		return Job{}, false, err
 	}
-	job.Status = JobRunning
 	job.StartedAt = &started
-	job.HumanOnly = false
-	job.Verification, job.VerificationCommand, job.Provider, job.Model = "", "", "", ""
-	job.MergeStatus, job.MergeCommit, job.MergeError = "", "", ""
 	return job, true, nil
+}
+
+func normalizeCanonicalForOverlap(path string) string {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+func containsCanonicalPath(root, target string) bool {
+	if root == target {
+		return true
+	}
+	if len(target) <= len(root) || !strings.HasPrefix(target, root) {
+		return false
+	}
+	if len(root) > 0 && root[len(root)-1] == filepath.Separator {
+		return true
+	}
+	return target[len(root)] == filepath.Separator
+}
+
+func isCanonicalWorkspaceOccupied(occupied []string, candidate string) bool {
+	for _, root := range occupied {
+		if containsCanonicalPath(root, candidate) || containsCanonicalPath(candidate, root) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetJobWorktree records the isolated Git worktree assigned to a job.
@@ -606,8 +711,8 @@ func (s *Store) RequestCancel(ctx context.Context, id string) (Job, error) {
 		return Job{}, err
 	}
 	defer transaction.Rollback()
-	job, err := scanJob(transaction.QueryRowContext(ctx,
-		"SELECT "+jobColumns+" FROM jobs WHERE id = ?", id))
+	job, err := scanPackedJobRow(transaction.QueryRowContext(ctx,
+		"SELECT "+jobFullPackExpr+" FROM jobs WHERE id = ?", id))
 	if isNotFound(err) {
 		return Job{}, fmt.Errorf("job %q not found", id)
 	}
@@ -680,8 +785,8 @@ func (s *Store) RetryJob(ctx context.Context, id string) (Job, int64, error) {
 	}
 	defer transaction.Rollback()
 
-	job, err := scanJob(transaction.QueryRowContext(ctx,
-		"SELECT "+jobColumns+" FROM jobs WHERE id = ?", id))
+	job, err := scanPackedJobRow(transaction.QueryRowContext(ctx,
+		"SELECT "+jobFullPackExpr+" FROM jobs WHERE id = ?", id))
 	if isNotFound(err) {
 		return Job{}, 0, fmt.Errorf("job %q not found", id)
 	}
@@ -819,8 +924,8 @@ func (s *Store) respondToJob(ctx context.Context, id, response, sessionID, input
 		return Job{}, 0, err
 	}
 	defer transaction.Rollback()
-	job, err := scanJob(transaction.QueryRowContext(ctx,
-		"SELECT "+jobColumns+" FROM jobs WHERE id = ?", id))
+	job, err := scanPackedJobRow(transaction.QueryRowContext(ctx,
+		"SELECT "+jobFullPackExpr+" FROM jobs WHERE id = ?", id))
 	if isNotFound(err) {
 		return Job{}, 0, fmt.Errorf("job %q not found", id)
 	}
@@ -1030,7 +1135,7 @@ func rejectArchivedJob(job Job) error {
 func appendEventTx(ctx context.Context, transaction *sql.Tx, jobID, eventType, data string) (int64, error) {
 	result, err := transaction.ExecContext(ctx, `
 INSERT INTO events(job_id, type, data, created_at) VALUES (?, ?, ?, ?)`,
-		jobID, eventType, data, nowText())
+		jobID, eventType, compressTextForSQL(data, minCompressTextBytes), nowText())
 	if err != nil {
 		return 0, err
 	}
@@ -1075,9 +1180,16 @@ func (s *Store) AppendEvent(ctx context.Context, jobID, eventType, data string) 
 		}
 		return sequence, transaction.Commit()
 	}
-	result, err := s.db.ExecContext(ctx, `
-INSERT INTO events(job_id, type, data, created_at) VALUES (?, ?, ?, ?)`,
-		jobID, eventType, data, nowText())
+	st, err := s.prepared(ctx, stmtAppendEvent)
+	if err != nil {
+		return 0, err
+	}
+	var result sql.Result
+	if len(data) < minCompressTextBytes {
+		result, err = st.ExecContext(context.Background(), jobID, eventType, data, nowText())
+	} else {
+		result, err = st.ExecContext(context.Background(), jobID, eventType, compressTextForSQL(data, minCompressTextBytes), nowText())
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1088,27 +1200,15 @@ func (s *Store) EventsAfter(ctx context.Context, jobID string, sequence int64, l
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT sequence, job_id, type, data, created_at FROM events
-WHERE job_id = ? AND sequence > ? ORDER BY sequence LIMIT ?`, jobID, sequence, limit)
+	st, err := s.prepared(ctx, stmtEventsAfter)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var events []Event
-	for rows.Next() {
-		var event Event
-		var created string
-		if err := rows.Scan(&event.Sequence, &event.JobID, &event.Type, &event.Data, &created); err != nil {
-			return nil, err
-		}
-		event.CreatedAt, err = parseTime(created)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), jobID, sequence, limit).Scan(&packed); err != nil {
+		return nil, err
 	}
-	return events, rows.Err()
+	return unpackEvents(packed, jobID, "", min(limit, 200))
 }
 
 func (s *Store) StatusTransitions(ctx context.Context, jobID string) ([]Event, error) {
@@ -1116,49 +1216,53 @@ func (s *Store) StatusTransitions(ctx context.Context, jobID string) ([]Event, e
 }
 
 func (s *Store) EventsOfType(ctx context.Context, jobID, eventType string) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT sequence, job_id, type, data, created_at FROM events
-WHERE job_id = ? AND type = ? ORDER BY sequence LIMIT ?`, jobID, eventType, maxEventsOfType)
+	id := stmtEventsOfTypeSparse
+	if eventType == "answer" || eventType == "reasoning" || eventType == "tool" {
+		id = stmtEventsOfTypeAll
+	}
+	st, err := s.prepared(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var events []Event
-	for rows.Next() {
-		var event Event
-		var created string
-		if err := rows.Scan(&event.Sequence, &event.JobID, &event.Type, &event.Data, &created); err != nil {
-			return nil, err
-		}
-		event.CreatedAt, err = parseTime(created)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), jobID, eventType, maxEventsOfType).Scan(&packed); err != nil {
+		return nil, err
 	}
-	return events, rows.Err()
+	return unpackEvents(packed, jobID, eventType, 16)
 }
 
 func (s *Store) LoadTranscriptText(ctx context.Context, jobID string) (string, error) {
-	var transcript string
-	err := s.db.QueryRowContext(ctx, "SELECT COALESCE(CAST(transcript AS TEXT), '') FROM jobs WHERE id = ?", jobID).Scan(&transcript)
+	st, err := s.prepared(ctx, stmtLoadTranscript)
+	if err != nil {
+		return "", err
+	}
+	var transcript compressedString
+	err = st.QueryRowContext(context.Background(), jobID).Scan(&transcript)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", fmt.Errorf("job %q not found", jobID)
 	}
-	return transcript, err
+	return string(transcript), err
 }
 
 func (s *Store) LoadTranscript(ctx context.Context, jobID string) ([]byte, error) {
-	var transcript []byte
-	err := s.db.QueryRowContext(ctx, "SELECT transcript FROM jobs WHERE id = ?", jobID).Scan(&transcript)
+	st, err := s.prepared(ctx, stmtLoadTranscript)
+	if err != nil {
+		return nil, err
+	}
+	var transcript compressedBytes
+	err = st.QueryRowContext(context.Background(), jobID).Scan(&transcript)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("job %q not found", jobID)
 	}
-	return transcript, err
+	return transcript.data, err
 }
 
 func (s *Store) SaveTranscript(ctx context.Context, jobID string, transcript []byte) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET transcript = ? WHERE id = ?", transcript, jobID)
+	st, err := s.prepared(ctx, stmtSaveTranscript)
+	if err != nil {
+		return err
+	}
+	_, err = st.ExecContext(context.Background(), compressBlob(transcript), jobID)
 	return err
 }
 
@@ -1166,12 +1270,16 @@ func (s *Store) SaveTranscript(ctx context.Context, jobID string, transcript []b
 // value means the full transcript should be used, including for jobs created
 // before agent context checkpoints were introduced.
 func (s *Store) LoadAgentContext(ctx context.Context, jobID string) ([]byte, error) {
-	var agentContext []byte
-	err := s.db.QueryRowContext(ctx, "SELECT agent_context FROM jobs WHERE id = ?", jobID).Scan(&agentContext)
+	st, err := s.prepared(ctx, stmtLoadAgentContext)
+	if err != nil {
+		return nil, err
+	}
+	var agentContext compressedBytes
+	err = st.QueryRowContext(context.Background(), jobID).Scan(&agentContext)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("job %q not found", jobID)
 	}
-	return agentContext, err
+	return agentContext.data, err
 }
 
 // SaveAgentCheckpoint updates the complete audit transcript and the model's
@@ -1181,21 +1289,25 @@ func (s *Store) SaveAgentCheckpoint(
 	jobID string,
 	transcript, agentContext []byte,
 ) error {
-	_, err := s.db.ExecContext(ctx, `
-UPDATE jobs SET transcript = ?, agent_context = ? WHERE id = ?`,
-		transcript, agentContext, jobID)
+	st, err := s.prepared(ctx, stmtSaveAgentCheckpoint)
+	if err != nil {
+		return err
+	}
+	_, err = st.ExecContext(context.Background(), compressBlob(transcript), compressBlob(agentContext), jobID)
 	return err
 }
 
 func (s *Store) LoadToolResult(ctx context.Context, jobID, toolCallID string) ([]byte, bool, error) {
-	var result string
-	err := s.db.QueryRowContext(ctx, `
-SELECT result FROM tool_executions WHERE job_id = ? AND tool_call_id = ?`,
-		jobID, toolCallID).Scan(&result)
+	st, err := s.prepared(ctx, stmtLoadToolResult)
+	if err != nil {
+		return nil, false, err
+	}
+	var result compressedBytes
+	err = st.QueryRowContext(context.Background(), jobID, toolCallID).Scan(&result)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
-	return []byte(result), err == nil, err
+	return result.data, err == nil, err
 }
 
 func (s *Store) SaveToolResult(
@@ -1203,45 +1315,29 @@ func (s *Store) SaveToolResult(
 	jobID, toolCallID, toolName, arguments string,
 	result []byte,
 ) error {
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO tool_executions(job_id, tool_call_id, tool_name, arguments, result, created_at)
-VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT(job_id, tool_call_id) DO NOTHING`,
-		jobID, toolCallID, toolName, arguments, string(result), nowText())
+	st, err := s.prepared(ctx, stmtSaveToolResult)
+	if err != nil {
+		return err
+	}
+	storedArgs := compressTextForSQL(arguments, minCompressTextBytes)
+	var storedResult any
+	if compressed := compressBlob(result); len(compressed) < len(result) {
+		storedResult = compressed
+	} else {
+		storedResult = string(result)
+	}
+	_, err = st.ExecContext(context.Background(), jobID, toolCallID, toolName, storedArgs, storedResult, nowText())
 	return err
 }
 
 func (s *Store) ListToolExecutions(ctx context.Context, jobID string) ([]ToolExecution, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT job_id, tool_call_id, tool_name, arguments, result, created_at
-FROM tool_executions
-WHERE job_id = ?
-ORDER BY created_at, rowid
-LIMIT ?`, jobID, maxToolExecutions)
+	st, err := s.prepared(ctx, stmtListToolExecutions)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var executions []ToolExecution
-	for rows.Next() {
-		var execution ToolExecution
-		var created string
-		if err := rows.Scan(
-			&execution.JobID,
-			&execution.ToolCallID,
-			&execution.ToolName,
-			&execution.Arguments,
-			&execution.Result,
-			&created,
-		); err != nil {
-			return nil, err
-		}
-		execution.CreatedAt, err = parseTime(created)
-		if err != nil {
-			return nil, err
-		}
-		executions = append(executions, execution)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), jobID, maxToolExecutions).Scan(&packed); err != nil {
+		return nil, err
 	}
-	return executions, rows.Err()
+	return unpackToolExecutions(packed, jobID)
 }

@@ -52,9 +52,11 @@ func precreateDatabaseFile(path string) error {
 			return fmt.Errorf("database file %q is not owned by current user", path)
 		}
 	}
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("secure database file: %w", err)
+	if info.Mode().Perm() != 0o600 {
+		if err := file.Chmod(0o600); err != nil {
+			_ = file.Close()
+			return fmt.Errorf("secure database file: %w", err)
+		}
 	}
 	return file.Close()
 }

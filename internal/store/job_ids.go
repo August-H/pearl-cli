@@ -228,6 +228,14 @@ func ValidateJobName(name string) error {
 }
 
 func (s *Store) migrateStoredJobNames(ctx context.Context) error {
+	var hasNamed int
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM jobs WHERE name <> '' LIMIT 1)").Scan(&hasNamed); err != nil {
+		return fmt.Errorf("check stored job names: %w", err)
+	}
+	if hasNamed == 0 {
+		return nil
+	}
+
 	transaction, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin stored job name migration: %w", err)
@@ -235,7 +243,7 @@ func (s *Store) migrateStoredJobNames(ctx context.Context) error {
 	defer transaction.Rollback()
 
 	rows, err := transaction.QueryContext(ctx, `
-SELECT id, name FROM jobs WHERE TRIM(name) != '' ORDER BY created_at`)
+SELECT id, name FROM jobs WHERE name <> '' ORDER BY created_at`)
 	if err != nil {
 		return fmt.Errorf("list stored job names: %w", err)
 	}
@@ -250,13 +258,18 @@ SELECT id, name FROM jobs WHERE TRIM(name) != '' ORDER BY created_at`)
 		if err := rows.Scan(&job.id, &job.name); err != nil {
 			return fmt.Errorf("scan stored job name: %w", err)
 		}
-		jobs = append(jobs, job)
+		if strings.TrimSpace(job.name) != "" {
+			jobs = append(jobs, job)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read stored job names: %w", err)
 	}
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("close stored job names: %w", err)
+	}
+	if len(jobs) == 0 {
+		return nil
 	}
 
 	for _, job := range jobs {
@@ -304,13 +317,21 @@ SELECT id, name FROM jobs WHERE TRIM(name) != '' ORDER BY created_at`)
 }
 
 func (s *Store) migrateLegacyJobIDs(ctx context.Context) error {
+	var hasLegacy int
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM jobs WHERE id GLOB 'job_*' LIMIT 1)").Scan(&hasLegacy); err != nil {
+		return fmt.Errorf("check legacy job IDs: %w", err)
+	}
+	if hasLegacy == 0 {
+		return nil
+	}
+
 	transaction, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin legacy job ID migration: %w", err)
 	}
 	defer transaction.Rollback()
 
-	rows, err := transaction.QueryContext(ctx, "SELECT id FROM jobs ORDER BY created_at")
+	rows, err := transaction.QueryContext(ctx, "SELECT id FROM jobs WHERE id GLOB 'job_*' ORDER BY created_at")
 	if err != nil {
 		return fmt.Errorf("list job IDs for migration: %w", err)
 	}
@@ -330,6 +351,9 @@ func (s *Store) migrateLegacyJobIDs(ctx context.Context) error {
 	}
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("close job ID migration rows: %w", err)
+	}
+	if len(legacyIDs) == 0 {
+		return nil
 	}
 
 	for _, legacyID := range legacyIDs {
@@ -374,6 +398,9 @@ FROM jobs WHERE id = ?`, newID, oldID); err != nil {
 	}
 	if _, err := transaction.ExecContext(ctx, "UPDATE job_change_runs SET job_id = ? WHERE job_id = ?", newID, oldID); err != nil {
 		return fmt.Errorf("move change reports for job %q: %w", oldID, err)
+	}
+	if _, err := transaction.ExecContext(ctx, "UPDATE job_payloads SET job_id = ? WHERE job_id = ?", newID, oldID); err != nil {
+		return fmt.Errorf("move payloads for job %q: %w", oldID, err)
 	}
 	if _, err := transaction.ExecContext(ctx, "DELETE FROM jobs WHERE id = ?", oldID); err != nil {
 		return fmt.Errorf("remove job %q: %w", oldID, err)

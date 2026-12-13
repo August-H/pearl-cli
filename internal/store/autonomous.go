@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/August-H/pearl-cli/internal/resource"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/August-H/pearl-cli/internal/resource"
 )
 
 // ErrAutonomousSessionCancelled is returned when attempting to transition an
@@ -19,9 +19,9 @@ var ErrAutonomousSessionCancelled = errors.New("autonomous session is already ca
 
 const maxAutonomousStatusEvents = 500
 
-const autonomousSessionColumns = `id, goal, workspace_root, status, summary, error,
-orchestrator_provider, orchestrator_model, orchestrator_name, allowed_models, all_models,
-max_subagents, max_jobs, max_tokens, max_cost_usd, worktrees_enabled, plan, created_at, updated_at, finished_at`
+const autonomousSessionColumns = `id, goal, workspace_root, status, NULLIF(summary, ''), NULLIF(error, ''),
+NULLIF(orchestrator_provider, ''), NULLIF(orchestrator_model, ''), NULLIF(orchestrator_name, ''), NULLIF(allowed_models, ''), all_models,
+max_subagents, max_jobs, max_tokens, max_cost_usd, worktrees_enabled, NULLIF(plan, ''), created_at, updated_at, finished_at`
 
 func (s *Store) CreateAutonomousSession(
 	ctx context.Context,
@@ -35,7 +35,7 @@ func (s *Store) CreateAutonomousSession(
 	if workspaceRoot == "" {
 		return AutonomousSession{}, errors.New("workspace root cannot be empty")
 	}
-	limits, err := readResourceLimits(ctx, s.db)
+	limits, err := s.readResourceLimitsFast(ctx)
 	if err != nil {
 		return AutonomousSession{}, err
 	}
@@ -75,6 +75,7 @@ func (s *Store) CreateAutonomousSession(
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	nowStr := now.Format(time.RFC3339Nano)
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO autonomous_sessions (
     id, goal, workspace_root, status, orchestrator_provider, orchestrator_model,
@@ -83,7 +84,7 @@ INSERT INTO autonomous_sessions (
 		session.ID, session.Goal, session.WorkspaceRoot, session.Status,
 		session.Orchestrator.Provider, session.Orchestrator.ID, session.Orchestrator.Name,
 		string(allowed), session.AllModels, session.MaxSubagents, session.MaxJobs, session.MaxTokens, session.MaxCostUSD,
-		now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
+		nowStr, nowStr,
 	)
 	return session, err
 }
@@ -113,19 +114,29 @@ func (s *Store) GetAutonomousSession(
 	ctx context.Context,
 	id string,
 ) (AutonomousSession, error) {
-	session, err := scanAutonomousSession(s.db.QueryRowContext(ctx,
-		"SELECT "+autonomousSessionColumns+" FROM autonomous_sessions WHERE id = ?", id))
+	st, err := s.prepared(ctx, stmtGetAutonomousSession)
+	if err != nil {
+		return AutonomousSession{}, err
+	}
+	var packed string
+	err = st.QueryRowContext(context.Background(), id).Scan(&packed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AutonomousSession{}, fmt.Errorf("autonomous session %q not found", id)
 	}
-	return session, err
+	if err != nil {
+		return AutonomousSession{}, err
+	}
+	return unpackAutonomousSession(packed)
 }
 
 func (s *Store) LatestAutonomousSession(
 	ctx context.Context,
 ) (AutonomousSession, error) {
-	session, err := scanAutonomousSession(s.db.QueryRowContext(ctx,
-		"SELECT "+autonomousSessionColumns+" FROM autonomous_sessions ORDER BY created_at DESC LIMIT 1"))
+	st, err := s.prepared(ctx, stmtLatestAutonomousSession)
+	if err != nil {
+		return AutonomousSession{}, err
+	}
+	session, err := scanAutonomousSessionRow(st.QueryRowContext(context.Background()))
 	if errors.Is(err, sql.ErrNoRows) {
 		return AutonomousSession{}, errors.New("no autonomous sessions found")
 	}
@@ -135,21 +146,26 @@ func (s *Store) LatestAutonomousSession(
 func (s *Store) ListOpenAutonomousSessions(
 	ctx context.Context,
 ) ([]AutonomousSession, error) {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT "+autonomousSessionColumns+` FROM autonomous_sessions
-WHERE status IN (?, ?, ?)
-ORDER BY created_at`, AutonomousRunning, AutonomousReviewing, AutonomousWaitingInput)
+	st, err := s.prepared(ctx, stmtListOpenAutonomousSessions)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := st.QueryContext(context.Background())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var sessions []AutonomousSession
+	sessions := make([]AutonomousSession, 0, 8)
+	var scratch autonomousSessionScratch
 	for rows.Next() {
-		session, err := scanAutonomousSession(rows)
-		if err != nil {
+		sessions = append(sessions, AutonomousSession{})
+		sess := &sessions[len(sessions)-1]
+		if err := rows.Scan(scratch.bind(sess)...); err != nil {
 			return nil, err
 		}
-		sessions = append(sessions, session)
+		if err := scratch.finalize(sess); err != nil {
+			return nil, err
+		}
 	}
 	return sessions, rows.Err()
 }
@@ -178,7 +194,7 @@ func (s *Store) AutonomousDetails(
 	if err != nil {
 		return AutonomousDetails{}, err
 	}
-	usage, err := readUsage(ctx, s.db, id)
+	usage, err := s.readUsageFast(ctx, id)
 	if err != nil {
 		return AutonomousDetails{}, err
 	}
@@ -246,65 +262,29 @@ const (
 )
 
 func (s *Store) ListAutonomousTurns(ctx context.Context, sessionID string) ([]AutonomousTurn, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT turn, trigger_text, substr(reasoning, -?), decision_bytes, outcome, updated_at, started_at, finished_at
-FROM autonomous_turns WHERE session_id = ? ORDER BY turn DESC LIMIT ?`,
-		autonomousReasoningShown, sessionID, autonomousTurnsShown)
+	st, err := s.prepared(ctx, stmtListAutonomousTurns)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var turns []AutonomousTurn
-	for rows.Next() {
-		var turn AutonomousTurn
-		var started string
-		var updated, finished sql.NullString
-		if err := rows.Scan(&turn.Turn, &turn.Trigger, &turn.Reasoning, &turn.DecisionBytes, &turn.Outcome, &updated, &started, &finished); err != nil {
-			return nil, err
-		}
-		if turn.UpdatedAt, err = parseOptionalTime(updated); err != nil {
-			return nil, err
-		}
-		if turn.StartedAt, err = parseTime(started); err != nil {
-			return nil, err
-		}
-		if turn.FinishedAt, err = parseOptionalTime(finished); err != nil {
-			return nil, err
-		}
-		turns = append(turns, turn)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), autonomousReasoningShown, sessionID, autonomousTurnsShown).Scan(&packed); err != nil {
+		return nil, err
 	}
-	slices.Reverse(turns)
-	return turns, rows.Err()
+	return unpackAutonomousTurns(packed)
 }
 
 // autonomousJobActivity finds each job's latest step. Some harnesses stream their
 // words a few at a time, and those fragments say nothing on their own.
 func (s *Store) autonomousJobActivity(ctx context.Context, sessionID string) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT latest.job_id, events.type, substr(events.data, 1, 400) FROM (
-    SELECT events.job_id, MAX(events.sequence) AS sequence FROM events
-    JOIN autonomous_jobs ON autonomous_jobs.job_id = events.job_id
-    WHERE autonomous_jobs.session_id = ?
-      AND (events.type IN ('tool', 'merge', 'worktree') OR (events.type IN ('reasoning', 'answer') AND length(events.data) >= 24))
-    GROUP BY events.job_id
-) AS latest
-JOIN events ON events.sequence = latest.sequence`, sessionID)
+	st, err := s.prepared(ctx, stmtAutonomousJobActivity)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	activity := map[string]string{}
-	for rows.Next() {
-		var job, kind, data string
-		if err := rows.Scan(&job, &kind, &data); err != nil {
-			return nil, err
-		}
-		if kind == "reasoning" {
-			data = "thinking: " + data
-		}
-		activity[job] = data
+	var packed string
+	if err := st.QueryRowContext(context.Background(), sessionID).Scan(&packed); err != nil {
+		return nil, err
 	}
-	return activity, rows.Err()
+	return unpackAutonomousActivity(packed)
 }
 
 func (s *Store) CreateAutonomousJob(
@@ -347,6 +327,7 @@ SELECT workspace_root, status, worktrees_enabled FROM autonomous_sessions WHERE 
 		return Job{}, fmt.Errorf("session reached its limit of %d jobs", limit)
 	}
 	created := time.Now().UTC()
+	createdStr := created.Format(time.RFC3339Nano)
 	job := Job{
 		Prompt: prompt, WorkspaceRoot: workspaceRoot,
 		Status: JobQueued, CreatedAt: created,
@@ -360,7 +341,7 @@ SELECT workspace_root, status, worktrees_enabled FROM autonomous_sessions WHERE 
 	if _, err := transaction.ExecContext(ctx, `
 INSERT INTO jobs(id, prompt, workspace_root, status, created_at, assigned_provider, assigned_model, use_worktree)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.Prompt, job.WorkspaceRoot, job.Status,
-		created.Format(time.RFC3339Nano), provider, model, worktreesEnabled); err != nil {
+		createdStr, provider, model, worktreesEnabled); err != nil {
 		return Job{}, err
 	}
 	if _, err := appendEventTx(ctx, transaction, job.ID, "status", job.Status); err != nil {
@@ -368,13 +349,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.Prompt, job.WorkspaceRoot, job.Sta
 	}
 	if _, err := transaction.ExecContext(ctx, `
 INSERT INTO autonomous_jobs(session_id, job_id, created_at)
-VALUES (?, ?, ?)`, sessionID, job.ID, created.Format(time.RFC3339Nano)); err != nil {
+VALUES (?, ?, ?)`, sessionID, job.ID, createdStr); err != nil {
 		return Job{}, err
 	}
 	if _, err := transaction.ExecContext(ctx, `
 UPDATE autonomous_sessions
 SET status = ?, error = '', updated_at = ?, finished_at = NULL
-WHERE id = ?`, AutonomousRunning, created.Format(time.RFC3339Nano), sessionID); err != nil {
+WHERE id = ?`, AutonomousRunning, createdStr, sessionID); err != nil {
 		return Job{}, err
 	}
 	return job, transaction.Commit()
@@ -384,49 +365,30 @@ func (s *Store) ListAutonomousJobs(
 	ctx context.Context,
 	sessionID string,
 ) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT `+jobColumns+` FROM jobs
-WHERE id IN (
-    SELECT job_id FROM autonomous_jobs WHERE session_id = ?
-)
-ORDER BY created_at`, sessionID)
+	st, err := s.prepared(ctx, stmtListAutonomousJobs)
 	if err != nil {
 		return nil, err
 	}
-	return scanJobs(rows)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), sessionID).Scan(&packed); err != nil {
+		return nil, err
+	}
+	return unpackJobs(packed, 32, false)
 }
 
 func (s *Store) AutonomousStatusEvents(
 	ctx context.Context,
 	sessionID string,
 ) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT events.sequence, events.job_id, events.type, events.data, events.created_at
-FROM events
-JOIN autonomous_jobs ON autonomous_jobs.job_id = events.job_id
-WHERE autonomous_jobs.session_id = ? AND events.type = 'status'
-ORDER BY events.sequence
-LIMIT ?`, sessionID, maxAutonomousStatusEvents)
+	st, err := s.prepared(ctx, stmtAutonomousStatusEvents)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var events []Event
-	for rows.Next() {
-		var event Event
-		var created string
-		if err := rows.Scan(
-			&event.Sequence, &event.JobID, &event.Type, &event.Data, &created,
-		); err != nil {
-			return nil, err
-		}
-		event.CreatedAt, err = parseTime(created)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
+	var packed string
+	if err := st.QueryRowContext(context.Background(), sessionID, maxAutonomousStatusEvents).Scan(&packed); err != nil {
+		return nil, err
 	}
-	return events, rows.Err()
+	return unpackEvents(packed, "", "status", 32)
 }
 
 func (s *Store) UpdateAutonomousSession(
@@ -437,15 +399,16 @@ func (s *Store) UpdateAutonomousSession(
 		return fmt.Errorf("invalid autonomous status %q", status)
 	}
 	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
 	var finished any
 	if autonomousStatusTerminal(status) {
-		finished = now.Format(time.RFC3339Nano)
+		finished = nowStr
 	}
 	result, err := s.db.ExecContext(ctx, `
 UPDATE autonomous_sessions
 SET status = ?, summary = ?, error = ?, updated_at = ?, finished_at = ?
 WHERE id = ? AND status <> ?`, status, strings.TrimSpace(summary), strings.TrimSpace(errorText),
-		now.Format(time.RFC3339Nano), finished, id, AutonomousCancelled)
+		nowStr, finished, id, AutonomousCancelled)
 	if err != nil {
 		return err
 	}
@@ -470,40 +433,69 @@ WHERE id = ? AND status <> ?`, status, strings.TrimSpace(summary), strings.TrimS
 	return nil
 }
 
-func scanAutonomousSession(
-	scanner interface{ Scan(...any) error },
-) (AutonomousSession, error) {
-	var session AutonomousSession
-	var created, updated, allowed string
-	var finished sql.NullString
-	var worktreesEnabled int
-	err := scanner.Scan(
-		&session.ID, &session.Goal, &session.WorkspaceRoot, &session.Status,
-		&session.Summary, &session.Error,
-		&session.Orchestrator.Provider, &session.Orchestrator.ID, &session.Orchestrator.Name,
-		&allowed, &session.AllModels, &session.MaxSubagents, &session.MaxJobs, &session.MaxTokens, &session.MaxCostUSD,
-		&worktreesEnabled, &session.Plan,
-		&created, &updated, &finished,
-	)
-	if err != nil {
-		return AutonomousSession{}, err
-	}
-	session.WorktreesEnabled = worktreesEnabled != 0
-	if allowed != "" {
-		if err := json.Unmarshal([]byte(allowed), &session.AllowedModels); err != nil {
-			return AutonomousSession{}, fmt.Errorf("read allowed models: %w", err)
+type autonomousSessionScratch struct {
+	created          string
+	updated          string
+	allowed          optString
+	finished         sql.NullString
+	worktreesEnabled int
+	dest             [20]any
+}
+
+func (s *autonomousSessionScratch) bind(session *AutonomousSession) []any {
+	s.dest[0] = &session.ID
+	s.dest[1] = &session.Goal
+	s.dest[2] = &session.WorkspaceRoot
+	s.dest[3] = &session.Status
+	s.dest[4] = (*optString)(&session.Summary)
+	s.dest[5] = (*optString)(&session.Error)
+	s.dest[6] = (*optString)(&session.Orchestrator.Provider)
+	s.dest[7] = (*optString)(&session.Orchestrator.ID)
+	s.dest[8] = (*optString)(&session.Orchestrator.Name)
+	s.dest[9] = &s.allowed
+	s.dest[10] = &session.AllModels
+	s.dest[11] = &session.MaxSubagents
+	s.dest[12] = &session.MaxJobs
+	s.dest[13] = &session.MaxTokens
+	s.dest[14] = &session.MaxCostUSD
+	s.dest[15] = &s.worktreesEnabled
+	s.dest[16] = (*optString)(&session.Plan)
+	s.dest[17] = &s.created
+	s.dest[18] = &s.updated
+	s.dest[19] = &s.finished
+	return s.dest[:]
+}
+
+func (s *autonomousSessionScratch) finalize(session *AutonomousSession) error {
+	session.WorktreesEnabled = s.worktreesEnabled != 0
+	if s.allowed != "" {
+		if err := json.Unmarshal([]byte(s.allowed), &session.AllowedModels); err != nil {
+			return fmt.Errorf("read allowed models: %w", err)
 		}
 	}
-	session.CreatedAt, err = parseTime(created)
+	var err error
+	session.CreatedAt, err = parseTimeFast(s.created)
 	if err != nil {
+		return err
+	}
+	session.UpdatedAt, err = parseTimeFast(s.updated)
+	if err != nil {
+		return err
+	}
+	session.FinishedAt, err = parseOptionalTime(s.finished)
+	return err
+}
+
+func scanAutonomousSessionRow(row *sql.Row) (AutonomousSession, error) {
+	var session AutonomousSession
+	var scratch autonomousSessionScratch
+	if err := row.Scan(scratch.bind(&session)...); err != nil {
 		return AutonomousSession{}, err
 	}
-	session.UpdatedAt, err = parseTime(updated)
-	if err != nil {
+	if err := scratch.finalize(&session); err != nil {
 		return AutonomousSession{}, err
 	}
-	session.FinishedAt, err = parseOptionalTime(finished)
-	return session, err
+	return session, nil
 }
 
 func validAutonomousStatus(status string) bool {
