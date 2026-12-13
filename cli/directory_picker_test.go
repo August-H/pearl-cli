@@ -12,19 +12,26 @@ import (
 	"github.com/August-H/pearl-cli/internal/store"
 )
 
+func mapGetenv(values map[string]string) func(string) string {
+	return func(key string) string {
+		return values[key]
+	}
+}
+
 func TestChooseJobDirectoryUsesNativeMacPicker(t *testing.T) {
 	initial := t.TempDir()
 	selected := t.TempDir()
 	called := false
-	got, err := chooseJobDirectoryForOS(
+	got, err := chooseJobDirectoryForOSEnv(
 		"darwin",
 		initial,
-		func(name string, args ...string) ([]byte, error) {
+		mapGetenv(nil),
+		func(name string, args ...string) (directoryPickerResult, error) {
 			called = true
 			if name != "osascript" || len(args) < 3 || args[len(args)-1] != initial {
 				t.Fatalf("picker command = %q %#v", name, args)
 			}
-			return []byte(selected + "\n"), nil
+			return directoryPickerResult{stdout: []byte(selected + "\n")}, nil
 		},
 	)
 	if err != nil || !called || got != selected {
@@ -35,17 +42,18 @@ func TestChooseJobDirectoryUsesNativeMacPicker(t *testing.T) {
 func TestChooseJobDirectoryFallsBackToKDialog(t *testing.T) {
 	initial := t.TempDir()
 	selected := t.TempDir()
-	got, err := chooseJobDirectoryForOS(
+	got, err := chooseJobDirectoryForOSEnv(
 		"linux",
 		initial,
-		func(name string, _ ...string) ([]byte, error) {
+		mapGetenv(map[string]string{"DISPLAY": ":0"}),
+		func(name string, _ ...string) (directoryPickerResult, error) {
 			if name == "zenity" {
-				return nil, exec.ErrNotFound
+				return directoryPickerResult{}, exec.ErrNotFound
 			}
 			if name != "kdialog" {
 				t.Fatalf("unexpected picker %q", name)
 			}
-			return []byte(selected), nil
+			return directoryPickerResult{stdout: []byte(selected)}, nil
 		},
 	)
 	if err != nil || got != selected {
@@ -56,10 +64,11 @@ func TestChooseJobDirectoryFallsBackToKDialog(t *testing.T) {
 func TestChooseJobDirectoryUsesWindowsFolderBrowser(t *testing.T) {
 	initial := t.TempDir()
 	selected := t.TempDir()
-	got, err := chooseJobDirectoryForOS(
+	got, err := chooseJobDirectoryForOSEnv(
 		"windows",
 		initial,
-		func(name string, args ...string) ([]byte, error) {
+		mapGetenv(nil),
+		func(name string, args ...string) (directoryPickerResult, error) {
 			if name != "powershell.exe" {
 				t.Fatalf("picker executable = %q", name)
 			}
@@ -68,7 +77,7 @@ func TestChooseJobDirectoryUsesWindowsFolderBrowser(t *testing.T) {
 				!strings.Contains(arguments, "\x00-STA\x00") || args[len(args)-1] != initial {
 				t.Fatalf("PowerShell arguments = %#v", args)
 			}
-			return []byte(selected), nil
+			return directoryPickerResult{stdout: []byte(selected)}, nil
 		},
 	)
 	if err != nil || got != selected {
@@ -79,17 +88,18 @@ func TestChooseJobDirectoryUsesWindowsFolderBrowser(t *testing.T) {
 func TestChooseJobDirectoryFallsBackToPowerShellSeven(t *testing.T) {
 	initial := t.TempDir()
 	selected := t.TempDir()
-	got, err := chooseJobDirectoryForOS(
+	got, err := chooseJobDirectoryForOSEnv(
 		"windows",
 		initial,
-		func(name string, _ ...string) ([]byte, error) {
+		mapGetenv(nil),
+		func(name string, _ ...string) (directoryPickerResult, error) {
 			if name == "powershell.exe" {
-				return nil, exec.ErrNotFound
+				return directoryPickerResult{}, exec.ErrNotFound
 			}
 			if name != "pwsh.exe" {
 				t.Fatalf("unexpected picker %q", name)
 			}
-			return []byte(selected), nil
+			return directoryPickerResult{stdout: []byte(selected)}, nil
 		},
 	)
 	if err != nil || got != selected {
@@ -99,11 +109,15 @@ func TestChooseJobDirectoryFallsBackToPowerShellSeven(t *testing.T) {
 
 func TestChooseJobDirectoryHandlesCancellationAndRejectsFiles(t *testing.T) {
 	initial := t.TempDir()
-	_, err := chooseJobDirectoryForOS(
+	_, err := chooseJobDirectoryForOSEnv(
 		"darwin",
 		initial,
-		func(string, ...string) ([]byte, error) {
-			return []byte("execution error: User canceled. (-128)"), errors.New("exit status 1")
+		mapGetenv(nil),
+		func(string, ...string) (directoryPickerResult, error) {
+			return directoryPickerResult{
+				stderr:   []byte("execution error: User canceled. (-128)"),
+				exitCode: 1,
+			}, errors.New("exit status 1")
 		},
 	)
 	if !errors.Is(err, errDirectoryPickerCancelled) {
@@ -116,6 +130,181 @@ func TestChooseJobDirectoryHandlesCancellationAndRejectsFiles(t *testing.T) {
 	}
 	if _, err := validateJobDirectory(file); err == nil {
 		t.Fatal("file was accepted as a job directory")
+	}
+}
+
+func TestChooseJobDirectoryIgnoresNoisyStderrOnSelectionAndCancel(t *testing.T) {
+	initial := t.TempDir()
+	selected := t.TempDir()
+
+	// Linux zenity prints GTK warnings to stderr even when selection succeeds.
+	got, err := chooseJobDirectoryForOSEnv(
+		"linux",
+		initial,
+		mapGetenv(map[string]string{"WAYLAND_DISPLAY": "wayland-0"}),
+		func(string, ...string) (directoryPickerResult, error) {
+			return directoryPickerResult{
+				stdout: []byte(selected + "\n"),
+				stderr: []byte("Gtk-Message: 12:00:00.000: GtkDialog mapped without a transient parent.\n"),
+			}, nil
+		},
+	)
+	if err != nil || got != selected {
+		t.Fatalf("noisy GTK stderr broke valid selection: got=%q err=%v", got, err)
+	}
+
+	// Linux zenity/kdialog exit 1 with empty stdout + GTK stderr warnings is cancellation.
+	_, err = chooseJobDirectoryForOSEnv(
+		"linux",
+		initial,
+		mapGetenv(map[string]string{"DISPLAY": ":0"}),
+		func(string, ...string) (directoryPickerResult, error) {
+			return directoryPickerResult{
+				stderr:   []byte("Gtk-Message: GtkDialog mapped without a transient parent.\n"),
+				exitCode: 1,
+			}, errors.New("exit status 1")
+		},
+	)
+	if !errors.Is(err, errDirectoryPickerCancelled) {
+		t.Fatalf("Linux cancel with GTK stderr = %v, want cancelled", err)
+	}
+
+	// Windows PowerShell exit 2 with empty stdout + noisy stderr is cancellation.
+	_, err = chooseJobDirectoryForOSEnv(
+		"windows",
+		initial,
+		mapGetenv(nil),
+		func(string, ...string) (directoryPickerResult, error) {
+			return directoryPickerResult{
+				stderr:   []byte("WARNING: profile warning\n"),
+				exitCode: 2,
+			}, errors.New("exit status 2")
+		},
+	)
+	if !errors.Is(err, errDirectoryPickerCancelled) {
+		t.Fatalf("Windows cancel with stderr = %v, want cancelled", err)
+	}
+
+	// Non-cancel Linux error with stderr is surfaced, not swallowed as cancelled.
+	_, err = chooseJobDirectoryForOSEnv(
+		"linux",
+		initial,
+		mapGetenv(map[string]string{"DISPLAY": ":0"}),
+		func(string, ...string) (directoryPickerResult, error) {
+			return directoryPickerResult{
+				stderr:   []byte("zenity: unexpected failure"),
+				exitCode: 5,
+			}, errors.New("exit status 5")
+		},
+	)
+	if err == nil || errors.Is(err, errDirectoryPickerCancelled) || !strings.Contains(err.Error(), "unexpected failure") {
+		t.Fatalf("unexpected Linux error = %v", err)
+	}
+}
+
+func TestChooseJobDirectoryFailsFastInHeadlessAndSSHEnvironments(t *testing.T) {
+	initial := t.TempDir()
+
+	// Headless Linux without DISPLAY or WAYLAND_DISPLAY must not invoke picker.
+	called := false
+	_, err := chooseJobDirectoryForOSEnv(
+		"linux",
+		initial,
+		mapGetenv(nil),
+		func(string, ...string) (directoryPickerResult, error) {
+			called = true
+			return directoryPickerResult{}, nil
+		},
+	)
+	if called || err == nil || !strings.Contains(err.Error(), "--workspace") {
+		t.Fatalf("headless Linux: called=%v err=%v", called, err)
+	}
+
+	// macOS over SSH (SSH_CONNECTION or SSH_TTY) must not invoke osascript.
+	for _, envKey := range []string{"SSH_CONNECTION", "SSH_TTY"} {
+		called = false
+		_, err = chooseJobDirectoryForOSEnv(
+			"darwin",
+			initial,
+			mapGetenv(map[string]string{envKey: "1"}),
+			func(string, ...string) (directoryPickerResult, error) {
+				called = true
+				return directoryPickerResult{}, nil
+			},
+		)
+		if called || err == nil || !strings.Contains(err.Error(), "--workspace") {
+			t.Fatalf("macOS %s: called=%v err=%v", envKey, called, err)
+		}
+	}
+
+	// macOS osascript -1713 "No user interaction allowed" gives actionable --workspace hint.
+	_, err = chooseJobDirectoryForOSEnv(
+		"darwin",
+		initial,
+		mapGetenv(nil),
+		func(string, ...string) (directoryPickerResult, error) {
+			return directoryPickerResult{
+				stderr:   []byte("execution error: No user interaction allowed. (-1713)"),
+				exitCode: 1,
+			}, errors.New("exit status 1")
+		},
+	)
+	if err == nil || errors.Is(err, errDirectoryPickerCancelled) || !strings.Contains(err.Error(), "--workspace") {
+		t.Fatalf("macOS -1713 error = %v", err)
+	}
+
+	// Linux display open failure on stderr gives actionable --workspace hint.
+	_, err = chooseJobDirectoryForOSEnv(
+		"linux",
+		initial,
+		mapGetenv(map[string]string{"DISPLAY": ":99"}),
+		func(string, ...string) (directoryPickerResult, error) {
+			return directoryPickerResult{
+				stderr:   []byte("Gtk-WARNING **: cannot open display: :99"),
+				exitCode: 1,
+			}, errors.New("exit status 1")
+		},
+	)
+	if err == nil || errors.Is(err, errDirectoryPickerCancelled) || !strings.Contains(err.Error(), "--workspace") {
+		t.Fatalf("Linux cannot open display error = %v", err)
+	}
+}
+
+func TestValidateJobDirectoryExpandsTilde(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	repo := filepath.Join(home, "projects", "demo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gotHome, err := validateJobDirectory("~")
+	if err != nil || gotHome != filepath.Clean(home) {
+		t.Fatalf("validateJobDirectory(~) = %q, %v; want %q", gotHome, err, home)
+	}
+
+	gotRepo, err := validateJobDirectory("~/projects/demo")
+	if err != nil || gotRepo != filepath.Clean(repo) {
+		t.Fatalf("validateJobDirectory(~/projects/demo) = %q, %v; want %q", gotRepo, err, repo)
+	}
+
+	if _, err := validateJobDirectory("~/does-not-exist"); err == nil {
+		t.Fatal("missing tilde path was accepted")
+	}
+
+	file := filepath.Join(home, "plain.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateJobDirectory("~/plain.txt"); err == nil {
+		t.Fatal("tilde file path was accepted as directory")
+	}
+
+	// ~otheruser must not be rewritten to the current user's home.
+	if _, err := validateJobDirectory("~otheruser/projects/demo"); err == nil {
+		t.Fatal("~otheruser path was unexpectedly accepted")
 	}
 }
 
