@@ -5,8 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/August-H/pearl-cli/internal/resource"
 	"time"
+
+	"github.com/August-H/pearl-cli/internal/resource"
 )
 
 // ResourceLimits applies to all jobs and orchestrator turns in this database.
@@ -53,9 +54,35 @@ func readResourceLimits(ctx context.Context, q rowQuerier) (ResourceLimits, erro
 	return l, err
 }
 
+func (s *Store) readResourceLimitsFast(ctx context.Context) (ResourceLimits, error) {
+	st, err := s.prepared(ctx, stmtReadResourceLimits)
+	if err != nil {
+		return ResourceLimits{}, err
+	}
+	var l ResourceLimits
+	err = st.QueryRowContext(context.Background()).Scan(&l.MaxConcurrency, &l.MaxSessionJobs, &l.MaxTokens, &l.MaxCostUSD, &l.SessionMaxTokens, &l.SessionMaxCostUSD)
+	return l, err
+}
+
 func readUsage(ctx context.Context, q rowQuerier, sessionID string) (resource.Usage, error) {
 	var u resource.Usage
-	err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(cost_usd),0) FROM resource_usage WHERE (? = '' OR session_id = ?)`, sessionID, sessionID).Scan(&u.Tokens, &u.CostUSD)
+	err := q.QueryRowContext(ctx, `SELECT tokens, cost_usd FROM resource_usage_totals WHERE scope = ?`, sessionID).Scan(&u.Tokens, &u.CostUSD)
+	if errors.Is(err, sql.ErrNoRows) {
+		return resource.Usage{}, nil
+	}
+	return u, err
+}
+
+func (s *Store) readUsageFast(ctx context.Context, sessionID string) (resource.Usage, error) {
+	st, err := s.prepared(ctx, stmtReadUsageByScope)
+	if err != nil {
+		return resource.Usage{}, err
+	}
+	var u resource.Usage
+	err = st.QueryRowContext(context.Background(), sessionID).Scan(&u.Tokens, &u.CostUSD)
+	if errors.Is(err, sql.ErrNoRows) {
+		return resource.Usage{}, nil
+	}
 	return u, err
 }
 
@@ -74,12 +101,14 @@ func checkResourceBudget(ctx context.Context, q rowQuerier, sessionID string) er
 	if err != nil {
 		return err
 	}
-	usage, err := readUsage(ctx, q, "")
-	if err != nil {
-		return err
-	}
-	if err := budgetError(usage, limits.MaxTokens, limits.MaxCostUSD, "daemon"); err != nil {
-		return err
+	if limits.MaxTokens > 0 || limits.MaxCostUSD > 0 {
+		usage, err := readUsage(ctx, q, "")
+		if err != nil {
+			return err
+		}
+		if err := budgetError(usage, limits.MaxTokens, limits.MaxCostUSD, "daemon"); err != nil {
+			return err
+		}
 	}
 	if sessionID == "" {
 		return nil
@@ -89,7 +118,10 @@ func checkResourceBudget(ctx context.Context, q rowQuerier, sessionID string) er
 	if err := q.QueryRowContext(ctx, `SELECT max_tokens, max_cost_usd FROM autonomous_sessions WHERE id=?`, sessionID).Scan(&tokens, &cost); err != nil {
 		return err
 	}
-	usage, err = readUsage(ctx, q, sessionID)
+	if tokens <= 0 && cost <= 0 {
+		return nil
+	}
+	usage, err := readUsage(ctx, q, sessionID)
 	if err != nil {
 		return err
 	}
@@ -138,16 +170,24 @@ type ResourceStatus struct {
 }
 
 func (s *Store) ResourceStatus(ctx context.Context) (ResourceStatus, error) {
-	l, err := readResourceLimits(ctx, s.db)
+	st, err := s.prepared(ctx, stmtResourceStatus)
 	if err != nil {
 		return ResourceStatus{}, err
 	}
-	u, err := readUsage(ctx, s.db, "")
-	if err != nil {
+	var status ResourceStatus
+	if err := st.QueryRowContext(context.Background()).Scan(
+		&status.Limits.MaxConcurrency,
+		&status.Limits.MaxSessionJobs,
+		&status.Limits.MaxTokens,
+		&status.Limits.MaxCostUSD,
+		&status.Limits.SessionMaxTokens,
+		&status.Limits.SessionMaxCostUSD,
+		&status.Usage.Tokens,
+		&status.Usage.CostUSD,
+	); err != nil {
 		return ResourceStatus{}, err
 	}
-	status := ResourceStatus{Limits: l, Usage: u}
-	if err := budgetError(u, l.MaxTokens, l.MaxCostUSD, "daemon"); err != nil {
+	if err := budgetError(status.Usage, status.Limits.MaxTokens, status.Limits.MaxCostUSD, "daemon"); err != nil {
 		status.Exhausted = err.Error()
 	}
 	return status, nil

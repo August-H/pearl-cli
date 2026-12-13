@@ -66,34 +66,45 @@ func scanFolder(scanner interface{ Scan(...any) error }) (Folder, error) {
 		return Folder{}, err
 	}
 	var err error
-	folder.CreatedAt, err = parseTime(created)
+	folder.CreatedAt, err = parseTimeFast(created)
 	return folder, err
 }
 
 func (s *Store) ListFolders(ctx context.Context) ([]Folder, error) {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT name, workspace_root, created_at FROM folders ORDER BY name COLLATE NOCASE")
+	st, err := s.prepared(ctx, stmtListFolders)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := st.QueryContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	folders := []Folder{}
+	folders := make([]Folder, 0, 8)
+	var created string
 	for rows.Next() {
-		folder, err := scanFolder(rows)
+		folders = append(folders, Folder{})
+		f := &folders[len(folders)-1]
+		if err := rows.Scan(&f.Name, &f.WorkspaceRoot, &created); err != nil {
+			return nil, err
+		}
+		f.CreatedAt, err = parseTimeFast(created)
 		if err != nil {
 			return nil, err
 		}
-		folders = append(folders, folder)
 	}
 	return folders, rows.Err()
 }
 
 func (s *Store) GetFolder(ctx context.Context, name string) (Folder, error) {
-	folder, err := scanFolder(s.db.QueryRowContext(ctx,
-		"SELECT name, workspace_root, created_at FROM folders WHERE name = ?",
-		strings.TrimSpace(name)))
+	trimmed := strings.TrimSpace(name)
+	st, err := s.prepared(ctx, stmtGetFolder)
+	if err != nil {
+		return Folder{}, err
+	}
+	folder, err := scanFolder(st.QueryRowContext(ctx, trimmed))
 	if isNotFound(err) {
-		return Folder{}, fmt.Errorf("folder %q not found", strings.TrimSpace(name))
+		return Folder{}, fmt.Errorf("folder %q not found", trimmed)
 	}
 	return folder, err
 }
@@ -120,7 +131,7 @@ func (s *Store) SetFolderWorkspace(ctx context.Context, name, workspaceRoot stri
 	}
 	if _, err := transaction.ExecContext(ctx, `
 UPDATE jobs SET workspace_root = ?
-WHERE folder = ? AND status NOT IN (?, ?)`,
+WHERE folder = ? AND folder <> '' AND status NOT IN (?, ?)`,
 		workspaceRoot, name, JobRunning, JobWaitingInput); err != nil {
 		return Folder{}, err
 	}
@@ -151,7 +162,7 @@ func (s *Store) DeleteFolder(ctx context.Context, name string) error {
 		return err
 	}
 	if _, err := transaction.ExecContext(ctx,
-		"UPDATE jobs SET folder = '' WHERE folder = ?", name); err != nil {
+		"UPDATE jobs SET folder = '' WHERE folder = ? AND folder <> ''", name); err != nil {
 		return err
 	}
 	return transaction.Commit()

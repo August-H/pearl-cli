@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -20,19 +19,19 @@ type JobChangeRun struct {
 }
 
 func (s *Store) BeginChangeRun(ctx context.Context, jobID string, baseline *workspacechanges.Snapshot, report workspacechanges.Report) (int64, error) {
-	var saved []byte
-	var err error
-	if baseline != nil {
-		saved, err = json.Marshal(baseline)
-		if err != nil {
-			return 0, err
-		}
-	}
-	encoded, err := json.Marshal(report)
+	saved, err := encodeSnapshot(baseline)
 	if err != nil {
 		return 0, err
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO job_change_runs(job_id, baseline, report, started_at) VALUES (?, ?, ?, ?)`, jobID, saved, encoded, nowText())
+	encoded, err := encodeReport(report)
+	if err != nil {
+		return 0, err
+	}
+	st, err := s.prepared(ctx, stmtBeginChangeRun)
+	if err != nil {
+		return 0, err
+	}
+	result, err := st.ExecContext(context.Background(), jobID, saved, encoded, nowText())
 	if err != nil {
 		return 0, err
 	}
@@ -40,11 +39,15 @@ func (s *Store) BeginChangeRun(ctx context.Context, jobID string, baseline *work
 }
 
 func (s *Store) CompleteChangeRun(ctx context.Context, id int64, report workspacechanges.Report) error {
-	encoded, err := json.Marshal(report)
+	encoded, err := encodeReport(report)
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE job_change_runs SET baseline = NULL, report = ?, finished_at = ? WHERE id = ? AND finished_at IS NULL`, encoded, nowText(), id)
+	st, err := s.prepared(ctx, stmtCompleteChangeRun)
+	if err != nil {
+		return err
+	}
+	result, err := st.ExecContext(context.Background(), encoded, nowText(), id)
 	if err != nil {
 		return err
 	}
@@ -52,38 +55,43 @@ func (s *Store) CompleteChangeRun(ctx context.Context, id int64, report workspac
 	if err == nil && count != 1 {
 		return fmt.Errorf("change capture %d is missing or already finished", id)
 	}
+	if err == nil {
+		_, _ = s.db.ExecContext(context.Background(), "PRAGMA incremental_vacuum(256)")
+	}
 	return err
 }
 
 const maxChangeRuns = 100
 
 func (s *Store) ListChangeRuns(ctx context.Context, jobID string) ([]JobChangeRun, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, started_at, finished_at, report FROM job_change_runs WHERE job_id = ? ORDER BY id LIMIT ?`, jobID, maxChangeRuns)
+	st, err := s.prepared(ctx, stmtListChangeRuns)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := st.QueryContext(context.Background(), jobID, maxChangeRuns)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var runs []JobChangeRun
+	runs := make([]JobChangeRun, 0, 4)
+	slab := newTimeSlab(4)
+	var started string
+	var finished sql.NullString
 	for rows.Next() {
-		var run JobChangeRun
-		var started string
-		var finished sql.NullString
-		var report []byte
-		if err := rows.Scan(&run.ID, &started, &finished, &report); err != nil {
+		runs = append(runs, JobChangeRun{})
+		run := &runs[len(runs)-1]
+		reportScanner := changeReport{report: &run.Report}
+		if err := rows.Scan(&run.ID, &started, &finished, &reportScanner); err != nil {
 			return nil, err
 		}
-		run.StartedAt, err = parseTime(started)
+		run.StartedAt, err = parseTimeFast(started)
 		if err != nil {
 			return nil, err
 		}
-		run.FinishedAt, err = parseOptionalTime(finished)
+		run.FinishedAt, err = slab.parseOptional(finished)
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(report, &run.Report); err != nil {
-			return nil, err
-		}
-		runs = append(runs, run)
 	}
 	return runs, rows.Err()
 }
@@ -107,19 +115,48 @@ func (baseline *changeBaseline) Scan(value any) error {
 		baseline.snapshot = nil
 		return nil
 	case []byte:
-		return json.Unmarshal(data, &baseline.snapshot)
+		snap, err := decodeSnapshot(data)
+		if err != nil {
+			return err
+		}
+		baseline.snapshot = snap
+		return nil
 	case string:
-		return json.Unmarshal([]byte(data), &baseline.snapshot)
+		snap, err := decodeSnapshot([]byte(data))
+		if err != nil {
+			return err
+		}
+		baseline.snapshot = snap
+		return nil
 	default:
 		return fmt.Errorf("unexpected change baseline type %T", value)
+	}
+}
+
+type changeReport struct {
+	report *workspacechanges.Report
+}
+
+func (r *changeReport) Scan(value any) error {
+	switch data := value.(type) {
+	case []byte:
+		return decodeReport(data, r.report)
+	case string:
+		return decodeReport([]byte(data), r.report)
+	default:
+		return fmt.Errorf("unexpected change report type %T", value)
 	}
 }
 
 // LoadChangeBaseline returns the starting files for one unfinished run, or
 // nil when capturing the starting files failed.
 func (s *Store) LoadChangeBaseline(ctx context.Context, id int64) (*workspacechanges.Snapshot, error) {
+	st, err := s.prepared(ctx, stmtLoadChangeBaseline)
+	if err != nil {
+		return nil, err
+	}
 	var baseline changeBaseline
-	err := s.db.QueryRowContext(ctx, `SELECT baseline FROM job_change_runs WHERE id = ? AND finished_at IS NULL`, id).Scan(&baseline)
+	err = st.QueryRowContext(context.Background(), id).Scan(&baseline)
 	if err != nil {
 		return nil, fmt.Errorf("load change baseline %d: %w", id, err)
 	}
@@ -129,14 +166,14 @@ func (s *Store) LoadChangeBaseline(ctx context.Context, id int64) (*workspacecha
 // NextOpenChangeRun loads just one baseline, keeping recovery memory bounded
 // even if many sessions were interrupted together.
 func (s *Store) NextOpenChangeRun(ctx context.Context) (OpenChangeRun, bool, error) {
+	st, err := s.prepared(ctx, stmtNextOpenChangeRun)
+	if err != nil {
+		return OpenChangeRun{}, false, err
+	}
 	var run OpenChangeRun
 	var baseline changeBaseline
-	var report []byte
-	err := s.db.QueryRowContext(ctx, `SELECT capture.id,
-CASE WHEN jobs.worktree_path <> '' THEN jobs.worktree_path ELSE jobs.workspace_root END,
-capture.baseline, capture.report
-FROM job_change_runs AS capture JOIN jobs ON jobs.id = capture.job_id
-WHERE capture.finished_at IS NULL ORDER BY capture.id LIMIT 1`).Scan(&run.ID, &run.WorkspaceRoot, &baseline, &report)
+	reportScanner := changeReport{report: &run.Report}
+	err = st.QueryRowContext(context.Background()).Scan(&run.ID, &run.WorkspaceRoot, &baseline, &reportScanner)
 	if err == sql.ErrNoRows {
 		return run, false, nil
 	}
@@ -144,8 +181,5 @@ WHERE capture.finished_at IS NULL ORDER BY capture.id LIMIT 1`).Scan(&run.ID, &r
 		return run, false, err
 	}
 	run.Baseline = baseline.snapshot
-	if err := json.Unmarshal(report, &run.Report); err != nil {
-		return run, false, err
-	}
 	return run, true, nil
 }
