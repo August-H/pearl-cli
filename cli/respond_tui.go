@@ -203,6 +203,7 @@ func runResponseEditor(input, output *os.File, job store.Job) (string, bool, err
 	editor := &responseEditor{job: job, externalEditor: true}
 
 	var drawLock sync.Mutex
+	var frameRenderer dashboardFrameRenderer
 	editorOpen := false
 	draw := func() {
 		drawLock.Lock()
@@ -210,8 +211,9 @@ func runResponseEditor(input, output *os.File, job store.Job) (string, bool, err
 		if editorOpen {
 			return
 		}
-		frame := editor.render(dashboardWidth(output), dashboardHeight(output), color)
-		fmt.Fprint(output, "\x1b[H", listTerminalFrame(frame))
+		width, height := dashboardWidth(output), dashboardHeight(output)
+		frame := editor.render(width, height, color)
+		frameRenderer.writeTo(output, frame, width, height)
 	}
 
 	resize, stopResize := watchDashboardResize()
@@ -306,6 +308,7 @@ func runResponseEditor(input, output *os.File, job store.Job) (string, bool, err
 				state = newState
 			}
 			fmt.Fprint(output, "\x1b[?1049h\x1b[?25l\x1b[?2004h", dashboardKeyboardEnable, jobsListMouseEnable)
+			frameRenderer = dashboardFrameRenderer{}
 			editorOpen = false
 			editor.confirmDiscard = false
 			if editErr != nil {

@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,23 +19,45 @@ type dashboardInbox struct {
 
 func newDashboardInbox(jobs []store.Job, selectedID string) dashboardInbox {
 	var inbox dashboardInbox
-	add := func(status string) int {
-		before := len(inbox.jobs)
-		for index := range jobs {
-			job := &jobs[index]
-			if job.Status != status {
-				continue
-			}
-			if selectedID != "" && job.ID == selectedID {
-				inbox.selected = len(inbox.jobs)
-			}
-			inbox.jobs = append(inbox.jobs, job)
+	for index := range jobs {
+		switch jobs[index].Status {
+		case store.JobWaitingInput:
+			inbox.waiting++
+		case store.JobRunning:
+			inbox.running++
+		case store.JobQueued:
+			inbox.queued++
 		}
-		return len(inbox.jobs) - before
 	}
-	inbox.waiting = add(store.JobWaitingInput)
-	inbox.running = add(store.JobRunning)
-	inbox.queued = add(store.JobQueued)
+	total := inbox.waiting + inbox.running + inbox.queued
+	if total == 0 {
+		return inbox
+	}
+	inbox.jobs = make([]*store.Job, total)
+	wIdx := 0
+	rIdx := inbox.waiting
+	qIdx := inbox.waiting + inbox.running
+	for index := range jobs {
+		job := &jobs[index]
+		var slot int
+		switch job.Status {
+		case store.JobWaitingInput:
+			slot = wIdx
+			wIdx++
+		case store.JobRunning:
+			slot = rIdx
+			rIdx++
+		case store.JobQueued:
+			slot = qIdx
+			qIdx++
+		default:
+			continue
+		}
+		if selectedID != "" && job.ID == selectedID {
+			inbox.selected = slot
+		}
+		inbox.jobs[slot] = job
+	}
 	return inbox
 }
 
@@ -66,12 +88,22 @@ func (view *dashboardJobDetailsView) focusTranscript() {
 	}
 }
 
-func inboxSides(left, right string, width int, color bool, style string) string {
+func writeInboxSides(b *strings.Builder, left, right string, width int, color bool, style string) {
 	gap := width - utf8.RuneCountInString(left) - utf8.RuneCountInString(right)
 	if gap < 2 || right == "" {
-		return dashboardTruncate(left, width)
+		writeDashboardTruncated(b, left, width)
+		return
 	}
-	return left + strings.Repeat(" ", gap) + dashboardPaint(color, style, right)
+	b.WriteString(left)
+	writeSpaces(b, gap)
+	writePainted(b, color, style, right)
+}
+
+func inboxSides(left, right string, width int, color bool, style string) string {
+	var b strings.Builder
+	b.Grow(max(width, len(left)+len(right)+16))
+	writeInboxSides(&b, left, right, width, color, style)
+	return b.String()
 }
 
 func inboxAgent(job *store.Job) string {
@@ -85,7 +117,7 @@ func inboxAgent(job *store.Job) string {
 	return dashboardText(strings.TrimSuffix(billingLabel(provider), " subscription"))
 }
 
-func (inbox dashboardInbox) hint(view dashboardCommandView, width int, color bool) string {
+func (inbox dashboardInbox) writeHint(b *strings.Builder, view dashboardCommandView, width int, color bool) {
 	keys := "↑↓ select   Enter open   : command"
 	if inbox.selected < inbox.waiting {
 		keys = "↑↓ select   r reply   : command"
@@ -93,43 +125,136 @@ func (inbox dashboardInbox) hint(view dashboardCommandView, width int, color boo
 	if width < utf8.RuneCountInString(keys) {
 		keys = ": command  ↑↓ select"
 	}
-	var labels []string
+	var right string
+	hLabel := ""
 	if view.harness != "" {
-		labels = append(labels, harnessLabel(view.harness))
+		hLabel = harnessLabel(view.harness)
 	}
+	pLabel := ""
 	if view.provider != "" {
-		labels = append(labels, strings.TrimSuffix(billingLabel(daemon.BillingFor(view.provider)), " subscription"))
+		pLabel = strings.TrimSuffix(billingLabel(daemon.BillingFor(view.provider)), " subscription")
 	}
-	return inboxSides(keys, dashboardText(strings.Join(labels, " · ")), width, color, ansiDim)
+	switch {
+	case hLabel != "" && pLabel != "":
+		right = dashboardText(hLabel + " · " + pLabel)
+	case hLabel != "":
+		right = dashboardText(hLabel)
+	case pLabel != "":
+		right = dashboardText(pLabel)
+	}
+	writeInboxSides(b, keys, right, width, color, ansiDim)
 }
 
-func inboxRow(job *store.Job, now time.Time, width int, color, selected bool) string {
-	marker := "  "
-	if selected {
-		marker = "› "
+func appendDashboardJobAge(dst []byte, job *store.Job, now time.Time) []byte {
+	started := job.CreatedAt
+	if job.Status == store.JobRunning && job.StartedAt != nil {
+		started = *job.StartedAt
 	}
-	status, style := "● Running", ansiGreen
+	age := now.Sub(started)
+	if age < 0 {
+		age = 0
+	}
+	switch {
+	case age < time.Minute:
+		dst = strconv.AppendInt(dst, int64(age/time.Second), 10)
+		return append(dst, 's')
+	case age < time.Hour:
+		dst = strconv.AppendInt(dst, int64(age/time.Minute), 10)
+		return append(dst, 'm')
+	case age < 24*time.Hour:
+		dst = strconv.AppendInt(dst, int64(age/time.Hour), 10)
+		return append(dst, 'h')
+	default:
+		dst = strconv.AppendInt(dst, int64(age/(24*time.Hour)), 10)
+		return append(dst, 'd')
+	}
+}
+
+func writeInboxRow(b *strings.Builder, job *store.Job, now time.Time, width int, color, selected bool) {
+	var prefix, style string
+	var symbol rune
 	switch job.Status {
 	case store.JobWaitingInput:
-		status, style = "? Waiting", ansiMagenta
+		style = ansiMagenta
+		symbol = '?'
+		if selected {
+			prefix = "› ? Waiting  "
+		} else {
+			prefix = "  ? Waiting  "
+		}
 	case store.JobQueued:
-		status, style = "○ Queued", ansiYellow
+		style = ansiYellow
+		symbol = '○'
+		if selected {
+			prefix = "› ○ Queued   "
+		} else {
+			prefix = "  ○ Queued   "
+		}
+	default:
+		style = ansiGreen
+		symbol = '●'
+		if selected {
+			prefix = "› ● Running  "
+		} else {
+			prefix = "  ● Running  "
+		}
 	}
 	name := dashboardText(job.ID)
 	if width < 32 {
-		return dashboardPaint(color, style, dashboardTruncate(marker+string([]rune(status)[0])+" "+name, width))
+		marker := "  "
+		if selected {
+			marker = "› "
+		}
+		if color {
+			b.WriteString(style)
+		}
+		writeDashboardTruncated(b, marker+string(symbol)+" "+name, width)
+		if color {
+			b.WriteString(ansiReset)
+		}
+		return
 	}
-	age := dashboardJobAge(*job, now)
-	end := fmt.Sprintf("%7s", age)
+
+	var ageBuf [16]byte
+	age := appendDashboardJobAge(ageBuf[:0], job, now)
+	ageWidth := max(7, len(age))
+	endRunes := ageWidth
+	agent := ""
 	if width >= 52 {
-		end = fmt.Sprintf("  %-14s%s", dashboardTruncate(inboxAgent(job), 14), end)
+		agent = inboxAgent(job)
+		endRunes += 16
 	}
-	space := width - 13 - utf8.RuneCountInString(end)
-	name = jobsListCell(name, space)
-	if selected {
-		name = dashboardPaint(color, ansiBold+ansiCyan, name)
+	space := width - 13 - endRunes
+
+	writePainted(b, color, style, prefix)
+	if selected && color {
+		b.WriteString(ansiBold + ansiCyan)
+		writeJobsListCell(b, name, space)
+		b.WriteString(ansiReset)
+	} else {
+		writeJobsListCell(b, name, space)
 	}
-	return dashboardPaint(color, style, fmt.Sprintf("%s%-11s", marker, status)) + name + dashboardPaint(color, ansiDim, end)
+	if color {
+		b.WriteString(ansiDim)
+	}
+	if width >= 52 {
+		b.WriteString("  ")
+		writeJobsListCell(b, agent, 14)
+	}
+	if pad := 7 - len(age); pad > 0 {
+		writeSpaces(b, pad)
+	}
+	b.Write(age)
+	if color {
+		b.WriteString(ansiReset)
+	}
+}
+
+func inboxRow(job *store.Job, now time.Time, width int, color, selected bool) string {
+	var b strings.Builder
+	b.Grow(width + 32)
+	writeInboxRow(&b, job, now, width, color, selected)
+	return b.String()
 }
 
 func inboxQuestion(job *store.Job, now time.Time, width int, color, selected bool) []string {
@@ -141,11 +266,14 @@ func inboxQuestion(job *store.Job, now time.Time, width int, color, selected boo
 	if width < 35 {
 		label = marker + "? " + dashboardText(job.ID)
 	}
-	meta := dashboardJobAge(*job, now)
+	var ageBuf [16]byte
+	age := string(appendDashboardJobAge(ageBuf[:0], job, now))
+	meta := age
 	if agent := inboxAgent(job); agent != "" {
-		meta = agent + " · " + meta
+		meta = agent + " · " + age
 	}
-	lines := []string{dashboardPaint(color, ansiBold+ansiMagenta, inboxSides(label, meta, width, false, ""))}
+	lines := make([]string, 0, 6)
+	lines = append(lines, dashboardPaint(color, ansiBold+ansiMagenta, inboxSides(label, meta, width, false, "")))
 	inner := max(1, width-2)
 	question := dashboardTextPrefix(job.Question, 3*inner+1)
 	if question == "" {
@@ -180,64 +308,153 @@ func (inbox dashboardInbox) selectedLines(now time.Time, width int, color, focus
 	if job.Status == store.JobWaitingInput {
 		return inboxQuestion(job, now, width, color, focused)
 	}
-	lines := []string{inboxRow(job, now, width, color, focused)}
+	lines := make([]string, 0, 3)
+	lines = append(lines, inboxRow(job, now, width, color, focused))
 	if prompt := dashboardTextPrefix(job.Prompt, width+1); prompt != "" {
 		lines = append(lines, dashboardTruncate("    "+prompt, width))
 	}
-	return append(lines, dashboardPaint(color, ansiDim, dashboardTruncate("    "+jobRunDetails(*job), width)))
+	return append(lines, dashboardPaint(color, ansiDim, dashboardTruncate("    "+jobRunDetailsPtr(job), width)))
 }
 
 func (inbox *dashboardInbox) render(now time.Time, width, height int, color, focused bool) string {
 	details := inbox.selectedLines(now, width, color, focused)
-	header := dashboardTruncate("◇ Pearl / Inbox", width)
-	if focused {
-		header = inboxSides(header, "● Daemon active", width, color, ansiGreen)
-	}
-	lines := []string{dashboardPaint(color, ansiBold+ansiCyan, header), strings.Repeat("─", width)}
 	first := 0
-	title := "JOBS"
+	var waitingLines []string
 	if inbox.waiting > 0 {
 		first = 1
-		title = "OTHER JOBS"
-		lines = append(lines, "")
 		if inbox.selected == 0 {
-			lines = append(lines, details...)
+			waitingLines = details
 		} else {
-			lines = append(lines, inboxQuestion(inbox.jobs[0], now, width, color, false)...)
+			waitingLines = inboxQuestion(inbox.jobs[0], now, width, color, false)
 		}
 	}
-	if first < len(inbox.jobs) {
-		title = dashboardTruncate(title, width)
-		if focused {
-			counts := fmt.Sprintf("%d running / %d queued", inbox.running, inbox.queued)
-			if inbox.waiting > 0 {
-				counts += fmt.Sprintf(" / %d waiting", inbox.waiting)
-			}
-			title = inboxSides(title, counts, width, color, ansiDim)
-		}
-		lines = append(lines, "", title, strings.Repeat("─", width))
-		count := len(inbox.jobs) - first
+
+	prefixLines := 2 // header + rule
+	if inbox.waiting > 0 {
+		prefixLines += 1 + len(waitingLines) // blank + question lines
+	}
+	hasList := first < len(inbox.jobs)
+	listCount := 0
+	listStart := first
+	totalLines := prefixLines
+	if hasList {
+		totalLines += 3 // blank + title + rule
+		listCount = len(inbox.jobs) - first
 		if height > 0 {
-			available := height - len(lines)
+			available := height - totalLines
 			if inbox.selected >= first {
 				available -= len(details) - 1
 			}
-			count = min(count, max(1, available))
+			listCount = min(listCount, max(1, available))
 		}
-		start := max(first, inbox.selected-count+1)
-		inbox.visibleRows = count
-		for index := start; index < start+count; index++ {
+		listStart = max(first, inbox.selected-listCount+1)
+		inbox.visibleRows = listCount
+		totalLines += listCount
+		if inbox.selected >= listStart && inbox.selected < listStart+listCount {
+			totalLines += len(details) - 1
+		}
+	}
+
+	// Narrow-height fallback matching original truncation behavior.
+	if height > 0 && totalLines > height {
+		header := dashboardTruncate("◇ Pearl / Inbox", width)
+		if focused {
+			header = inboxSides(header, "● Daemon active", width, color, ansiGreen)
+		}
+		var rule strings.Builder
+		rule.Grow(width * 3)
+		writeRule(&rule, width)
+		head := []string{dashboardPaint(color, ansiBold+ansiCyan, header), rule.String()}
+		keep := min(2, max(0, height-len(details)))
+		lines := append(head[:keep], details...)
+		if len(lines) > height {
+			lines = lines[:height]
+		}
+		inbox.visibleRows = 1
+		var out strings.Builder
+		out.Grow(height * (width + 16))
+		for _, line := range lines {
+			out.WriteString(line)
+			out.WriteByte('\n')
+		}
+		for i := len(lines); i < height; i++ {
+			out.WriteByte('\n')
+		}
+		return out.String()
+	}
+
+	outLines := max(totalLines, height)
+	var b strings.Builder
+	b.Grow(outLines * (width + 24))
+
+	// Header row
+	if color {
+		b.WriteString(ansiBold + ansiCyan)
+	}
+	headerLeft := dashboardTruncate("◇ Pearl / Inbox", width)
+	if focused {
+		writeInboxSides(&b, headerLeft, "● Daemon active", width, color, ansiGreen)
+	} else {
+		b.WriteString(headerLeft)
+	}
+	if color {
+		b.WriteString(ansiReset)
+	}
+	b.WriteByte('\n')
+
+	// Header divider
+	writeRule(&b, width)
+	b.WriteByte('\n')
+
+	if inbox.waiting > 0 {
+		b.WriteByte('\n')
+		for _, line := range waitingLines {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+
+	if hasList {
+		b.WriteByte('\n')
+		title := "JOBS"
+		if inbox.waiting > 0 {
+			title = "OTHER JOBS"
+		}
+		title = dashboardTruncate(title, width)
+		if focused {
+			var countsBuf [64]byte
+			counts := strconv.AppendInt(countsBuf[:0], int64(inbox.running), 10)
+			counts = append(counts, " running / "...)
+			counts = strconv.AppendInt(counts, int64(inbox.queued), 10)
+			counts = append(counts, " queued"...)
+			if inbox.waiting > 0 {
+				counts = append(counts, " / "...)
+				counts = strconv.AppendInt(counts, int64(inbox.waiting), 10)
+				counts = append(counts, " waiting"...)
+			}
+			writeInboxSides(&b, title, string(counts), width, color, ansiDim)
+		} else {
+			b.WriteString(title)
+		}
+		b.WriteByte('\n')
+		writeRule(&b, width)
+		b.WriteByte('\n')
+
+		for index := listStart; index < listStart+listCount; index++ {
 			if index == inbox.selected {
-				lines = append(lines, details...)
+				for _, line := range details {
+					b.WriteString(line)
+					b.WriteByte('\n')
+				}
 			} else {
-				lines = append(lines, inboxRow(inbox.jobs[index], now, width, color, false))
+				writeInboxRow(&b, inbox.jobs[index], now, width, color, false)
+				b.WriteByte('\n')
 			}
 		}
 	}
-	if height > 0 && len(lines) > height {
-		lines = append(lines[:min(2, max(0, height-len(details)))], details...)
-		lines = lines[:min(len(lines), height)]
-		inbox.visibleRows = 1
+
+	for i := totalLines; i < height; i++ {
+		b.WriteByte('\n')
 	}
-	return strings.Join(lines, "\n") + strings.Repeat("\n", max(1, height-len(lines)+1))
+	return b.String()
 }

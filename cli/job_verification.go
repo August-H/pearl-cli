@@ -27,16 +27,30 @@ func jobVerificationColor(status string) string {
 }
 
 func jobRunDetails(job store.Job) string {
-	var parts []string
+	return jobRunDetailsPtr(&job)
+}
+
+func jobRunDetailsPtr(job *store.Job) string {
+	var b strings.Builder
+	b.Grow(64)
+	sep := false
+	add := func(prefix, value string) {
+		if sep {
+			b.WriteString(" · ")
+		}
+		b.WriteString(prefix)
+		b.WriteString(value)
+		sep = true
+	}
 	if job.Provider != "" {
-		parts = append(parts, billingLabel(job.Provider))
+		add("", billingLabel(job.Provider))
 	}
 	if job.Model != "" {
-		parts = append(parts, modelLabel(job.Model))
+		add("", modelLabel(job.Model))
 	}
 	if job.Harness != "" {
-		parts = append(parts, "Harness: "+harnessLabel(job.Harness))
+		add("Harness: ", harnessLabel(job.Harness))
 	}
-	parts = append(parts, "Tests: "+jobVerificationLabel(job))
-	return dashboardText(strings.Join(parts, " · "))
+	add("Tests: ", jobVerificationLabel(*job))
+	return dashboardText(b.String())
 }

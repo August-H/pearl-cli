@@ -521,6 +521,7 @@ func runAutonomousForm(
 		lock.Unlock()
 	}()
 	// draw needs the lock held.
+	var frameRenderer dashboardFrameRenderer
 	draw := func() {
 		width, height, sizeErr := term.GetSize(int(output.Fd()))
 		if sizeErr != nil || width <= 0 {
@@ -529,7 +530,7 @@ func runAutonomousForm(
 		if sizeErr != nil || height <= 0 {
 			height = 24
 		}
-		fmt.Fprint(output, "\x1b[H", listTerminalFrame(form.render(width, height, color)))
+		frameRenderer.writeTo(output, form.render(width, height, color), width, height)
 	}
 	lock.Lock()
 	draw()
@@ -730,6 +731,7 @@ func autonomousTUILoop(
 		}
 		return width, height
 	}
+	var frameRenderer dashboardFrameRenderer
 	draw := func(load bool) {
 		if load {
 			requestContext, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -770,7 +772,7 @@ func autonomousTUILoop(
 		}
 		width, height := currentSize()
 		frame := screen.frame("Esc detach", width, height, color, time.Now())
-		fmt.Fprint(output, "\x1b[H", listTerminalFrame(frame))
+		frameRenderer.writeTo(output, frame, width, height)
 	}
 	draw(true)
 

@@ -34,6 +34,36 @@ type jobViewSearchState struct {
 	HasHidden  bool
 }
 
+const jobViewCheckpointStride = 64
+
+type jobViewCheckpoint struct {
+	rawIndex      int
+	wrappedOffset int
+	inReasoning   bool
+}
+
+type jobViewSectionLayout struct {
+	headerOffset int
+	lineCount    int
+	checkpoints  []jobViewCheckpoint
+}
+
+type jobViewLayoutCache struct {
+	valid      bool
+	width      int
+	expanded   []bool
+	lineCounts []int
+	linePtrs   []*string
+	totalLines int
+	headers    []int
+	sections   []jobViewSectionLayout
+	matchValid bool
+	matchQuery string
+	matches    []int
+	scratch    []byte
+	visLines   []string
+}
+
 // jobViewState is the interactive job details view, decoupled from terminal I/O.
 type jobViewState struct {
 	job          store.Job
@@ -49,6 +79,7 @@ type jobViewState struct {
 	matchLines   []int
 	matchIndex   int
 	keepSelected bool
+	cache        jobViewLayoutCache
 }
 
 func newJobViewState(job store.Job, sections []jobViewSection, quitLabel string) *jobViewState {
@@ -80,13 +111,122 @@ func (s *jobViewState) hasCollapsedSections() bool {
 	return false
 }
 
+func (s *jobViewState) layoutMatchesCache(width int) bool {
+	c := &s.cache
+	if !c.valid || c.width != width || len(c.sections) != len(s.sections) {
+		return false
+	}
+	for i := range s.sections {
+		if c.expanded[i] != s.sections[i].Expanded || c.lineCounts[i] != len(s.sections[i].Lines) {
+			return false
+		}
+		var ptr *string
+		if len(s.sections[i].Lines) > 0 {
+			ptr = &s.sections[i].Lines[0]
+		}
+		if c.linePtrs[i] != ptr {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *jobViewState) ensureLayoutCache(width int) {
+	if s.layoutMatchesCache(width) {
+		return
+	}
+	c := &s.cache
+	n := len(s.sections)
+	if cap(c.expanded) < n {
+		c.expanded = make([]bool, n)
+		c.lineCounts = make([]int, n)
+		c.linePtrs = make([]*string, n)
+		c.headers = make([]int, n)
+		c.sections = make([]jobViewSectionLayout, n)
+	} else {
+		c.expanded = c.expanded[:n]
+		c.lineCounts = c.lineCounts[:n]
+		c.linePtrs = c.linePtrs[:n]
+		c.headers = c.headers[:n]
+		c.sections = c.sections[:n]
+	}
+	wrapWidth := max(1, width-2)
+	total := 0
+	for i := range s.sections {
+		sec := &s.sections[i]
+		c.expanded[i] = sec.Expanded
+		c.lineCounts[i] = len(sec.Lines)
+		if len(sec.Lines) > 0 {
+			c.linePtrs[i] = &sec.Lines[0]
+		} else {
+			c.linePtrs[i] = nil
+		}
+		c.headers[i] = total
+		secLayout := &c.sections[i]
+		secLayout.headerOffset = total
+		secLayout.checkpoints = secLayout.checkpoints[:0]
+		total++
+		if !sec.Expanded {
+			secLayout.lineCount = 1
+			continue
+		}
+		content := sec.Lines
+		if len(content) == 0 {
+			content = jobViewNoneRecorded
+		}
+		isTranscript := sec.Title == "Transcript"
+		inReasoning := false
+		needCP := (len(content) + jobViewCheckpointStride - 1) / jobViewCheckpointStride
+		if cap(secLayout.checkpoints) < needCP {
+			secLayout.checkpoints = make([]jobViewCheckpoint, 0, needCP)
+		}
+		for rawIdx, rawLine := range content {
+			if rawIdx%jobViewCheckpointStride == 0 {
+				secLayout.checkpoints = append(secLayout.checkpoints, jobViewCheckpoint{
+					rawIndex:      rawIdx,
+					wrappedOffset: total,
+					inReasoning:   inReasoning,
+				})
+			}
+			if isTranscript && len(rawLine) > 0 && rawLine[0] == '[' {
+				if _, ok := jobViewTranscriptHeaderStyle(rawLine); ok {
+					inReasoning = rawLine == "[assistant reasoning]"
+				}
+			}
+			total += countJobViewWrappedLines(rawLine, wrapWidth, &c.scratch)
+		}
+		secLayout.lineCount = total - secLayout.headerOffset
+	}
+	c.width = width
+	c.totalLines = total
+	c.valid = true
+	c.matchValid = false
+	c.matchQuery = ""
+	c.matches = c.matches[:0]
+}
+
+func (s *jobViewState) ensureMatches(width int) []int {
+	if s.query == "" {
+		return nil
+	}
+	s.ensureLayoutCache(width)
+	c := &s.cache
+	if c.matchValid && c.matchQuery == s.query {
+		return c.matches
+	}
+	c.matches = layoutJobViewBody(s.sections, width, s.selected, 0, 0, false, s.query).matches
+	c.matchQuery = s.query
+	c.matchValid = true
+	return c.matches
+}
+
 func (s *jobViewState) recomputeMatches(width int) {
 	if s.query == "" {
 		s.matchLines = nil
 		s.matchIndex = -1
 		return
 	}
-	s.matchLines = layoutJobViewBody(s.sections, max(20, width), s.selected, 0, 0, false, s.query).matches
+	s.matchLines = s.ensureMatches(max(20, width))
 	if len(s.matchLines) == 0 {
 		s.matchIndex = -1
 		return
@@ -129,41 +269,167 @@ func (s *jobViewState) screen(width, height int, color bool) jobViewScreen {
 	width = max(20, width)
 	height = max(8, height)
 	s.lastWidth = width
+	bodyHeight := height - 4
+	s.ensureLayoutCache(width)
+	c := &s.cache
+	if s.keepSelected && s.selected >= 0 && s.selected < len(c.headers) {
+		header := c.headers[s.selected]
+		if header < s.scroll {
+			s.scroll = header
+		} else if header >= s.scroll+bodyHeight {
+			s.scroll = header - bodyHeight + 1
+		}
+	}
+	s.keepSelected = false
+	maxScroll := max(0, c.totalLines-bodyHeight)
+	s.scroll = min(max(0, s.scroll), maxScroll)
+
+	matches := s.ensureMatches(width)
+	s.matchLines = matches
+	if len(s.matchLines) == 0 {
+		s.matchIndex = -1
+	} else if s.matchIndex < 0 || s.matchIndex >= len(s.matchLines) {
+		s.matchIndex = 0
+	}
+
 	search := jobViewSearchState{
 		Searching:  s.searching,
 		Query:      s.query,
 		MatchIndex: s.matchIndex,
 		HasHidden:  s.hasCollapsedSections(),
 	}
-	screen := renderJobViewScreenWithSearch(
-		s.job, s.sections, width, height, s.selected, s.scroll, color, s.quitLabel, search,
-	)
-	if s.keepSelected && s.selected >= 0 && s.selected < len(screen.HeaderPositions) {
-		header := screen.HeaderPositions[s.selected]
-		previousScroll := s.scroll
-		if header < s.scroll {
-			s.scroll = header
-		} else if header >= s.scroll+screen.BodyHeight {
-			s.scroll = header - screen.BodyHeight + 1
-		}
-		if previousScroll != s.scroll {
-			screen = renderJobViewScreenWithSearch(
-				s.job, s.sections, width, height, s.selected, s.scroll, color, s.quitLabel, search,
-			)
+
+	visLines := s.renderVisibleLinesFromCache(width, s.scroll, bodyHeight, color, matches)
+	frame := buildJobViewFrame(s.job, visLines, c.totalLines, width, bodyHeight, s.scroll, color, s.quitLabel, search, len(matches))
+	s.bodyHeight = bodyHeight
+	s.totalLines = c.totalLines
+	return jobViewScreen{
+		Frame:           frame,
+		TotalLines:      c.totalLines,
+		BodyHeight:      bodyHeight,
+		HeaderPositions: c.headers,
+		MatchLines:      matches,
+	}
+}
+
+func (s *jobViewState) renderVisibleLinesFromCache(width, scroll, bodyHeight int, color bool, matches []int) []string {
+	c := &s.cache
+	lines := c.visLines[:0]
+	if bodyHeight <= 0 || c.totalLines == 0 {
+		c.visLines = lines
+		return lines
+	}
+	endLine := min(c.totalLines, scroll+bodyHeight)
+	wrapWidth := max(1, width-2)
+
+	// Binary search the first section whose end exceeds scroll.
+	lo, hi := 0, len(c.sections)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if c.sections[mid].headerOffset+c.sections[mid].lineCount <= scroll {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
-	s.keepSelected = false
-	maxScroll := max(0, screen.TotalLines-screen.BodyHeight)
-	s.scroll = min(max(0, s.scroll), maxScroll)
-	s.bodyHeight = screen.BodyHeight
-	s.totalLines = screen.TotalLines
-	s.matchLines = screen.MatchLines
-	if len(s.matchLines) == 0 {
-		s.matchIndex = -1
-	} else if s.matchIndex < 0 || s.matchIndex >= len(s.matchLines) {
-		s.matchIndex = 0
+
+	for secIdx := lo; secIdx < len(c.sections); secIdx++ {
+		secLayout := &c.sections[secIdx]
+		if secLayout.headerOffset >= endLine {
+			break
+		}
+		sec := &s.sections[secIdx]
+		if secLayout.headerOffset >= scroll && secLayout.headerOffset < endLine {
+			lines = append(lines, formatJobViewHeader(sec, width, secIdx == s.selected, color))
+		}
+		if !sec.Expanded {
+			continue
+		}
+		content := sec.Lines
+		if len(content) == 0 {
+			content = jobViewNoneRecorded
+		}
+		isTranscript := sec.Title == "Transcript"
+		// Binary search checkpoints to jump within <64 raw lines of scroll.
+		rawStart := 0
+		curOffset := secLayout.headerOffset + 1
+		inReasoning := false
+		if len(secLayout.checkpoints) > 0 && curOffset < scroll {
+			clo, chi := 0, len(secLayout.checkpoints)
+			for clo < chi {
+				cmid := int(uint(clo+chi) >> 1)
+				if secLayout.checkpoints[cmid].wrappedOffset <= scroll {
+					clo = cmid + 1
+				} else {
+					chi = cmid
+				}
+			}
+			cpIdx := max(0, clo-1)
+			cp := secLayout.checkpoints[cpIdx]
+			rawStart = cp.rawIndex
+			curOffset = cp.wrappedOffset
+			inReasoning = cp.inReasoning
+		}
+
+		for rawIdx := rawStart; rawIdx < len(content) && curOffset < endLine; rawIdx++ {
+			rawLine := content[rawIdx]
+			lineStyle := ""
+			if isTranscript {
+				if len(rawLine) > 0 && rawLine[0] == '[' {
+					if style, ok := jobViewTranscriptHeaderStyle(rawLine); ok {
+						lineStyle = style
+						inReasoning = rawLine == "[assistant reasoning]"
+					} else if inReasoning {
+						lineStyle = ansiDim
+					}
+				} else if inReasoning {
+					lineStyle = ansiDim
+				}
+			}
+			// Fast skip for raw lines completely above scroll.
+			if curOffset < scroll {
+				cnt := countJobViewWrappedLines(rawLine, wrapWidth, &c.scratch)
+				if curOffset+cnt <= scroll {
+					curOffset += cnt
+					continue
+				}
+			}
+			expanded := jobViewExpandTabs(rawLine)
+			for wrappedLine, last := range jobViewWrappedLines(expanded, wrapWidth) {
+				if curOffset >= endLine {
+					break
+				}
+				if curOffset >= scroll {
+					lines = append(lines, jobViewStyleLine(
+						sec.Title, expanded, wrappedLine, last, lineStyle, color,
+					))
+				}
+				curOffset++
+			}
+		}
 	}
-	return screen
+
+	if color && len(matches) > 0 && s.query != "" {
+		// Binary search first match >= scroll.
+		mlo, mhi := 0, len(matches)
+		for mlo < mhi {
+			mmid := int(uint(mlo+mhi) >> 1)
+			if matches[mmid] < scroll {
+				mlo = mmid + 1
+			} else {
+				mhi = mmid
+			}
+		}
+		for i := mlo; i < len(matches); i++ {
+			idx := matches[i]
+			if idx >= scroll+len(lines) {
+				break
+			}
+			lines[idx-scroll] = jobViewHighlightMatch(lines[idx-scroll], s.query)
+		}
+	}
+	c.visLines = lines
+	return lines
 }
 
 // handle applies one keypress or escape-sequence action and returns whether the
@@ -431,6 +697,7 @@ func runJobDetailsTUIWithQuitLabel(
 
 	state := newJobViewState(job, sections, quitLabel)
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	var frameRenderer dashboardFrameRenderer
 	draw := func() {
 		width, height, sizeErr := term.GetSize(int(output.Fd()))
 		if sizeErr != nil || width <= 0 {
@@ -440,7 +707,7 @@ func runJobDetailsTUIWithQuitLabel(
 			height = 24
 		}
 		screen := state.screen(width, height, color)
-		fmt.Fprint(output, "\x1b[H", listTerminalFrame(screen.Frame))
+		frameRenderer.writeTo(output, screen.Frame, width, height)
 	}
 	draw()
 
@@ -624,41 +891,80 @@ func renderJobViewScreenWithSearch(
 		scroll = maxScroll
 		body = layoutJobViewBody(sections, width, selected, scroll, bodyHeight, color, search.Query)
 	}
-	end := scroll + len(body.lines)
-
-	var frame strings.Builder
-	title := "Pearl job: " + jobViewText(job.ID)
-	status := job.Status
-	plainTitle := title
-	if len([]rune(title))+len([]rune(status))+1 <= width {
-		plainTitle += strings.Repeat(" ", width-len([]rune(title))-len([]rune(status))) + status
-	}
-	plainTitle = dashboardTruncate(plainTitle, width)
-	if color && strings.HasSuffix(plainTitle, status) {
-		prefix := strings.TrimSuffix(plainTitle, status)
-		fmt.Fprintln(&frame, dashboardPaint(true, ansiBold+ansiCyan, prefix)+
-			dashboardPaint(true, jobStatusColor(status), status))
-	} else {
-		fmt.Fprintln(&frame, plainTitle)
-	}
-	divider := strings.Repeat("─", width)
-	fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, divider))
-	for _, line := range body.lines {
-		fmt.Fprintln(&frame, line)
-	}
-	for row := end - scroll; row < bodyHeight; row++ {
-		fmt.Fprintln(&frame)
-	}
-	fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, divider))
-
-	hint, footerStyle := jobViewFooter(quitLabel, search, len(body.matches))
-	position := fmt.Sprintf("%d-%d/%d", min(scroll+1, body.total), end, body.total)
-	hint = jobViewFooterWithRight(hint, position, width)
-	fmt.Fprintln(&frame, dashboardPaint(color, footerStyle, hint))
+	frame := buildJobViewFrame(job, body.lines, body.total, width, bodyHeight, scroll, color, quitLabel, search, len(body.matches))
 	return jobViewScreen{
-		Frame: frame.String(), TotalLines: body.total, BodyHeight: bodyHeight,
+		Frame: frame, TotalLines: body.total, BodyHeight: bodyHeight,
 		HeaderPositions: body.headers, MatchLines: body.matches,
 	}
+}
+
+func buildJobViewFrame(
+	job store.Job,
+	lines []string,
+	total, width, bodyHeight, scroll int,
+	color bool,
+	quitLabel string,
+	search jobViewSearchState,
+	matchCount int,
+) string {
+	end := scroll + len(lines)
+	var frame strings.Builder
+	frame.Grow((bodyHeight + 4) * (width + 24))
+
+	title := "Pearl job: " + jobViewText(job.ID)
+	status := job.Status
+	titleRunes := utf8.RuneCountInString(title)
+	statusRunes := utf8.RuneCountInString(status)
+	if titleRunes+statusRunes+1 <= width {
+		if color {
+			frame.WriteString(ansiBold + ansiCyan)
+			frame.WriteString(title)
+			writeSpaces(&frame, width-titleRunes-statusRunes)
+			frame.WriteString(ansiReset)
+			writePainted(&frame, true, jobStatusColor(status), status)
+		} else {
+			frame.WriteString(title)
+			writeSpaces(&frame, width-titleRunes-statusRunes)
+			frame.WriteString(status)
+		}
+	} else {
+		plainTitle := dashboardTruncate(title, width)
+		if color && strings.HasSuffix(plainTitle, status) {
+			prefix := strings.TrimSuffix(plainTitle, status)
+			writePainted(&frame, true, ansiBold+ansiCyan, prefix)
+			writePainted(&frame, true, jobStatusColor(status), status)
+		} else {
+			frame.WriteString(plainTitle)
+		}
+	}
+	frame.WriteByte('\n')
+
+	writeJobsListDivider(&frame, width, color)
+	for _, line := range lines {
+		frame.WriteString(line)
+		frame.WriteByte('\n')
+	}
+	for row := end - scroll; row < bodyHeight; row++ {
+		frame.WriteByte('\n')
+	}
+	writeJobsListDivider(&frame, width, color)
+
+	hint, footerStyle := jobViewFooter(quitLabel, search, matchCount)
+	var posBuf [40]byte
+	pos := strconv.AppendInt(posBuf[:0], int64(min(scroll+1, total)), 10)
+	pos = append(pos, '-')
+	pos = strconv.AppendInt(pos, int64(end), 10)
+	pos = append(pos, '/')
+	pos = strconv.AppendInt(pos, int64(total), 10)
+	if color {
+		frame.WriteString(footerStyle)
+	}
+	writeJobViewFooterWithRightBytes(&frame, hint, pos, width)
+	if color {
+		frame.WriteString(ansiReset)
+	}
+	frame.WriteByte('\n')
+	return frame.String()
 }
 
 func jobViewFooter(quitLabel string, search jobViewSearchState, matchCount int) (string, string) {
@@ -689,15 +995,193 @@ func jobViewFooter(quitLabel string, search jobViewSearchState, matchCount int) 
 	return quitLabel + " · ↑/↓ section · Enter toggle · j/k scroll · / search · a all · c close", ansiDim
 }
 
-func jobViewFooterWithRight(hint, right string, width int) string {
-	rightRunes := len([]rune(right))
-	if width > rightRunes+2 {
-		maxHint := width - rightRunes - 1
-		hint = dashboardTruncate(hint, maxHint)
-		padding := width - len([]rune(hint)) - rightRunes
-		return hint + strings.Repeat(" ", max(1, padding)) + right
+var jobViewNoneRecorded = []string{"None recorded"}
+
+func formatJobViewHeader(section *jobViewSection, width int, selected, color bool) string {
+	marker := "▸ "
+	if section.Expanded {
+		marker = "▾ "
 	}
-	return dashboardTruncate(hint, width)
+	header := marker + section.Title
+	if section.Summary != "" {
+		header += "  " + jobViewExpandTabs(section.Summary)
+	}
+	header = dashboardTruncate(header, width)
+	style := ansiBold
+	if selected {
+		style = ansiBold + ansiCyan
+	}
+	return dashboardPaint(color, style, header)
+}
+
+func isASCIIString(s string) bool {
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		if (s[i]|s[i+1]|s[i+2]|s[i+3]|s[i+4]|s[i+5]|s[i+6]|s[i+7])&0x80 != 0 {
+			return false
+		}
+	}
+	for ; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiContainsFold(text string, indent bool, needle []byte) bool {
+	nLen := len(needle)
+	if nLen == 0 {
+		return false
+	}
+	tLen := len(text)
+	totalLen := tLen
+	if indent {
+		totalLen += 2
+	}
+	if nLen > totalLen {
+		return false
+	}
+	if indent && needle[0] == ' ' {
+		// Check matches overlapping the 2-space indent prefix.
+		for start := 0; start < 2 && start+nLen <= totalLen; start++ {
+			matched := true
+			for j := 0; j < nLen; j++ {
+				var c byte
+				if start+j < 2 {
+					c = ' '
+				} else {
+					c = text[start+j-2]
+					if c >= 'A' && c <= 'Z' {
+						c += 'a' - 'A'
+					}
+				}
+				if c != needle[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+	}
+	if nLen > tLen {
+		return false
+	}
+	first := needle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := tLen - nLen
+	for i := 0; i <= limit; i++ {
+		c := text[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < nLen; j++ {
+			b := text[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func countASCIIWrappedLines(data []byte, width int) int {
+	lines := 1
+	for len(data) > width {
+		cut := width
+		for k := width - 1; k > 0; k-- {
+			if data[k] == ' ' || data[k] == '\t' {
+				cut = k
+				break
+			}
+		}
+		next := cut
+		for next < len(data) && (data[next] == ' ' || data[next] == '\t') {
+			next++
+		}
+		data = data[next:]
+		lines++
+	}
+	return lines
+}
+
+func countASCIIWrappedStringLines(value string, width int) int {
+	lines := 1
+	for len(value) > width {
+		cut := width
+		for k := width - 1; k > 0; k-- {
+			if value[k] == ' ' || value[k] == '\t' {
+				cut = k
+				break
+			}
+		}
+		next := cut
+		for next < len(value) && (value[next] == ' ' || value[next] == '\t') {
+			next++
+		}
+		value = value[next:]
+		lines++
+	}
+	return lines
+}
+
+func countJobViewWrappedLines(rawLine string, width int, scratch *[]byte) int {
+	if strings.IndexByte(rawLine, '\t') < 0 {
+		if len(rawLine) <= width {
+			return 1
+		}
+		if isASCIIString(rawLine) {
+			return countASCIIWrappedStringLines(rawLine, width)
+		}
+		count := 0
+		for range jobViewWrappedLines(rawLine, width) {
+			count++
+		}
+		return count
+	}
+	if isASCIIString(rawLine) {
+		tabs := strings.Count(rawLine, "\t")
+		expandedLen := len(rawLine) + 3*tabs
+		if expandedLen <= width {
+			return 1
+		}
+		buf := (*scratch)[:0]
+		if cap(buf) < expandedLen {
+			buf = make([]byte, 0, expandedLen)
+		}
+		rem := rawLine
+		for {
+			idx := strings.IndexByte(rem, '\t')
+			if idx < 0 {
+				buf = append(buf, rem...)
+				break
+			}
+			buf = append(buf, rem[:idx]...)
+			buf = append(buf, "    "...)
+			rem = rem[idx+1:]
+		}
+		*scratch = buf
+		return countASCIIWrappedLines(buf, width)
+	}
+	expanded := jobViewExpandTabs(rawLine)
+	count := 0
+	for range jobViewWrappedLines(expanded, width) {
+		count++
+	}
+	return count
 }
 
 type jobViewBody struct {
@@ -713,33 +1197,71 @@ func layoutJobViewBody(
 	color bool,
 	query string,
 ) jobViewBody {
-	body := jobViewBody{headers: make([]int, 0, len(sections))}
-	needle := jobViewLowerRunes(query)
+	body := jobViewBody{
+		headers: make([]int, 0, len(sections)),
+	}
+	if height > 0 {
+		body.lines = make([]string, 0, min(height, 256))
+	}
+	hasQuery := query != ""
+	var needle []rune
+	var asciiNeedle []byte
+	isASCIIQuery := false
+	if hasQuery {
+		if isASCIIString(query) {
+			isASCIIQuery = true
+			asciiNeedle = make([]byte, len(query))
+			for i := 0; i < len(query); i++ {
+				c := query[i]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				asciiNeedle[i] = c
+			}
+		}
+		needle = jobViewLowerRunes(query)
+	}
 	var plain []rune
+	var scratch []byte
+	wrapWidth := max(1, width-2)
+
 	recordLine := func(text string, indent bool) (visible bool) {
 		index := body.total
 		body.total++
-		if len(needle) > 0 {
-			plain = plain[:0]
-			if indent {
-				plain = append(plain, ' ', ' ')
-			}
-			for _, character := range text {
-				plain = append(plain, unicode.ToLower(character))
-			}
-			if jobViewContainsFold(plain, needle) {
-				body.matches = append(body.matches, index)
+		if hasQuery {
+			if isASCIIQuery && isASCIIString(text) {
+				if asciiContainsFold(text, indent, asciiNeedle) {
+					body.matches = append(body.matches, index)
+				}
+			} else {
+				plain = plain[:0]
+				if indent {
+					plain = append(plain, ' ', ' ')
+				}
+				for _, character := range text {
+					plain = append(plain, unicode.ToLower(character))
+				}
+				if jobViewContainsFold(plain, needle) {
+					body.matches = append(body.matches, index)
+				}
 			}
 		}
 		return index >= scroll && index-scroll < height
 	}
-	for index, section := range sections {
+
+	hasEndScroll := height >= 0 && scroll <= int(^uint(0)>>1)-height
+	endScroll := 0
+	if hasEndScroll {
+		endScroll = scroll + height
+	}
+	for index := range sections {
+		section := &sections[index]
 		body.headers = append(body.headers, body.total)
-		marker := "▸"
+		marker := "▸ "
 		if section.Expanded {
-			marker = "▾"
+			marker = "▾ "
 		}
-		header := marker + " " + section.Title
+		header := marker + section.Title
 		if section.Summary != "" {
 			header += "  " + jobViewExpandTabs(section.Summary)
 		}
@@ -756,21 +1278,40 @@ func layoutJobViewBody(
 		}
 		content := section.Lines
 		if len(content) == 0 {
-			content = []string{"None recorded"}
+			content = jobViewNoneRecorded
 		}
+		isTranscript := section.Title == "Transcript"
 		inReasoning := false
 		for _, rawLine := range content {
-			expanded := jobViewExpandTabs(rawLine)
 			lineStyle := ""
-			if section.Title == "Transcript" {
-				if style, ok := jobViewTranscriptHeaderStyle(expanded); ok {
-					lineStyle = style
-					inReasoning = expanded == "[assistant reasoning]"
+			if isTranscript {
+				if len(rawLine) > 0 && rawLine[0] == '[' {
+					if style, ok := jobViewTranscriptHeaderStyle(rawLine); ok {
+						lineStyle = style
+						inReasoning = rawLine == "[assistant reasoning]"
+					} else if inReasoning {
+						lineStyle = ansiDim
+					}
 				} else if inReasoning {
 					lineStyle = ansiDim
 				}
 			}
-			for wrappedLine, last := range jobViewWrappedLines(expanded, max(1, width-2)) {
+			// Fast path when no search is active and this raw line cannot overlap the visible window.
+			if !hasQuery {
+				if hasEndScroll && body.total >= endScroll {
+					body.total += countJobViewWrappedLines(rawLine, wrapWidth, &scratch)
+					continue
+				}
+				if body.total < scroll {
+					cnt := countJobViewWrappedLines(rawLine, wrapWidth, &scratch)
+					if body.total+cnt <= scroll {
+						body.total += cnt
+						continue
+					}
+				}
+			}
+			expanded := jobViewExpandTabs(rawLine)
+			for wrappedLine, last := range jobViewWrappedLines(expanded, wrapWidth) {
 				if recordLine(wrappedLine, true) {
 					body.lines = append(body.lines, jobViewStyleLine(
 						section.Title, expanded, wrappedLine, last, lineStyle, color,
@@ -779,7 +1320,7 @@ func layoutJobViewBody(
 			}
 		}
 	}
-	if color {
+	if color && len(body.matches) > 0 {
 		for _, index := range body.matches {
 			if index >= scroll && index-scroll < len(body.lines) {
 				body.lines[index-scroll] = jobViewHighlightMatch(body.lines[index-scroll], query)
@@ -1075,6 +1616,31 @@ func jobViewWrapLine(value string, width int) []string {
 func jobViewWrappedLines(line string, width int) iter.Seq2[string, bool] {
 	return func(yield func(string, bool) bool) {
 		value := line
+		if isASCIIString(value) {
+			for len(value) > width {
+				cut := width
+				for k := width - 1; k > 0; k-- {
+					if value[k] == ' ' || value[k] == '\t' {
+						cut = k
+						break
+					}
+				}
+				end := cut
+				for end > 0 && (value[end-1] == ' ' || value[end-1] == '\t') {
+					end--
+				}
+				if !yield(value[:end], false) {
+					return
+				}
+				next := cut
+				for next < len(value) && (value[next] == ' ' || value[next] == '\t') {
+					next++
+				}
+				value = value[next:]
+			}
+			yield(value, true)
+			return
+		}
 		if !utf8.ValidString(value) {
 			value = string([]rune(value))
 		}
@@ -1096,10 +1662,18 @@ func jobViewWrappedLines(line string, width int) iter.Seq2[string, bool] {
 			if space > 0 {
 				cut = space
 			}
-			if !yield(strings.TrimRight(value[:cut], " \t"), false) {
+			end := cut
+			for end > 0 && (value[end-1] == ' ' || value[end-1] == '\t') {
+				end--
+			}
+			if !yield(value[:end], false) {
 				return
 			}
-			value = strings.TrimLeft(value[cut:], " \t")
+			next := cut
+			for next < len(value) && (value[next] == ' ' || value[next] == '\t') {
+				next++
+			}
+			value = value[next:]
 		}
 		yield(value, true)
 	}

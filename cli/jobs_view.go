@@ -590,6 +590,17 @@ func pausedDuration(start, end time.Time, statusEvents []store.Event) time.Durat
 }
 
 func jobViewText(value string) string {
+	clean := true
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= 0x80 || (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return value
+	}
 	return strings.Map(func(character rune) rune {
 		if character == '\n' || character == '\t' {
 			return character

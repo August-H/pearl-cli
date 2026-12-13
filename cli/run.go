@@ -768,8 +768,13 @@ func listArchivedJobs(showAll bool) int {
 	return 0
 }
 
+func appendJobCreatedAt(dst []byte, createdAt time.Time) []byte {
+	return createdAt.Local().AppendFormat(dst, "January 2 3:04pm")
+}
+
 func formatJobCreatedAt(createdAt time.Time) string {
-	return createdAt.Local().Format("January 2 3:04pm")
+	var buf [32]byte
+	return string(appendJobCreatedAt(buf[:0], createdAt))
 }
 
 func jobBoardStatus(status string, color bool) string {
