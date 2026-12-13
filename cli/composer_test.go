@@ -68,7 +68,7 @@ func TestDashboardScopesSuggestionsAndLabelsActiveRun(t *testing.T) {
 	if strings.Contains(output, "foreign-job") {
 		t.Fatal("foreign workspace job leaked into dashboard or suggestions")
 	}
-	for _, want := range []string{"Harness: Pearl", "Harness: Codex", "Tests: passed", "Billing: ChatGPT subscription"} {
+	for _, want := range []string{"Harness: Pearl", "Harness: Codex", "Tests: passed", "Billing: ChatGPT subscription", "Workspace: "} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("missing %q: %s", want, output)
 		}
