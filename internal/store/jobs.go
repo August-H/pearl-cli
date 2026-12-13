@@ -252,11 +252,28 @@ func (s *Store) GetJob(ctx context.Context, id string) (Job, error) {
 	return job, err
 }
 
+func (s *Store) JobStatus(ctx context.Context, id string) (string, error) {
+	var status string
+	err := s.db.QueryRowContext(ctx, "SELECT status FROM jobs WHERE id = ?", id).Scan(&status)
+	if isNotFound(err) {
+		return "", fmt.Errorf("job %q not found", id)
+	}
+	return status, err
+}
+
 func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 	return s.ListJobsPage(ctx, limit, 0)
 }
 
 func (s *Store) ListJobsPage(ctx context.Context, limit, offset int) ([]Job, error) {
+	return s.listJobsPage(ctx, limit, offset, jobColumns)
+}
+
+func (s *Store) ListJobSummaries(ctx context.Context, limit, offset int) ([]Job, error) {
+	return s.listJobsPage(ctx, limit, offset, jobSummaryColumns)
+}
+
+func (s *Store) listJobsPage(ctx context.Context, limit, offset int, columns string) ([]Job, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
@@ -264,7 +281,7 @@ func (s *Store) ListJobsPage(ctx context.Context, limit, offset int) ([]Job, err
 		offset = 0
 	}
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT "+jobColumns+" FROM jobs WHERE archived_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+		"SELECT "+columns+" FROM jobs WHERE archived_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
 		limit, offset)
 	if err != nil {
 		return nil, err
@@ -279,13 +296,21 @@ const (
 )
 
 func (s *Store) ListArchivedJobs(ctx context.Context, limit int) ([]Job, error) {
+	return s.listArchivedJobs(ctx, limit, jobColumns)
+}
+
+func (s *Store) ListArchivedJobSummaries(ctx context.Context, limit int) ([]Job, error) {
+	return s.listArchivedJobs(ctx, limit, jobSummaryColumns)
+}
+
+func (s *Store) listArchivedJobs(ctx context.Context, limit int, columns string) ([]Job, error) {
 	if limit <= 0 {
 		limit = 50
 	} else if limit > 500 {
 		limit = 500
 	}
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT "+jobColumns+" FROM jobs WHERE archived_at IS NOT NULL ORDER BY archived_at DESC LIMIT ?",
+		"SELECT "+columns+" FROM jobs WHERE archived_at IS NOT NULL ORDER BY archived_at DESC LIMIT ?",
 		limit)
 	if err != nil {
 		return nil, err
@@ -1112,6 +1137,15 @@ WHERE job_id = ? AND type = ? ORDER BY sequence LIMIT ?`, jobID, eventType, maxE
 		events = append(events, event)
 	}
 	return events, rows.Err()
+}
+
+func (s *Store) LoadTranscriptText(ctx context.Context, jobID string) (string, error) {
+	var transcript string
+	err := s.db.QueryRowContext(ctx, "SELECT COALESCE(CAST(transcript AS TEXT), '') FROM jobs WHERE id = ?", jobID).Scan(&transcript)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("job %q not found", jobID)
+	}
+	return transcript, err
 }
 
 func (s *Store) LoadTranscript(ctx context.Context, jobID string) ([]byte, error) {

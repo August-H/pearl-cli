@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -65,6 +67,41 @@ type jobDetails struct {
 	StatusEvents   []store.Event         `json:"status_events"`
 	Models         []string              `json:"models"`
 	ChangeRuns     []store.JobChangeRun  `json:"change_runs,omitempty"`
+}
+
+type jobViewResponse struct {
+	jobDetails
+	sections []jobViewSection
+}
+
+func (view *jobViewResponse) readStream(response *http.Response) error {
+	_, params, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil {
+		return err
+	}
+	stream := multipart.NewReader(response.Body, params["boundary"])
+	metadata, err := stream.NextPart()
+	if err != nil {
+		return err
+	}
+	if err := json.NewDecoder(metadata).Decode(&view.jobDetails); err != nil {
+		return err
+	}
+	transcript, err := stream.NextPart()
+	if err != nil {
+		return err
+	}
+	view.sections, err = buildJobViewSectionsFrom(view.jobDetails, transcript)
+	if err != nil {
+		return err
+	}
+	if _, err := stream.NextPart(); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected part after job transcript")
+		}
+		return err
+	}
+	return nil
 }
 
 func newDaemonClient() (*daemonClient, error) {
@@ -127,6 +164,9 @@ func (c *daemonClient) request(
 	}
 	if output == nil || response.StatusCode == http.StatusNoContent {
 		return nil
+	}
+	if view, ok := output.(*jobViewResponse); ok && strings.HasPrefix(response.Header.Get("Content-Type"), "multipart/mixed;") {
+		return view.readStream(response)
 	}
 	if tag := response.Header.Get("ETag"); method == http.MethodGet && tag != "" {
 		data, err := io.ReadAll(io.LimitReader(response.Body, maxSnapshotBytes+1))
@@ -205,12 +245,19 @@ func (c *daemonClient) deleteFolder(ctx context.Context, name string) error {
 }
 
 func (c *daemonClient) jobs(ctx context.Context) ([]store.Job, error) {
+	return c.listJobs(ctx, true)
+}
+
+func (c *daemonClient) listJobs(ctx context.Context, summary bool) ([]store.Job, error) {
 	const pageSize = 500
 	var jobs []store.Job
 	for offset := 0; ; offset += pageSize {
 		var page []store.Job
 		path := "/v1/jobs?limit=" + strconv.Itoa(pageSize) +
 			"&offset=" + strconv.Itoa(offset)
+		if summary {
+			path += "&view=summary"
+		}
 		if err := c.request(ctx, http.MethodGet, path, nil, &page); err != nil {
 			return nil, err
 		}
@@ -219,7 +266,11 @@ func (c *daemonClient) jobs(ctx context.Context) ([]store.Job, error) {
 				"running Pearl daemon does not support paginated job lists; run `pearl daemon restart`",
 			)
 		}
-		jobs = append(jobs, page...)
+		if offset == 0 {
+			jobs = page
+		} else {
+			jobs = append(jobs, page...)
+		}
 		if len(page) < pageSize {
 			return jobs, nil
 		}
@@ -227,8 +278,16 @@ func (c *daemonClient) jobs(ctx context.Context) ([]store.Job, error) {
 }
 
 func (c *daemonClient) archivedJobs(ctx context.Context) ([]store.Job, error) {
+	return c.listArchivedJobs(ctx, true)
+}
+
+func (c *daemonClient) listArchivedJobs(ctx context.Context, summary bool) ([]store.Job, error) {
 	var jobs []store.Job
-	err := c.request(ctx, http.MethodGet, "/v1/archive", nil, &jobs)
+	path := "/v1/archive"
+	if summary {
+		path += "?view=summary"
+	}
+	err := c.request(ctx, http.MethodGet, path, nil, &jobs)
 	return jobs, err
 }
 
@@ -286,6 +345,16 @@ func (c *daemonClient) jobDetails(ctx context.Context, id string) (jobDetails, e
 		&details,
 	)
 	return details, err
+}
+
+func (c *daemonClient) jobView(ctx context.Context, id string) (jobDetails, []jobViewSection, error) {
+	var view jobViewResponse
+	path := "/v1/jobs/" + url.PathEscape(id) + "/details?view=stream"
+	err := c.request(ctx, http.MethodGet, path, nil, &view)
+	if err == nil && view.sections == nil {
+		view.sections, err = buildJobViewSections(view.jobDetails)
+	}
+	return view.jobDetails, view.sections, err
 }
 
 func (c *daemonClient) jobAction(ctx context.Context, id, action string) (store.Job, error) {

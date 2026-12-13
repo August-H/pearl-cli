@@ -43,6 +43,44 @@ func TestJobsListScreenIsSelectableScrollableAndColored(t *testing.T) {
 	}
 }
 
+func BenchmarkJobsListLongPrompts(b *testing.B) {
+	jobs := make([]store.Job, 1000)
+	prompt := strings.Repeat("Run tests for this project\n", 1000)
+	for index := range jobs {
+		jobs[index] = store.Job{ID: fmt.Sprintf("job-%d", index), Prompt: prompt, Status: store.JobPending}
+	}
+	state := newJobsListState(jobs, jobsListMode{})
+	b.ReportAllocs()
+	for b.Loop() {
+		state.screen(90, 24, true)
+	}
+}
+
+func TestJobsListFilterDropsReplacedAndArchivedRows(t *testing.T) {
+	state := newJobsListState([]store.Job{{ID: "old", Prompt: "Match"}}, jobsListMode{
+		allowActions: true,
+		archiveJob:   func(string) error { return nil },
+	})
+	state.filter = "match"
+	state.applyFilter()
+	jobs := []store.Job{
+		{ID: "first", Prompt: strings.Repeat("unrelated ", 100) + "MATCH"},
+		{ID: "second", Prompt: "other"},
+	}
+	state.setJobs(jobs, nil)
+	if len(state.entries) != 1 || state.entries[0].job != &jobs[0] {
+		t.Fatal("filter did not use the full prompt in the new snapshot")
+	}
+	state.archiveSelected()
+	if len(state.entries) != 0 || jobs[1].ID != "" {
+		t.Fatal("archive left a visible row or stale backing job")
+	}
+	state.handle(escapeKey, "", time.Now())
+	if len(state.entries) != 1 || state.entries[0].job.ID != "second" || state.entries[0].job != &jobs[0] {
+		t.Fatal("clearing the filter restored stale rows")
+	}
+}
+
 func TestJobsListFooterShowsTheSelectedSpaceAction(t *testing.T) {
 	tests := []struct {
 		status string

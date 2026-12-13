@@ -885,14 +885,8 @@ func autonomousTUILoop(
 					break
 				}
 				requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
-				details, err := client.jobDetails(requestContext, job.ID)
+				details, sections, err := client.jobView(requestContext, job.ID)
 				cancel()
-				if err != nil {
-					screen.loadErr = err
-					draw(false)
-					break
-				}
-				sections, err := buildJobViewSections(details)
 				if err != nil {
 					screen.loadErr = err
 					draw(false)

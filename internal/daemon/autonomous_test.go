@@ -544,6 +544,7 @@ func TestReadClaudeStreamPassesOnWordsAndReturnsTheResult(t *testing.T) {
 		`not json`,
 		`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"there"}}}`,
 		`{"type":"result","subtype":"success","result":"Hello there"}`,
+		strings.Repeat("trailing logs", 1<<14),
 	}, "\n") + "\n"
 	var words []string
 	result, err := readClaudeStream(strings.NewReader(stream), func(kind, text string) { words = append(words, kind+":"+text) })

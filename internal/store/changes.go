@@ -95,11 +95,43 @@ type OpenChangeRun struct {
 	Report        workspacechanges.Report
 }
 
+// Decode while the driver's BLOB is valid. Scanning into []byte first would
+// make database/sql copy the entire encoded workspace before decoding it.
+type changeBaseline struct {
+	snapshot *workspacechanges.Snapshot
+}
+
+func (baseline *changeBaseline) Scan(value any) error {
+	switch data := value.(type) {
+	case nil:
+		baseline.snapshot = nil
+		return nil
+	case []byte:
+		return json.Unmarshal(data, &baseline.snapshot)
+	case string:
+		return json.Unmarshal([]byte(data), &baseline.snapshot)
+	default:
+		return fmt.Errorf("unexpected change baseline type %T", value)
+	}
+}
+
+// LoadChangeBaseline returns the starting files for one unfinished run, or
+// nil when capturing the starting files failed.
+func (s *Store) LoadChangeBaseline(ctx context.Context, id int64) (*workspacechanges.Snapshot, error) {
+	var baseline changeBaseline
+	err := s.db.QueryRowContext(ctx, `SELECT baseline FROM job_change_runs WHERE id = ? AND finished_at IS NULL`, id).Scan(&baseline)
+	if err != nil {
+		return nil, fmt.Errorf("load change baseline %d: %w", id, err)
+	}
+	return baseline.snapshot, nil
+}
+
 // NextOpenChangeRun loads just one baseline, keeping recovery memory bounded
 // even if many sessions were interrupted together.
 func (s *Store) NextOpenChangeRun(ctx context.Context) (OpenChangeRun, bool, error) {
 	var run OpenChangeRun
-	var baseline, report []byte
+	var baseline changeBaseline
+	var report []byte
 	err := s.db.QueryRowContext(ctx, `SELECT capture.id,
 CASE WHEN jobs.worktree_path <> '' THEN jobs.worktree_path ELSE jobs.workspace_root END,
 capture.baseline, capture.report
@@ -111,11 +143,7 @@ WHERE capture.finished_at IS NULL ORDER BY capture.id LIMIT 1`).Scan(&run.ID, &r
 	if err != nil {
 		return run, false, err
 	}
-	if len(baseline) > 0 {
-		if err := json.Unmarshal(baseline, &run.Baseline); err != nil {
-			return run, false, err
-		}
-	}
+	run.Baseline = baseline.snapshot
 	if err := json.Unmarshal(report, &run.Report); err != nil {
 		return run, false, err
 	}

@@ -394,6 +394,59 @@ func TestDashboardHistoryRecallsSentCommandsNewestFirst(t *testing.T) {
 	}
 }
 
+func TestDashboardHistoryEvictsOldCommands(t *testing.T) {
+	var history dashboardHistory
+	for index := range dashboardHistoryLimit + 3 {
+		history.add(fmt.Sprintf("job %d", index))
+	}
+	for index := dashboardHistoryLimit + 2; index >= 3; index-- {
+		if command, ok := history.previous(); !ok || command != fmt.Sprintf("job %d", index) {
+			t.Fatalf("history at %d = %q, %v", index, command, ok)
+		}
+	}
+	if command, _ := history.previous(); command != "job 3" {
+		t.Fatalf("oldest retained command = %q", command)
+	}
+}
+
+func TestDashboardWorkspaceJobsScopesWithoutMutatingSnapshot(t *testing.T) {
+	root := resolveWorkspacePath(t.TempDir())
+	jobs := []store.Job{
+		{ID: "one", WorkspaceRoot: root},
+		{ID: "two", WorkspaceRoot: t.TempDir()},
+		{ID: "three", WorkspaceRoot: filepath.Join(root, "nested")},
+		{ID: "four", WorkspaceRoot: root},
+	}
+	scoped := filterJobsForWorkspace(jobs, root)
+	if len(scoped) != 3 || scoped[0].ID != "one" || scoped[1].ID != "three" || scoped[2].ID != "four" || jobs[1].ID != "two" {
+		t.Fatalf("unexpected scoped jobs: %+v", scoped)
+	}
+	if all := filterJobsForWorkspace(scoped, root); &all[0] != &scoped[0] {
+		t.Fatal("a fully scoped snapshot should not be copied")
+	}
+}
+
+func TestDashboardTextPrefixPreservesDisplayTruncation(t *testing.T) {
+	value := "\x1b\t こんにちは\n\u2003  world\x00🌏  "
+	plain := "こんにちは world 🌏"
+	if got := dashboardText(value); got != plain {
+		t.Fatalf("normalized text = %q", got)
+	}
+	runes := []rune(plain)
+	for width := 0; width <= len(runes)+1; width++ {
+		want := plain
+		if width < len(runes) {
+			want = string(runes[:width])
+			if width > 3 {
+				want = string(runes[:width-3]) + "..."
+			}
+		}
+		if got := dashboardTruncate(dashboardTextPrefix(value, width+1), width); got != want {
+			t.Fatalf("width %d: got %q, want %q", width, got, want)
+		}
+	}
+}
+
 func TestRenderDashboardComposerShowsModelBelowInputBox(t *testing.T) {
 	for _, color := range []bool{false, true} {
 		output := renderDashboardComposer(nil, "", "", 80, color, 0, false,
@@ -851,6 +904,29 @@ func TestRenderDashboardLimitsVisibleCommandOutput(t *testing.T) {
 	}
 	if visible[0] != "... 3 earlier lines" || visible[1] != "line 4" {
 		t.Fatalf("visible command output starts with %#v", visible[:2])
+	}
+}
+
+func BenchmarkDashboardOutputLinesDense(b *testing.B) {
+	output := strings.Repeat("x\n", dashboardCommandBufferLimit/2)
+	b.ReportAllocs()
+	for b.Loop() {
+		dashboardCommandOutputLines(output)
+	}
+}
+
+func TestDashboardOutputRetainsTailAndBlankLines(t *testing.T) {
+	chunk := strings.Repeat("x", dashboardCommandBufferLimit)
+	if got := dashboardAppendCommandOutput("old", "prefix"+chunk); got != chunk {
+		t.Fatal("oversized write did not retain the last bufferful")
+	}
+	if got := dashboardAppendCommandOutput(chunk, "end"); got != chunk[3:]+"end" {
+		t.Fatal("append did not retain the newest bytes across writes")
+	}
+	output := strings.Repeat("hidden\r\n", 7) + "\r" + strings.Repeat("line\n", dashboardCommandOutputLimit-1) + "\r\n"
+	lines := dashboardCommandOutputLines(output)
+	if len(lines) != dashboardCommandOutputLimit+1 || lines[0] != "... 7 earlier lines" || lines[1] != "" || lines[2] != "line" {
+		t.Fatalf("visible tail = %q", lines)
 	}
 }
 

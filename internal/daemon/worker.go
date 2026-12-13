@@ -271,7 +271,7 @@ func (m *Manager) runJob(parent context.Context, job store.Job) {
 	if captureErr != nil {
 		err = errors.Join(err, fmt.Errorf("save workspace changes: %w", captureErr))
 	}
-	if cleanupWorktree {
+	if cleanupWorktree && captureErr == nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		_ = m.worktrees.Cleanup(cleanupCtx, job.WorkspaceRoot, wt.Root, wt.Branch)
 		cleanupCancel()
@@ -315,7 +315,7 @@ func (m *Manager) runJob(parent context.Context, job store.Job) {
 			errorText = "Pearl stopped while this job was running"
 		} else {
 			status = store.JobCancelled
-			if job.UseWorktree && wt.Root != "" {
+			if captureErr == nil && job.UseWorktree && wt.Root != "" {
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 				_ = m.worktrees.Cleanup(cleanupCtx, job.WorkspaceRoot, wt.Root, wt.Branch)
 				cleanupCancel()

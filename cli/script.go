@@ -76,9 +76,9 @@ func runJSONCommand(args []string) int {
 		}
 		var jobs []store.Job
 		if args[0] == "archive" {
-			jobs, err = client.archivedJobs(ctx)
+			jobs, err = client.listArchivedJobs(ctx, false)
 		} else {
-			jobs, err = client.jobs(ctx)
+			jobs, err = client.listJobs(ctx, false)
 		}
 		if err != nil {
 			return write(nil, err)

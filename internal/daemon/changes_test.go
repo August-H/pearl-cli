@@ -128,6 +128,50 @@ func TestRetryDiffExcludesInterveningEdits(t *testing.T) {
 	}
 }
 
+func TestActiveJobsReleaseAndReloadTheirOwnBaselines(t *testing.T) {
+	state, err := store.Open(filepath.Join(t.TempDir(), "pearl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	manager := NewManager(state, nil)
+	ctx := t.Context()
+	start := func(original string) (store.Job, store.OpenChangeRun) {
+		t.Helper()
+		job, err := state.CreateJob(ctx, "edit", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(job.WorkspaceRoot, "file.txt")
+		if err := os.WriteFile(path, []byte(original+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run, err := manager.beginChanges(ctx, job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.Baseline != nil {
+			t.Fatal("active job kept a saved snapshot in memory")
+		}
+		return job, run
+	}
+	_, first := start("first")
+	job, second := start("second")
+	if err := os.WriteFile(filepath.Join(job.WorkspaceRoot, "file.txt"), []byte("updated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishChanges(state, second, false); err != nil {
+		t.Fatal(err)
+	}
+	reports, err := state.ListChangeRuns(ctx, job.ID)
+	if err != nil || len(reports) != 1 || len(reports[0].Report.Changes) != 1 || !strings.Contains(reports[0].Report.Changes[0].Diff, "-second\n+updated\n") {
+		t.Fatalf("wrong baseline: reports = %+v, err = %v", reports, err)
+	}
+	if err := finishChanges(state, first, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRecoveryFinishesSavedSnapshotsAndReleasesBaseline(t *testing.T) {
 	state, err := store.Open(filepath.Join(t.TempDir(), "pearl.db"))
 	if err != nil {

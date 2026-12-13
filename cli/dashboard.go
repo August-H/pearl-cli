@@ -125,10 +125,11 @@ func (history *dashboardHistory) add(command string) {
 	if command == "" || len(history.entries) > 0 && history.entries[len(history.entries)-1] == command {
 		return
 	}
-	history.entries = append(history.entries, command)
-	if len(history.entries) > dashboardHistoryLimit {
-		history.entries = history.entries[len(history.entries)-dashboardHistoryLimit:]
+	if len(history.entries) == dashboardHistoryLimit {
+		copy(history.entries, history.entries[1:])
+		history.entries = history.entries[:dashboardHistoryLimit-1]
 	}
+	history.entries = append(history.entries, command)
 }
 
 // previousFrom returns the next older command, saving draft when entering history.
@@ -305,6 +306,7 @@ type dashboardJobsView struct {
 	archived       bool
 	showAll        bool
 	folder         string
+	entries        []jobsListEntry
 	selected       int
 	scroll         int
 	bodyHeight     int
@@ -521,28 +523,14 @@ func dashboardLoop(
 	var modelView *modelPickerState
 	var responseView *responseEditor
 	dashboardWorkspace := currentWorkspace()
-	var jobsLock sync.RWMutex
 	var jobs []store.Job
+	var workspaceJobs []store.Job
 	var archivedJobs []store.Job
 	var loadErr error
-	var archiveLoadErr error
-	loadJobs := func(archived bool) ([]store.Job, error) {
-		jobsLock.RLock()
-		defer jobsLock.RUnlock()
-		if archived {
-			return append([]store.Job(nil), archivedJobs...), archiveLoadErr
-		}
-		return append([]store.Job(nil), jobs...), loadErr
-	}
 	var folders []store.Folder
-	loadFolders := func() []store.Folder {
-		jobsLock.RLock()
-		defer jobsLock.RUnlock()
-		return append([]store.Folder(nil), folders...)
-	}
 	findFolder := func(name string) (store.Folder, bool) {
-		jobsLock.RLock()
-		defer jobsLock.RUnlock()
+		inputLock.Lock()
+		defer inputLock.Unlock()
 		for _, folder := range folders {
 			if folder.Name == name {
 				return folder, true
@@ -550,19 +538,20 @@ func dashboardLoop(
 		}
 		return store.Folder{}, false
 	}
-	entriesSnapshot := func(archived, showAll bool, openFolder string) []jobsListEntry {
-		loaded, _ := loadJobs(archived)
+	listEntries := func() []jobsListEntry {
+		if jobsView.entries != nil {
+			return jobsView.entries
+		}
 		workspace := dashboardWorkspace
-		if showAll {
+		if jobsView.showAll {
 			workspace = ""
 		}
-		if archived {
-			return buildJobsListEntries(loaded, nil, workspace, "")
+		if jobsView.archived {
+			jobsView.entries = buildJobsListEntries(archivedJobs, nil, workspace, "")
+		} else {
+			jobsView.entries = buildJobsListEntries(jobs, folders, workspace, jobsView.folder)
 		}
-		jobsLock.RLock()
-		loadedFolders := append([]store.Folder(nil), folders...)
-		jobsLock.RUnlock()
-		return buildJobsListEntries(loaded, loadedFolders, workspace, openFolder)
+		return jobsView.entries
 	}
 	draw := func(refreshJobs bool) {
 		renderLock.Lock()
@@ -573,8 +562,6 @@ func dashboardLoop(
 			return
 		}
 		archiveOpen := jobsView.open && jobsView.archived
-		jobsShowAll := jobsView.showAll
-		openFolder := jobsView.folder
 		autonomousID := ""
 		if autonomousView != nil {
 			autonomousID = autonomousView.sessionID
@@ -612,7 +599,12 @@ func dashboardLoop(
 					loadedFolders, foldersErr = client.folders(requestContext)
 				}
 				cancel()
-				jobsLock.Lock()
+				var scoped []store.Job
+				if !archiveOpen && loadedErr == nil {
+					scoped = filterJobsForWorkspace(loadedJobs, dashboardWorkspace)
+				}
+				inputLock.Lock()
+				jobsView.entries = nil
 				if !archiveOpen && foldersErr == nil {
 					folders = loadedFolders
 				}
@@ -620,22 +612,28 @@ func dashboardLoop(
 					if loadedErr == nil {
 						archivedJobs = loadedJobs
 					}
-					archiveLoadErr = loadedErr
 				} else {
 					if loadedErr == nil {
 						jobs = loadedJobs
+						workspaceJobs = scoped
 					}
+					inbox = newDashboardInbox(scoped, inboxSelection)
+					if len(inbox.jobs) == 0 || inbox.jobs[inbox.selected].ID != inboxSelection {
+						inboxSelection = ""
+					}
+					inboxNavigation.selected = inbox.selected
 					loadErr = loadedErr
 				}
-				jobsLock.Unlock()
+				inputLock.Unlock()
 			}
 		}
-		boardJobs, visibleLoadErr := loadJobs(archiveOpen)
-		boardJobs = filterJobsForWorkspace(boardJobs, dashboardWorkspace)
-		visibleEntries := entriesSnapshot(archiveOpen, jobsShowAll, openFolder)
 		width := readWidth()
 		height := dashboardHeight(input)
 		inputLock.Lock()
+		if !jobsView.open {
+			jobsView.entries = nil
+			archivedJobs = nil
+		}
 		wantMouse := modelView != nil || autonomousFormView != nil || jobsView.open ||
 			autonomousView != nil && autonomousView.screen.showReasoning ||
 			jobDetailsView == nil && autonomousView == nil && mouseScroll
@@ -704,6 +702,9 @@ func dashboardLoop(
 			return
 		}
 		if jobsView.open {
+			visibleEntries := listEntries()
+			jobsShowAll := jobsView.showAll
+			openFolder := jobsView.folder
 			bodyHeight := max(3, height-5)
 			if len(visibleEntries) == 0 {
 				jobsView.selected, jobsView.scroll = 0, 0
@@ -721,7 +722,7 @@ func dashboardLoop(
 			footer := jobsListEntriesFooter(
 				visibleEntries, jobsView.selected, "Esc back", !jobsView.archived, openFolder,
 			)
-			if jobsView.confirmArchive && len(visibleEntries) > 0 {
+			if jobsView.confirmArchive && len(visibleEntries) > 0 && !visibleEntries[jobsView.selected].isFolder() {
 				footer = fmt.Sprintf(
 					"Archive %s? y confirm · n cancel",
 					jobViewText(visibleEntries[jobsView.selected].job.ID),
@@ -750,7 +751,7 @@ func dashboardLoop(
 			fmt.Fprint(output, frameRenderer.render(screen.Frame, width, height))
 			return
 		}
-		visibleFolders := loadFolders()
+		boardJobs, visibleLoadErr := workspaceJobs, loadErr
 		visibleCommand := commandInput.text
 		visibleCursor := commandInput.cursor
 		visibleNotice := notice
@@ -763,17 +764,12 @@ func dashboardLoop(
 		visibleCommandView.provider = currentBillingProvider
 		visibleCommandView.harness = currentHarness
 		visibleCommandView.workspace = dashboardWorkspace
-		visibleCommandView.folders = visibleFolders
+		visibleCommandView.folders = folders
 		visibleCommandView.noticeLevel = visibleNotice.level
 		visibleCommandView.subscriptions = subscriptionWarnings
 		if visibleLoadErr != nil {
 			boardJobs = nil
 		}
-		inbox = newDashboardInbox(boardJobs, inboxSelection)
-		if len(inbox.jobs) == 0 || inbox.jobs[inbox.selected].ID != inboxSelection {
-			inboxSelection = ""
-		}
-		inboxNavigation.selected = inbox.selected
 		visibleInbox := inbox
 		inputLock.Unlock()
 		body, composer := visibleInbox.parts(
@@ -932,15 +928,6 @@ func dashboardLoop(
 			}
 			escapeSequence = ""
 			inputLock.Lock()
-			snapshotArchived := jobsView.open && jobsView.archived
-			snapshotShowAll := jobsView.showAll
-			snapshotFolder := jobsView.folder
-			inputLock.Unlock()
-			suggestionJobs, _ := loadJobs(false)
-			suggestionJobs = filterJobsForWorkspace(suggestionJobs, dashboardWorkspace)
-			suggestionFolders := loadFolders()
-			listEntries := entriesSnapshot(snapshotArchived, snapshotShowAll, snapshotFolder)
-			inputLock.Lock()
 			switch {
 			case responseView != nil:
 				responseView.applyAction(action, readWidth())
@@ -962,7 +949,7 @@ func dashboardLoop(
 			case jobDetailsView != nil:
 				dashboardApplyJobDetailsAction(jobDetailsView, action)
 			case jobsView.open:
-				if !dashboardApplyJobsViewAction(&jobsView, action, len(listEntries)) {
+				if !dashboardApplyJobsViewAction(&jobsView, action, len(listEntries())) {
 					inputLock.Unlock()
 					continue
 				}
@@ -970,13 +957,14 @@ func dashboardLoop(
 				mouseScroll = !mouseScroll
 			case inbox.focused(commandView, commandInput.text) && !history.browsing:
 				if dashboardApplyJobsViewAction(&inboxNavigation, action, len(inbox.jobs)) {
-					inboxSelection = inbox.jobs[inboxNavigation.selected].ID
+					inbox.selected = inboxNavigation.selected
+					inboxSelection = inbox.jobs[inbox.selected].ID
 					notice = dashboardNotice{}
 				}
 			default:
 				dashboardApplyComposerAction(
 					action, max(1, readWidth()-7),
-					&commandInput, &history, &bodyScroll, &selectedSuggestion, &notice, suggestionJobs, suggestionFolders...,
+					&commandInput, &history, &bodyScroll, &selectedSuggestion, &notice, workspaceJobs, folders...,
 				)
 			}
 			inputLock.Unlock()
@@ -1038,15 +1026,6 @@ func dashboardLoop(
 			character = '\r'
 		}
 
-		inputLock.Lock()
-		snapshotArchived := jobsView.open && jobsView.archived
-		snapshotShowAll := jobsView.showAll
-		snapshotFolder := jobsView.folder
-		inputLock.Unlock()
-		suggestionJobs, _ := loadJobs(false)
-		suggestionJobs = filterJobsForWorkspace(suggestionJobs, dashboardWorkspace)
-		suggestionFolders := loadFolders()
-		navigationEntries := entriesSnapshot(snapshotArchived, snapshotShowAll, snapshotFolder)
 		inputLock.Lock()
 		if responseView != nil {
 			editor := responseView
@@ -1221,6 +1200,7 @@ func dashboardLoop(
 			continue
 		}
 		if jobsView.open {
+			navigationEntries := listEntries()
 			if jobsView.confirmArchive {
 				archiveJobID := ""
 				switch character {
@@ -1277,7 +1257,8 @@ func dashboardLoop(
 				closed := jobsView.folder
 				jobsView.folder, jobsView.notice = "", ""
 				jobsView.selected, jobsView.scroll = 0, 0
-				for index, entry := range entriesSnapshot(snapshotArchived, snapshotShowAll, "") {
+				jobsView.entries = nil
+				for index, entry := range listEntries() {
 					if entry.isFolder() && entry.folder.Name == closed {
 						jobsView.selected = index
 					}
@@ -1286,6 +1267,7 @@ func dashboardLoop(
 				jobsView.open, jobsView.folder = false, ""
 			case 'a', 'A':
 				jobsView.showAll = !jobsView.showAll
+				jobsView.entries = nil
 				jobsView.selected, jobsView.scroll = 0, 0
 				jobsView.notice = ""
 				refreshAfterToggle = true
@@ -1300,7 +1282,7 @@ func dashboardLoop(
 				}
 				if selectedEntry.isFolder() {
 					preload(jobsListFolderJobCommand(selectedEntry.folder.Name))
-				} else if command := jobsListPreloadCommand(selectedEntry.job); command != "" {
+				} else if command := jobsListPreloadCommand(*selectedEntry.job); command != "" {
 					preload(command)
 				}
 			case 'n':
@@ -1330,6 +1312,7 @@ func dashboardLoop(
 				}
 				if selectedEntry.isFolder() {
 					jobsView.folder = selectedEntry.folder.Name
+					jobsView.entries = nil
 					jobsView.selected, jobsView.scroll, jobsView.notice = 0, 0, ""
 				} else {
 					openJobID = selectedEntry.job.ID
@@ -1375,12 +1358,8 @@ func dashboardLoop(
 			}
 			if openJobID != "" {
 				requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
-				details, detailsErr := client.jobDetails(requestContext, openJobID)
+				details, sections, detailsErr := client.jobView(requestContext, openJobID)
 				cancel()
-				var sections []jobViewSection
-				if detailsErr == nil {
-					sections, detailsErr = buildJobViewSections(details)
-				}
 				inputLock.Lock()
 				if detailsErr != nil {
 					jobsView.open = false
@@ -1481,7 +1460,7 @@ func dashboardLoop(
 			selectedSuggestion = 0
 		case '\t':
 			commandInput.set(dashboardFillSuggestionWithContext(
-				commandInput.text, selectedSuggestion, suggestionJobs, suggestionFolders,
+				commandInput.text, selectedSuggestion, workspaceJobs, folders,
 			))
 			selectedSuggestion = 0
 		case 21:
@@ -1623,12 +1602,8 @@ func dashboardLoop(
 					inputLock.Unlock()
 
 					requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
-					details, detailsErr := client.jobDetails(requestContext, jobID)
+					details, sections, detailsErr := client.jobView(requestContext, jobID)
 					cancel()
-					var sections []jobViewSection
-					if detailsErr == nil {
-						sections, detailsErr = buildJobViewSections(details)
-					}
 					inputLock.Lock()
 					if detailsErr != nil {
 						notice = errorNotice("Jobs: " + detailsErr.Error())
@@ -1977,11 +1952,11 @@ func dashboardCommandEnvironment() []string {
 }
 
 func dashboardAppendCommandOutput(current, value string) string {
-	current += value
-	if len(current) > dashboardCommandBufferLimit {
-		current = current[len(current)-dashboardCommandBufferLimit:]
+	if len(value) > dashboardCommandBufferLimit {
+		return strings.Clone(value[len(value)-dashboardCommandBufferLimit:])
 	}
-	return current
+	keep := min(len(current), dashboardCommandBufferLimit-len(value))
+	return current[len(current)-keep:] + value
 }
 
 func dashboardCommandSuggestions(value string) []dashboardCommandSuggestion {
@@ -2358,10 +2333,11 @@ func dashboardJobIDSuggestions(
 		return nil
 	}
 	query := strings.ToLower(strings.Trim(remainder, "\"'"))
-	prefixMatches := make([]store.Job, 0, len(jobs))
-	substringMatches := make([]store.Job, 0)
-	for _, job := range jobs {
-		if !picker.include(job) {
+	prefixMatches := make([]*store.Job, 0, len(jobs))
+	var substringMatches []*store.Job
+	for index := range jobs {
+		job := &jobs[index]
+		if !picker.include(*job) {
 			continue
 		}
 		matched, isPrefix := dashboardMatchJobID(job.ID, query)
@@ -2375,8 +2351,8 @@ func dashboardJobIDSuggestions(
 		}
 	}
 	if picker.rank != nil {
-		rankSort := func(a, b store.Job) int {
-			return picker.rank(a) - picker.rank(b)
+		rankSort := func(left, right *store.Job) int {
+			return picker.rank(*left) - picker.rank(*right)
 		}
 		slices.SortStableFunc(prefixMatches, rankSort)
 		slices.SortStableFunc(substringMatches, rankSort)
@@ -2387,7 +2363,7 @@ func dashboardJobIDSuggestions(
 		suggestions = append(suggestions, dashboardCommandSuggestion{
 			usage:       job.ID,
 			completion:  command + " " + dashboardEscapeCommandArgument(job.ID) + picker.suffix,
-			description: picker.describe(job),
+			description: picker.describe(*job),
 		})
 	}
 	if len(suggestions) == 0 && query == "" {
@@ -3047,18 +3023,23 @@ func dashboardCommandPrintsTable(command string) bool {
 }
 
 func dashboardCommandOutputLines(value string) []string {
+	value = strings.TrimRight(value, "\r\n")
+	if value == "" {
+		return nil
+	}
 	value = strings.ReplaceAll(value, "\r\n", "\n")
 	value = strings.ReplaceAll(value, "\r", "\n")
-	lines := strings.Split(value, "\n")
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	hidden := strings.Count(value, "\n") + 1 - dashboardCommandOutputLimit
+	if hidden <= 0 {
+		return strings.Split(value, "\n")
 	}
-	if len(lines) <= dashboardCommandOutputLimit {
-		return lines
+	start := len(value)
+	for range dashboardCommandOutputLimit {
+		start = strings.LastIndexByte(value[:start], '\n')
 	}
-	hidden := len(lines) - dashboardCommandOutputLimit
-	visible := append([]string(nil), lines[len(lines)-dashboardCommandOutputLimit:]...)
-	return append([]string{fmt.Sprintf("... %d earlier lines", hidden)}, visible...)
+	lines := strings.Split(value[start:], "\n")
+	lines[0] = fmt.Sprintf("... %d earlier lines", hidden)
+	return lines
 }
 
 func dashboardOutputText(value string) string {
@@ -3406,27 +3387,56 @@ func dashboardPaint(enabled bool, code, value string) string {
 }
 
 func dashboardText(value string) string {
-	value = strings.Map(func(character rune) rune {
-		if unicode.IsControl(character) {
-			return ' '
+	return dashboardTextPrefix(value, len(value))
+}
+
+func dashboardTextPrefix(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	var text strings.Builder
+	text.Grow(min(len(value), limit))
+	space := false
+	for _, character := range value {
+		if unicode.IsControl(character) || unicode.IsSpace(character) {
+			space = text.Len() != 0
+			continue
 		}
-		return character
-	}, value)
-	return strings.Join(strings.Fields(value), " ")
+		if space {
+			text.WriteByte(' ')
+			limit--
+			if limit == 0 {
+				break
+			}
+			space = false
+		}
+		text.WriteRune(character)
+		limit--
+		if limit <= 0 {
+			break
+		}
+	}
+	return text.String()
 }
 
 func dashboardTruncate(value string, width int) string {
-	characters := []rune(value)
 	if width <= 0 {
 		return ""
 	}
-	if len(characters) <= width {
-		return value
+	cut, count := 0, 0
+	for index := range value {
+		if count == width-3 {
+			cut = index
+		}
+		if count == width {
+			if width <= 3 {
+				return value[:index]
+			}
+			return value[:cut] + "..."
+		}
+		count++
 	}
-	if width <= 3 {
-		return string(characters[:width])
-	}
-	return string(characters[:width-3]) + "..."
+	return value
 }
 
 func dashboardPromptText(value string, width int) string {

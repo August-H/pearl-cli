@@ -1,14 +1,123 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/workspacechanges"
 )
+
+func jobViewDisplayLines(sections []jobViewSection, width, selected int, color bool) ([]string, []int) {
+	body := layoutJobViewBody(sections, width, selected, 0, math.MaxInt, color, "")
+	return body.lines, body.headers
+}
+
+func TestJobViewTranscriptReader(t *testing.T) {
+	data := `[
+		{"role":" User ","content":"  hello\n\nworld\u001b  "},
+		{},
+		{"role":"assistant","reasoning":" thinking ","content":"done","tool_calls":[
+			{"function":{"name":"read_file","arguments":"{\"relative_path\":\"file.txt\"}"}}]},
+		{"role":"tool","name":"read_file","content":"{\"success\":true,\"result\":\"\"}"},
+		{"role":"assistant","tool_calls":[{"function":{"name":"end  \n"}}]}
+	]  `
+	lines, count, err := readJobTranscriptLines(iotest.OneByteReader(strings.NewReader(data)))
+	want := []string{
+		"[user]", "  hello", "  ", "  world", "",
+		"[assistant reasoning]", "  thinking", "", "[assistant]", "  done", "",
+		"[tool call] read_file file.txt", "", "[tool result: read_file]", "  None", "", "[tool call] end",
+	}
+	if err != nil || count != 5 || !slices.Equal(lines, want) {
+		t.Fatalf("transcript = %q, count = %d, err = %v", lines, count, err)
+	}
+	for _, input := range []string{"", "null", "[]"} {
+		sections, err := buildJobViewSections(jobDetails{Job: store.Job{Result: "fallback"}, Transcript: []byte(input)})
+		if err != nil || sections[len(sections)-1].Title != "Result" {
+			t.Fatalf("fallback for %q: sections = %#v, err = %v", input, sections, err)
+		}
+	}
+	for _, input := range []string{" ", "{}", "[{}", "[{},]", "[{}] []", "null!", `[{"content":1}]`} {
+		if _, _, err := readJobTranscriptLines(strings.NewReader(input)); err == nil {
+			t.Errorf("accepted malformed transcript %q", input)
+		}
+	}
+}
+
+func TestJobViewWrapLineBoundaries(t *testing.T) {
+	for _, test := range []struct {
+		text  string
+		width int
+		want  []string
+	}{
+		{"", 4, []string{""}},
+		{"a τβγ  ok", 4, []string{"a", "τβγ", "ok"}},
+		{"中xéλ", 2, []string{"中x", "éλ"}},
+		{"\tword", 3, []string{"\two", "rd"}},
+		{"word   ", 4, []string{"word", ""}},
+		{"a\xffb", 2, []string{"a�", "b"}},
+	} {
+		if got := jobViewWrapLine(test.text, test.width); !slices.Equal(got, test.want) {
+			t.Errorf("wrap %q at %d = %q, want %q", test.text, test.width, got, test.want)
+		}
+	}
+}
+
+func TestJobViewViewportKeepsOffscreenContext(t *testing.T) {
+	sections := []jobViewSection{{Title: "Transcript", Expanded: true, Lines: []string{
+		"[assistant reasoning]", "  before", "  Tu\tβETA", "  more", "  after", "[assistant]", "  βeta", "  done",
+	}}, {Title: "βeta"}}
+	body := layoutJobViewBody(sections, 40, 0, 3, 2, true, "βeta")
+	if body.total != 10 || len(body.lines) != 2 || !slices.Equal(body.headers, []int{0, 9}) || !slices.Equal(body.matches, []int{3, 7, 9}) {
+		t.Fatalf("viewport = %#v", body)
+	}
+	if !strings.Contains(body.lines[0], ansiDim+"  Tu    "+jobViewHighlightOn+"βETA") || !strings.Contains(body.lines[0], jobViewHighlightOff) {
+		t.Fatalf("missing reasoning style or highlight: %q", body.lines[0])
+	}
+	screen := renderJobViewScreenWithSearch(store.Job{}, sections, 40, 8, 0, 1000, false, "Esc exit", jobViewSearchState{Query: "βeta"})
+	if !strings.Contains(screen.Frame, "  [assistant]\n    βeta\n    done\n▸ βeta\n") || !strings.Contains(screen.Frame, "7-10/10") {
+		t.Fatalf("scroll did not clamp to the final page: %q", screen.Frame)
+	}
+}
+
+func BenchmarkJobViewLargeTranscript(bench *testing.B) {
+	message := jobTranscriptMessage{Role: "assistant", Content: strings.Repeat("Some output to wrap and search for a needle in the transcript.\n", 32)}
+	messages := make([]jobTranscriptMessage, 2048)
+	for index := range messages {
+		messages[index] = message
+	}
+	data, err := json.Marshal(messages)
+	if err != nil {
+		bench.Fatal(err)
+	}
+	details := jobDetails{Transcript: data}
+	bench.Run("Build", func(bench *testing.B) {
+		for bench.Loop() {
+			if _, err := buildJobViewSections(details); err != nil {
+				bench.Fatal(err)
+			}
+		}
+	})
+	sections, err := buildJobViewSections(details)
+	if err != nil {
+		bench.Fatal(err)
+	}
+	sections[len(sections)-1].Expanded = true
+	for _, test := range []struct{ name, query string }{{"Scroll", ""}, {"Search", "needle"}} {
+		bench.Run(test.name, func(bench *testing.B) {
+			search := jobViewSearchState{Query: test.query}
+			for bench.Loop() {
+				renderJobViewScreenWithSearch(details.Job, sections, 56, 24, 0, 50000, true, "Esc exit", search)
+			}
+		})
+	}
+}
 
 func TestJobViewUsesExpandableSectionsWithoutDroppingTranscript(t *testing.T) {
 	now := time.Date(2026, time.August, 19, 16, 30, 0, 0, time.Local)

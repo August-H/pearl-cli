@@ -341,7 +341,7 @@ func folderJobCounts(jobs []store.Job) map[string]int {
 type jobsListEntry struct {
 	folder   *store.Folder
 	jobCount int
-	job      store.Job
+	job      *store.Job
 }
 
 func (entry jobsListEntry) isFolder() bool { return entry.folder != nil }
@@ -356,43 +356,35 @@ func buildJobsListEntries(
 ) []jobsListEntry {
 	entries := []jobsListEntry{}
 	if openFolder != "" {
-		for _, job := range jobs {
-			if job.Folder == openFolder {
-				entries = append(entries, jobsListEntry{job: job})
+		for index := range jobs {
+			if jobs[index].Folder == openFolder {
+				entries = append(entries, jobsListEntry{job: &jobs[index]})
 			}
 		}
 		return entries
 	}
 	counts := folderJobCounts(jobs)
 	known := make(map[string]bool, len(folders))
+	belongs := jobsWorkspaceMatcher(workspace)
 	for index := range folders {
-		folder := folders[index]
+		folder := &folders[index]
 		known[folder.Name] = true
-		if workspace != "" && !jobBelongsToWorkspace(folder.WorkspaceRoot, workspace) {
+		if !belongs(folder.WorkspaceRoot) {
 			continue
 		}
-		entries = append(entries, jobsListEntry{folder: &folder, jobCount: counts[folder.Name]})
+		entries = append(entries, jobsListEntry{folder: folder, jobCount: counts[folder.Name]})
 	}
-	for _, job := range jobs {
+	for index := range jobs {
+		job := &jobs[index]
 		if known[job.Folder] {
 			continue
 		}
-		if workspace != "" && !jobBelongsToWorkspace(job.WorkspaceRoot, workspace) {
+		if !belongs(job.WorkspaceRoot) {
 			continue
 		}
 		entries = append(entries, jobsListEntry{job: job})
 	}
 	return entries
-}
-
-func jobsListEntryJobs(entries []jobsListEntry) []store.Job {
-	jobs := make([]store.Job, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.isFolder() {
-			jobs = append(jobs, entry.job)
-		}
-	}
-	return jobs
 }
 
 func jobsListEntriesFooter(
@@ -410,7 +402,7 @@ func jobsListEntriesFooter(
 		} else {
 			parts = append(parts, "Enter view")
 			if allowActions {
-				switch jobsListAction(entry.job) {
+				switch jobsListAction(*entry.job) {
 				case "respond":
 					parts = append(parts, "Space answer")
 				case "run":

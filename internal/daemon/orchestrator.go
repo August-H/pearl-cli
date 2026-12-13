@@ -829,7 +829,7 @@ func readClaudeStream(output io.Reader, progress orchestratorProgress) ([]byte, 
 			if json.Unmarshal(trimmed, &message) == nil {
 				switch message.Type {
 				case "result":
-					result = trimmed
+					result = bytes.Clone(trimmed)
 				case "stream_event":
 					switch message.Event.Delta.Type {
 					case "thinking_delta":

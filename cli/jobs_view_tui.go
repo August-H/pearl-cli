@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"fmt"
+	"iter"
 	"os"
 	"strconv"
 	"strings"
@@ -85,8 +86,7 @@ func (s *jobViewState) recomputeMatches(width int) {
 		s.matchIndex = -1
 		return
 	}
-	plainLines, _ := jobViewDisplayLines(s.sections, max(20, width), s.selected, false)
-	s.matchLines = jobViewFindMatches(plainLines, s.query)
+	s.matchLines = layoutJobViewBody(s.sections, max(20, width), s.selected, 0, 0, false, s.query).matches
 	if len(s.matchLines) == 0 {
 		s.matchIndex = -1
 		return
@@ -140,14 +140,17 @@ func (s *jobViewState) screen(width, height int, color bool) jobViewScreen {
 	)
 	if s.keepSelected && s.selected >= 0 && s.selected < len(screen.HeaderPositions) {
 		header := screen.HeaderPositions[s.selected]
+		previousScroll := s.scroll
 		if header < s.scroll {
 			s.scroll = header
 		} else if header >= s.scroll+screen.BodyHeight {
 			s.scroll = header - screen.BodyHeight + 1
 		}
-		screen = renderJobViewScreenWithSearch(
-			s.job, s.sections, width, height, s.selected, s.scroll, color, s.quitLabel, search,
-		)
+		if previousScroll != s.scroll {
+			screen = renderJobViewScreenWithSearch(
+				s.job, s.sections, width, height, s.selected, s.scroll, color, s.quitLabel, search,
+			)
+		}
 	}
 	s.keepSelected = false
 	maxScroll := max(0, screen.TotalLines-screen.BodyHeight)
@@ -615,23 +618,13 @@ func renderJobViewScreenWithSearch(
 	width = max(20, width)
 	height = max(8, height)
 	bodyHeight := height - 4
-	bodyLines, headerPositions := jobViewDisplayLines(sections, width, selected, color)
-	var matchLines []int
-	if search.Query != "" {
-		plainLines := bodyLines
-		if color {
-			plainLines, _ = jobViewDisplayLines(sections, width, selected, false)
-		}
-		matchLines = jobViewFindMatches(plainLines, search.Query)
-		if color && len(matchLines) > 0 {
-			for _, lineIndex := range matchLines {
-				bodyLines[lineIndex] = jobViewHighlightMatch(bodyLines[lineIndex], search.Query)
-			}
-		}
+	scroll = max(0, scroll)
+	body := layoutJobViewBody(sections, width, selected, scroll, bodyHeight, color, search.Query)
+	if maxScroll := max(0, body.total-bodyHeight); scroll > maxScroll {
+		scroll = maxScroll
+		body = layoutJobViewBody(sections, width, selected, scroll, bodyHeight, color, search.Query)
 	}
-	maxScroll := max(0, len(bodyLines)-bodyHeight)
-	scroll = min(max(0, scroll), maxScroll)
-	end := min(len(bodyLines), scroll+bodyHeight)
+	end := scroll + len(body.lines)
 
 	var frame strings.Builder
 	title := "Pearl job: " + jobViewText(job.ID)
@@ -650,7 +643,7 @@ func renderJobViewScreenWithSearch(
 	}
 	divider := strings.Repeat("─", width)
 	fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, divider))
-	for _, line := range bodyLines[scroll:end] {
+	for _, line := range body.lines {
 		fmt.Fprintln(&frame, line)
 	}
 	for row := end - scroll; row < bodyHeight; row++ {
@@ -658,13 +651,13 @@ func renderJobViewScreenWithSearch(
 	}
 	fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, divider))
 
-	hint, footerStyle := jobViewFooter(quitLabel, search, len(matchLines))
-	position := fmt.Sprintf("%d-%d/%d", min(scroll+1, len(bodyLines)), end, len(bodyLines))
+	hint, footerStyle := jobViewFooter(quitLabel, search, len(body.matches))
+	position := fmt.Sprintf("%d-%d/%d", min(scroll+1, body.total), end, body.total)
 	hint = jobViewFooterWithRight(hint, position, width)
 	fmt.Fprintln(&frame, dashboardPaint(color, footerStyle, hint))
 	return jobViewScreen{
-		Frame: frame.String(), TotalLines: len(bodyLines), BodyHeight: bodyHeight,
-		HeaderPositions: headerPositions, MatchLines: matchLines,
+		Frame: frame.String(), TotalLines: body.total, BodyHeight: bodyHeight,
+		HeaderPositions: body.headers, MatchLines: body.matches,
 	}
 }
 
@@ -707,15 +700,41 @@ func jobViewFooterWithRight(hint, right string, width int) string {
 	return dashboardTruncate(hint, width)
 }
 
-func jobViewDisplayLines(
+type jobViewBody struct {
+	lines   []string
+	total   int
+	headers []int
+	matches []int
+}
+
+func layoutJobViewBody(
 	sections []jobViewSection,
-	width, selected int,
+	width, selected, scroll, height int,
 	color bool,
-) ([]string, []int) {
-	var lines []string
-	headerPositions := make([]int, 0, len(sections))
+	query string,
+) jobViewBody {
+	body := jobViewBody{headers: make([]int, 0, len(sections))}
+	needle := jobViewLowerRunes(query)
+	var plain []rune
+	recordLine := func(text string, indent bool) (visible bool) {
+		index := body.total
+		body.total++
+		if len(needle) > 0 {
+			plain = plain[:0]
+			if indent {
+				plain = append(plain, ' ', ' ')
+			}
+			for _, character := range text {
+				plain = append(plain, unicode.ToLower(character))
+			}
+			if jobViewContainsFold(plain, needle) {
+				body.matches = append(body.matches, index)
+			}
+		}
+		return index >= scroll && index-scroll < height
+	}
 	for index, section := range sections {
-		headerPositions = append(headerPositions, len(lines))
+		body.headers = append(body.headers, body.total)
 		marker := "▸"
 		if section.Expanded {
 			marker = "▾"
@@ -729,7 +748,9 @@ func jobViewDisplayLines(
 		if index == selected {
 			style = ansiBold + ansiCyan
 		}
-		lines = append(lines, dashboardPaint(color, style, header))
+		if recordLine(header, false) {
+			body.lines = append(body.lines, dashboardPaint(color, style, header))
+		}
 		if !section.Expanded {
 			continue
 		}
@@ -749,17 +770,23 @@ func jobViewDisplayLines(
 					lineStyle = ansiDim
 				}
 			}
-			wrapped := jobViewWrapLine(expanded, max(1, width-2))
-			for wrappedIndex, wrappedLine := range wrapped {
-				displayLine := jobViewStyleLine(
-					section.Title, expanded, wrappedLine,
-					wrappedIndex == len(wrapped)-1, lineStyle, color,
-				)
-				lines = append(lines, displayLine)
+			for wrappedLine, last := range jobViewWrappedLines(expanded, max(1, width-2)) {
+				if recordLine(wrappedLine, true) {
+					body.lines = append(body.lines, jobViewStyleLine(
+						section.Title, expanded, wrappedLine, last, lineStyle, color,
+					))
+				}
 			}
 		}
 	}
-	return lines, headerPositions
+	if color {
+		for _, index := range body.matches {
+			if index >= scroll && index-scroll < len(body.lines) {
+				body.lines[index-scroll] = jobViewHighlightMatch(body.lines[index-scroll], query)
+			}
+		}
+	}
+	return body
 }
 
 func jobViewExpandTabs(value string) string {
@@ -922,20 +949,6 @@ func jobViewStyleChangeAction(line string, boldPath bool) (string, bool) {
 	return "", false
 }
 
-func jobViewFindMatches(plainLines []string, query string) []int {
-	queryRunes := jobViewLowerRunes(query)
-	if len(queryRunes) == 0 {
-		return nil
-	}
-	var matches []int
-	for index, line := range plainLines {
-		if jobViewContainsFold(jobViewLowerRunes(line), queryRunes) {
-			matches = append(matches, index)
-		}
-	}
-	return matches
-}
-
 func jobViewLowerRunes(value string) []rune {
 	runes := []rune(value)
 	for index, r := range runes {
@@ -1052,28 +1065,42 @@ func jobViewHighlightMatch(styledLine, query string) string {
 }
 
 func jobViewWrapLine(value string, width int) []string {
-	characters := []rune(value)
-	if len(characters) == 0 {
-		return []string{""}
-	}
 	var lines []string
-	for len(characters) > width {
-		cut := width
-		for index := width; index > 0; index-- {
-			if characters[index-1] == ' ' || characters[index-1] == '\t' {
-				cut = index - 1
+	for line := range jobViewWrappedLines(value, width) {
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+func jobViewWrappedLines(line string, width int) iter.Seq2[string, bool] {
+	return func(yield func(string, bool) bool) {
+		value := line
+		if !utf8.ValidString(value) {
+			value = string([]rune(value))
+		}
+		for len(value) > width {
+			cut, space, count := 0, 0, 0
+			for offset, character := range value {
+				if count == width {
+					cut = offset
+					break
+				}
+				if character == ' ' || character == '\t' {
+					space = offset
+				}
+				count++
+			}
+			if cut == 0 {
 				break
 			}
+			if space > 0 {
+				cut = space
+			}
+			if !yield(strings.TrimRight(value[:cut], " \t"), false) {
+				return
+			}
+			value = strings.TrimLeft(value[cut:], " \t")
 		}
-		if cut == 0 {
-			cut = width
-		}
-		lines = append(lines, strings.TrimRight(string(characters[:cut]), " \t"))
-		characters = characters[cut:]
-		for len(characters) > 0 && (characters[0] == ' ' || characters[0] == '\t') {
-			characters = characters[1:]
-		}
+		yield(value, true)
 	}
-	lines = append(lines, string(characters))
-	return lines
 }

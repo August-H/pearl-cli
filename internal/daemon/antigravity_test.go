@@ -511,6 +511,35 @@ func TestAntigravityHandlesTheRealServersToolUpdates(t *testing.T) {
 	}
 }
 
+func TestAntigravityReleasesFinishedToolsAndIgnoresLateUpdates(t *testing.T) {
+	state, job := openClaudeJob(t, store.HarnessAntigravity)
+	parser := &codexEventParser{ctx: t.Context(), state: state, job: job}
+	session := antigravitySession{parser: parser, tools: map[string]*acpToolCall{}, recorded: map[string]bool{}}
+	output := strings.Repeat("data", 1<<16)
+	for _, update := range []string{
+		`{"toolCallId":"run","kind":"execute","rawInput":{"command":"pwd"}}`,
+		`{"toolCallId":"run","status":"completed","rawOutput":{"exitCode":0,"combinedOutput":"` + output + `"}}`,
+		`{"toolCallId":"run","status":"failed","rawOutput":"late"}`,
+	} {
+		if err := session.toolUpdate([]byte(update)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(session.tools) != 0 {
+		t.Fatal("retained a completed tool payload")
+	}
+	if len(parser.transcript) != 2 {
+		t.Fatalf("got %d transcript messages, want one call and one result", len(parser.transcript))
+	}
+	var result struct {
+		Success bool   `json:"success"`
+		Result  string `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(parser.transcript[1].Content), &result); err != nil || !result.Success || result.Result != codexTruncate(output) {
+		t.Fatalf("unexpected transcript: success=%v, bytes=%d, err=%v", result.Success, len(result.Result), err)
+	}
+}
+
 func TestAntigravityRecordsWhatReallyHappened(t *testing.T) {
 	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)

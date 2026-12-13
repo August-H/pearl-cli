@@ -146,13 +146,13 @@ func inboxQuestion(job *store.Job, now time.Time, width int, color, selected boo
 		meta = agent + " · " + meta
 	}
 	lines := []string{dashboardPaint(color, ansiBold+ansiMagenta, inboxSides(label, meta, width, false, ""))}
-	question := dashboardText(job.Question)
+	inner := max(1, width-2)
+	question := dashboardTextPrefix(job.Question, 3*inner+1)
 	if question == "" {
 		question = "Waiting for your response."
 	} else if width >= 48 {
 		question = "Question: " + question
 	}
-	inner := max(1, width-2)
 	wrapped := jobViewWrapLine(dashboardTruncate(question, 3*inner), inner)
 	if len(wrapped) > 3 {
 		wrapped[2] = dashboardTruncate(strings.Join(wrapped[2:], " "), inner)
@@ -181,7 +181,7 @@ func (inbox dashboardInbox) selectedLines(now time.Time, width int, color, focus
 		return inboxQuestion(job, now, width, color, focused)
 	}
 	lines := []string{inboxRow(job, now, width, color, focused)}
-	if prompt := dashboardText(job.Prompt); prompt != "" {
+	if prompt := dashboardTextPrefix(job.Prompt, width+1); prompt != "" {
 		lines = append(lines, dashboardTruncate("    "+prompt, width))
 	}
 	return append(lines, dashboardPaint(color, ansiDim, dashboardTruncate("    "+jobRunDetails(*job), width)))

@@ -332,6 +332,20 @@ func TestCodexRunnerReportsAFailedTurn(t *testing.T) {
 	}
 }
 
+func TestCodexTailBufferKeepsLastBytesAcrossWrites(t *testing.T) {
+	var tail codexTailBuffer
+	var all string
+	for _, chunk := range []string{"initial", strings.Repeat("abc", codexStderrTailBytes), "suffix", "", strings.Repeat("x", codexStderrTailBytes)} {
+		if count, err := tail.Write([]byte(chunk)); err != nil || count != len(chunk) {
+			t.Fatalf("write = %d, %v", count, err)
+		}
+		all += chunk
+		if got, want := tail.String(), all[max(0, len(all)-codexStderrTailBytes):]; got != want {
+			t.Fatalf("wrong stderr tail after %d-byte write", len(chunk))
+		}
+	}
+}
+
 func TestCodexDisplayCommandRemovesTheShellWrapper(t *testing.T) {
 	for input, want := range map[string]string{
 		"/bin/zsh -lc ls":                                 "ls",

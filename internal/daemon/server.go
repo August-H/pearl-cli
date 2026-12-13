@@ -324,7 +324,11 @@ func (s *Server) handleArchive(writer http.ResponseWriter, request *http.Request
 		return
 	}
 	limit, _ := strconv.Atoi(request.URL.Query().Get("limit"))
-	jobs, err := s.store.ListArchivedJobs(request.Context(), limit)
+	list := s.store.ListArchivedJobs
+	if request.URL.Query().Get("view") == "summary" {
+		list = s.store.ListArchivedJobSummaries
+	}
+	jobs, err := list(request.Context(), limit)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, err)
 		return
@@ -420,7 +424,11 @@ func (s *Server) handleJobs(writer http.ResponseWriter, request *http.Request) {
 		} else {
 			limit, _ := strconv.Atoi(request.URL.Query().Get("limit"))
 			offset, _ := strconv.Atoi(request.URL.Query().Get("offset"))
-			jobs, err = s.store.ListJobsPage(request.Context(), limit, offset)
+			list := s.store.ListJobsPage
+			if request.URL.Query().Get("view") == "summary" {
+				list = s.store.ListJobSummaries
+			}
+			jobs, err = list(request.Context(), limit, offset)
 		}
 		if err != nil {
 			writeError(writer, http.StatusInternalServerError, err)
@@ -477,7 +485,14 @@ func (s *Server) handleJob(writer http.ResponseWriter, request *http.Request) {
 			writeError(writer, http.StatusNotFound, err)
 			return
 		}
-		transcript, err := s.store.LoadTranscript(request.Context(), jobID)
+		stream := request.URL.Query().Get("view") == "stream"
+		var transcript []byte
+		var text string
+		if stream {
+			text, err = s.store.LoadTranscriptText(request.Context(), jobID)
+		} else {
+			transcript, err = s.store.LoadTranscript(request.Context(), jobID)
+		}
 		if err != nil {
 			writeError(writer, http.StatusInternalServerError, err)
 			return
@@ -510,14 +525,19 @@ func (s *Server) handleJob(writer http.ResponseWriter, request *http.Request) {
 				models = append(models, model)
 			}
 		}
-		writeSnapshot(writer, request, jobDetailsResponse{
+		details := jobDetailsResponse{
 			Job:            job,
 			Transcript:     transcript,
 			ToolExecutions: toolExecutions,
 			StatusEvents:   statusEvents,
 			Models:         models,
 			ChangeRuns:     changeRuns,
-		})
+		}
+		if text != "" {
+			writeJobStream(writer, request, details, text)
+			return
+		}
+		writeSnapshot(writer, request, details)
 	case "run":
 		if request.Method != http.MethodPost {
 			methodNotAllowed(writer)
@@ -598,7 +618,7 @@ func (s *Server) handleJob(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request, jobID string) {
-	if _, err := s.store.GetJob(request.Context(), jobID); err != nil {
+	if _, err := s.store.JobStatus(request.Context(), jobID); err != nil {
 		writeError(writer, http.StatusNotFound, err)
 		return
 	}
@@ -627,6 +647,7 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request,
 	sequence, _ := strconv.ParseInt(request.URL.Query().Get("after"), 10, 64)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
+	encoder := json.NewEncoder(stream)
 	liveMarked := false
 	for {
 		events, err := s.store.EventsAfter(request.Context(), jobID, sequence, 200)
@@ -634,8 +655,10 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request,
 			return
 		}
 		for _, event := range events {
-			payload, _ := json.Marshal(event)
-			if _, err := fmt.Fprintf(stream, "data: %s\n\n", payload); err != nil {
+			if _, err := io.WriteString(stream, "data: "); err != nil || encoder.Encode(event) != nil {
+				return
+			}
+			if _, err := io.WriteString(stream, "\n"); err != nil {
 				return
 			}
 			sequence = event.Sequence
@@ -650,9 +673,11 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request,
 			}
 			flush()
 		}
-		job, err := s.store.GetJob(request.Context(), jobID)
-		if err != nil || ((job.Terminal() || job.Status == store.JobWaitingInput) && len(events) == 0) {
-			return
+		if len(events) == 0 {
+			status, err := s.store.JobStatus(request.Context(), jobID)
+			if err != nil || status == store.JobWaitingInput || (store.Job{Status: status}).Terminal() {
+				return
+			}
 		}
 		select {
 		case <-request.Context().Done():
