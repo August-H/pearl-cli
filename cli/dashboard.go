@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,6 +87,7 @@ func dashboardNoticeColor(level dashboardNoticeLevel) string {
 }
 
 type dashboardCommandView struct {
+	commandMode   bool
 	inputCursor   *int
 	mouseScroll   bool
 	command       string
@@ -236,6 +236,7 @@ func dashboardHandleEscape(
 		*selectedSuggestion = 0
 		return
 	}
+	commandView.commandMode = false
 	if input.text != "" {
 		input.set("")
 		*selectedSuggestion = 0
@@ -485,6 +486,9 @@ func dashboardLoop(
 	var inputLock sync.Mutex
 	var renderLock sync.Mutex
 	var bodyScroll dashboardBodyScroll
+	var inbox dashboardInbox
+	var inboxSelection string
+	var inboxNavigation dashboardJobsView
 	var frameRenderer dashboardFrameRenderer
 	mouseEnabled := false
 	commandInput := composerBuffer{}
@@ -667,7 +671,7 @@ func dashboardLoop(
 			if view.keepSelected && view.selected >= 0 &&
 				view.selected < len(screen.HeaderPositions) {
 				header := screen.HeaderPositions[view.selected]
-				if header < view.scroll {
+				if view.bodyHeight == 0 || header < view.scroll {
 					view.scroll = header
 				} else if header >= view.scroll+screen.BodyHeight {
 					view.scroll = header - screen.BodyHeight + 1
@@ -753,12 +757,22 @@ func dashboardLoop(
 		visibleCommandView.folders = visibleFolders
 		visibleCommandView.noticeLevel = visibleNotice.level
 		visibleCommandView.subscriptions = subscriptionWarnings
+		if visibleLoadErr != nil {
+			boardJobs = nil
+		}
+		inbox = newDashboardInbox(boardJobs, inboxSelection)
+		if len(inbox.jobs) == 0 || inbox.jobs[inbox.selected].ID != inboxSelection {
+			inboxSelection = ""
+		}
+		inboxNavigation.selected = inbox.selected
+		visibleInbox := inbox
 		inputLock.Unlock()
-		body, composer := renderDashboardParts(
-			boardJobs, time.Now(), width, color, visibleLoadErr, visibleCommand, visibleNotice.text,
+		body, composer := visibleInbox.parts(
+			boardJobs, time.Now(), width, height, color, visibleLoadErr, visibleCommand, visibleNotice.text,
 			visibleSuggestion, visibleCommandView,
 		)
 		inputLock.Lock()
+		inboxNavigation.bodyHeight = max(2, visibleInbox.visibleRows)
 		frame := bodyScroll.fit(body, composer, width, height, color)
 		inputLock.Unlock()
 		fmt.Fprint(output, frameRenderer.render(frame, width, height))
@@ -945,6 +959,11 @@ func dashboardLoop(
 				}
 			case action == "mouse_toggle":
 				mouseScroll = !mouseScroll
+			case inbox.focused(commandView, commandInput.text) && !history.browsing:
+				if dashboardApplyJobsViewAction(&inboxNavigation, action, len(inbox.jobs)) {
+					inboxSelection = inbox.jobs[inboxNavigation.selected].ID
+					notice = dashboardNotice{}
+				}
 			default:
 				dashboardApplyComposerAction(
 					action, max(1, readWidth()-7),
@@ -1376,6 +1395,13 @@ func dashboardLoop(
 		}
 		notice = dashboardNotice{}
 		history.reset()
+		var shortcut []string
+		if inbox.focused(commandView, commandInput.text) {
+			shortcut = inbox.shortcut(character)
+			if shortcut != nil {
+				character = '\r'
+			}
+		}
 		switch character {
 		case 5:
 			original := commandInput.text
@@ -1456,25 +1482,29 @@ func dashboardLoop(
 			commandInput.deleteWordBackward()
 			selectedSuggestion = 0
 		case '\r', '\n':
-			parsed, validationNotice, clearInput, accepted := dashboardValidateCommand(
-				commandInput.text, commandView.running,
-			)
-			if !accepted {
-				notice = validationNotice
-				if clearInput {
-					commandInput.set("")
+			parsed := shortcut
+			if parsed == nil {
+				var clearInput, accepted bool
+				parsed, notice, clearInput, accepted = dashboardValidateCommand(commandInput.text, commandView.running)
+				if !accepted {
+					if clearInput {
+						commandInput.set("")
+					}
+					selectedSuggestion = 0
+					inputLock.Unlock()
+					draw(false)
+					continue
 				}
-				selectedSuggestion = 0
-				inputLock.Unlock()
-				draw(false)
-				continue
+				history.add(commandInput.text)
 			}
-			history.add(commandInput.text)
 			if parsed[0] == "respond" {
 				inputLock.Unlock()
 				requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
 				job, respondErr := client.job(requestContext, parsed[1])
 				cancel()
+				if respondErr == nil && shortcut != nil && job.Status != store.JobWaitingInput {
+					respondErr = fmt.Errorf("%s no longer needs input", job.ID)
+				}
 				if respondErr == nil {
 					respondErr = validateRespondJob(job)
 				}
@@ -1598,6 +1628,9 @@ func dashboardLoop(
 						jobDetailsView = &dashboardJobDetailsView{
 							job: details.Job, sections: sections, keepSelected: true,
 						}
+						if shortcut != nil {
+							jobDetailsView.focusTranscript()
+						}
 					}
 					inputLock.Unlock()
 					draw(false)
@@ -1647,7 +1680,9 @@ func dashboardLoop(
 				continue
 			}
 		default:
-			if !unicode.IsControl(character) && len(commandInput.text) < dashboardDraftLimit {
+			if character == ':' && commandInput.text == "" && !commandView.commandMode {
+				commandView.commandMode = true
+			} else if !unicode.IsControl(character) && len(commandInput.text) < dashboardDraftLimit {
 				commandInput.insert(string(character))
 				selectedSuggestion = 0
 			}
@@ -2798,25 +2833,37 @@ func renderDashboardParts(
 	if commandView.workspace != "" {
 		jobs = filterJobsForWorkspace(jobs, commandView.workspace)
 	}
-	if width < 1 {
-		width = 1
-	}
-	active := make([]store.Job, 0, len(jobs))
-	running, queued, waiting := 0, 0, 0
-	for _, job := range jobs {
-		switch job.Status {
-		case store.JobRunning:
-			running++
-		case store.JobQueued:
-			queued++
-		case store.JobWaitingInput:
-			waiting++
-		default:
-			continue
-		}
-		active = append(active, job)
-	}
+	inbox := newDashboardInbox(jobs, "")
+	return inbox.parts(jobs, now, width, 0, color, loadErr, commandText, notice, selectedSuggestion, commandView)
+}
 
+func (inbox *dashboardInbox) parts(jobs []store.Job, now time.Time, width, height int, color bool, loadErr error,
+	commandText, notice string, selectedSuggestion int, commandView dashboardCommandView,
+) (string, string) {
+	width = max(1, width)
+	composer := subscriptionWarningLines(commandView.subscriptions, width, color) + renderDashboardComposerWithView(
+		jobs, commandText, dashboardNotice{text: notice, level: commandView.noticeLevel}, width, color, selectedSuggestion,
+		commandView, *inbox, loadErr == nil,
+	)
+	var frame bytes.Buffer
+	if loadErr == nil && len(inbox.jobs) > 0 {
+		available := 0
+		if height > 0 && commandView.command == "" {
+			available = max(1, height-strings.Count(composer, "\n"))
+		}
+		frame.WriteString(inbox.render(now, width, available, color, inbox.focused(commandView, commandText)))
+	} else {
+		frame.WriteString(renderDashboardEmpty(jobs, now, width, color, loadErr, commandView.command == ""))
+	}
+	if commandView.command != "" {
+		fmt.Fprintln(&frame)
+		fmt.Fprint(&frame, renderDashboardCommandOutput(commandView, width, color))
+		fmt.Fprintln(&frame)
+	}
+	return frame.String(), composer
+}
+
+func renderDashboardEmpty(jobs []store.Job, now time.Time, width int, color bool, loadErr error, showHint bool) string {
 	var frame bytes.Buffer
 	title := dashboardPaint(color, ansiBold+ansiCyan, dashboardTitle)
 	clock := now.Local().Format("15:04:05")
@@ -2841,13 +2888,10 @@ func renderDashboardParts(
 		fmt.Fprintln(&frame, dashboardTruncate(dashboardText(loadErr.Error()), width))
 		fmt.Fprintln(&frame)
 		fmt.Fprintln(&frame, dashboardTruncate("Pearl will retry on the next refresh.", width))
-	} else if len(active) == 0 {
-		fmt.Fprintln(&frame, dashboardPaint(
-			color,
-			ansiDim,
-			dashboardTruncate("No active jobs. Pearl is waiting for work.", width),
-		))
-		if commandView.command == "" {
+	} else {
+		fmt.Fprintln(&frame, dashboardPaint(color, ansiBold, dashboardTruncate("Inbox", width)))
+		fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, dashboardTruncate("No active jobs. Pearl is waiting for work.", width)))
+		if showHint {
 			pendingCount, finishedCount := 0, 0
 			for _, job := range jobs {
 				if job.Status == store.JobPending {
@@ -2873,65 +2917,10 @@ func renderDashboardParts(
 				color, ansiDim, dashboardTruncate(hint, width),
 			))
 		}
-	} else {
-		for index, job := range active {
-			if width >= 48 {
-				status := dashboardJobStatus(job.Status, color)
-				workspaceWidth := width - 47
-				workspace := dashboardTruncate(filepath.Base(job.WorkspaceRoot), workspaceWidth)
-				fmt.Fprintf(&frame, "%s  %-20s  %-7s  %s\n",
-					status,
-					dashboardTruncate(job.ID, 20),
-					dashboardJobAge(job, now),
-					workspace,
-				)
-			} else {
-				status := dashboardJobStatusCompact(job.Status, color)
-				statusWidth := len([]rune(dashboardJobStatusCompact(job.Status, false)))
-				if width <= statusWidth {
-					fmt.Fprintln(&frame, dashboardTruncate(
-						dashboardJobStatusCompact(job.Status, false), width,
-					))
-				} else {
-					fmt.Fprintf(&frame, "%s %s\n", status,
-						dashboardTruncate(job.ID, width-statusWidth-1))
-				}
-			}
-			if width > 2 {
-				fmt.Fprintf(&frame, "  %s\n", dashboardTruncate(dashboardText(job.Prompt), width-2))
-				fmt.Fprintf(&frame, "  %s\n", dashboardTruncate(jobRunDetails(job), width-2))
-			}
-			if job.Status == store.JobWaitingInput {
-				if job.Question != "" && width > 2 {
-					question := "Question: " + dashboardText(job.Question)
-					fmt.Fprintf(&frame, "  %s\n", dashboardPaint(
-						color, ansiMagenta, dashboardTruncate(question, width-2),
-					))
-				}
-				if width > 2 {
-					respondHint := "→ respond " + dashboardEscapeCommandArgument(job.ID)
-					fmt.Fprintf(&frame, "  %s\n", dashboardPaint(
-						color, ansiDim, dashboardTruncate(respondHint, width-2),
-					))
-				}
-			}
-			if index < len(active)-1 {
-				fmt.Fprintln(&frame)
-			}
-		}
 	}
-	if commandView.command != "" {
-		fmt.Fprintln(&frame)
-		fmt.Fprint(&frame, renderDashboardCommandOutput(commandView, width, color))
-	}
-
 	fmt.Fprintln(&frame)
-	return frame.String(), subscriptionWarningLines(commandView.subscriptions, width, color) + renderDashboardComposerWithView(
-		jobs, commandText, dashboardNotice{text: notice, level: commandView.noticeLevel}, width, color, selectedSuggestion,
-		commandView, running, queued, waiting, loadErr == nil,
-	)
+	return frame.String()
 }
-
 func renderDashboardCommandOutput(
 	view dashboardCommandView,
 	width int,
@@ -3195,7 +3184,7 @@ func renderDashboardComposerAtCursor(
 			harness:     harness,
 			provider:    provider,
 		},
-		running, queued, waiting, daemonActive,
+		dashboardInbox{running: running, queued: queued, waiting: waiting}, daemonActive,
 	)
 }
 
@@ -3207,19 +3196,22 @@ func renderDashboardComposerWithView(
 	color bool,
 	selectedSuggestion int,
 	view dashboardCommandView,
-	running, queued, waiting int,
+	inbox dashboardInbox,
 	daemonActive bool,
 ) string {
 	var composer bytes.Buffer
 	displayText := commandText
+	focused := daemonActive && inbox.focused(view, commandText)
 	if notice.text != "" {
 		fmt.Fprintln(&composer, dashboardPaint(
 			color, dashboardNoticeColor(notice.level), dashboardTruncate(notice.text, width),
 		))
 	}
-	fmt.Fprintln(&composer, renderDashboardJobCounts(
-		running, queued, waiting, width, color, daemonActive,
-	))
+	if !focused {
+		fmt.Fprintln(&composer, renderDashboardJobCounts(
+			inbox.running, inbox.queued, inbox.waiting, width, color, daemonActive,
+		))
+	}
 	if width < 8 {
 		value := displayText
 		if value == "" {
@@ -3237,6 +3229,9 @@ func renderDashboardComposerWithView(
 	styledContent := dashboardPaint(color, ansiCyan, indicator)
 	if commandText == "" {
 		placeholder := dashboardTruncate("Type a Pearl command", max(0, innerWidth-2))
+		if view.commandMode {
+			placeholder = dashboardTruncate("█ Type a Pearl command", max(0, innerWidth-2))
+		}
 		plainContent += placeholder
 		styledContent += dashboardPaint(color, ansiDim, placeholder)
 	} else {
@@ -3304,7 +3299,9 @@ func renderDashboardComposerWithView(
 		}
 		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, "╰"+border+"╯"))
 	}
-	if view.model != "" || view.harness != "" || view.workspace != "" {
+	if focused {
+		fmt.Fprintln(&composer, inbox.hint(view, width, color))
+	} else if view.model != "" || view.harness != "" || view.workspace != "" {
 		var details []string
 		if view.provider != "" {
 			details = append(details, "Billing: "+billingLabel(daemon.BillingFor(view.provider)))
@@ -3332,6 +3329,8 @@ func renderDashboardComposerWithView(
 			selectedSuggestion+1,
 			len(suggestions),
 		)
+	} else if view.commandMode || view.command != "" {
+		leftHint = "  Esc inbox · ↑/↓ history"
 	}
 	if leftHint != "" {
 		fmt.Fprintln(&composer, dashboardPaint(
@@ -3367,32 +3366,6 @@ func renderDashboardJobCounts(
 		dashboardPaint(color, ansiMagenta, fmt.Sprintf("%d waiting", waiting)),
 		dashboardPaint(color, daemonColor, daemonLabel),
 	)
-}
-
-func dashboardJobStatus(status string, color bool) string {
-	label, code := "  UNKNOWN     ", ansiRed
-	switch status {
-	case store.JobRunning:
-		label, code = "● RUNNING     ", ansiGreen
-	case store.JobQueued:
-		label, code = "○ QUEUED      ", ansiYellow
-	case store.JobWaitingInput:
-		label, code = "? NEEDS INPUT ", ansiMagenta
-	}
-	return dashboardPaint(color, code, label)
-}
-
-func dashboardJobStatusCompact(status string, color bool) string {
-	label, code := "UNKNOWN", ansiRed
-	switch status {
-	case store.JobRunning:
-		label, code = "● RUNNING", ansiGreen
-	case store.JobQueued:
-		label, code = "○ QUEUED", ansiYellow
-	case store.JobWaitingInput:
-		label, code = "? INPUT", ansiMagenta
-	}
-	return dashboardPaint(color, code, label)
 }
 
 func dashboardJobAge(job store.Job, now time.Time) string {

@@ -37,7 +37,11 @@ Launch the interactive dashboard:
 pearl
 ```
 
-Inside the dashboard, omit the `pearl` prefix. Or run the same workflow directly from your shell:
+The Inbox puts jobs waiting for input first. Use ↑/↓ to select a job, `r` to reply to a waiting job, or Enter to open its transcript. Press Esc to go back.
+
+Press `:` to focus the command box, then type a command without the `pearl` prefix. Use ↑/↓ on an empty command line for history. To type `run`, `retry`, or `respond` while a question is selected, press `:` first so `r` doesn't open the reply editor.
+
+Or run the same workflow directly from your shell:
 
 ```bash
 pearl job "inspect this repository and fix the failing tests" -n "fix tests"
