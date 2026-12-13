@@ -308,33 +308,49 @@ WHERE id = ? AND status = ?
 RETURNING ` + jobFullPackExpr,
 }
 
+type cachedStmt struct {
+	stmt *sql.Stmt
+}
+
+func (c cachedStmt) QueryRowContext(ctx context.Context, args ...any) *sql.Row {
+	return c.stmt.QueryRowContext(ctx, args...)
+}
+
+func (c cachedStmt) QueryContext(ctx context.Context, args ...any) (*sql.Rows, error) {
+	return c.stmt.QueryContext(ctx, args...)
+}
+
+func (c cachedStmt) ExecContext(ctx context.Context, args ...any) (sql.Result, error) {
+	return c.stmt.ExecContext(ctx, args...)
+}
+
 type stmtCache struct {
 	mu     sync.Mutex
 	closed bool
 	slots  [stmtCount]atomic.Pointer[sql.Stmt]
 }
 
-func (s *Store) prepared(ctx context.Context, id stmtID) (*sql.Stmt, error) {
+func (s *Store) prepared(ctx context.Context, id stmtID) (cachedStmt, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return cachedStmt{}, err
 	}
 	if st := s.stmts.slots[id].Load(); st != nil {
-		return st, nil
+		return cachedStmt{stmt: st}, nil
 	}
 	s.stmts.mu.Lock()
 	defer s.stmts.mu.Unlock()
 	if s.stmts.closed {
-		return nil, errors.New("store is closed")
+		return cachedStmt{}, errors.New("store is closed")
 	}
 	if st := s.stmts.slots[id].Load(); st != nil {
-		return st, nil
+		return cachedStmt{stmt: st}, nil
 	}
-	st, err := s.db.PrepareContext(context.Background(), stmtSQL[id])
+	st, err := s.db.PrepareContext(context.Background(), stmtSQL[id]) //nolint:sqlclosecheck // cached in Store.stmts and closed by Store.closeStmts
 	if err != nil {
-		return nil, err
+		return cachedStmt{}, err
 	}
 	s.stmts.slots[id].Store(st)
-	return st, nil
+	return cachedStmt{stmt: st}, nil
 }
 
 func (s *Store) closeStmts() {

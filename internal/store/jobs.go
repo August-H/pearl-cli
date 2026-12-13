@@ -419,14 +419,13 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 
 	// Single query fetches daemon limits, daemon usage, packed running jobs,
 	// and packed queued candidates with session slot & budget eligibility.
-	txStateSt := transaction.StmtContext(bg, stateSt)
+	txStateSt := transaction.StmtContext(bg, stateSt.stmt)
+	defer txStateSt.Close()
 	var maxConcurrency int
 	var maxTokens, usedTokens int64
 	var maxCostUSD, usedCostUSD float64
 	var runningPacked, candidatesPacked string
-	err = txStateSt.QueryRowContext(bg).Scan(&maxConcurrency, &maxTokens, &maxCostUSD, &usedTokens, &usedCostUSD, &runningPacked, &candidatesPacked)
-	_ = txStateSt.Close()
-	if err != nil {
+	if err := txStateSt.QueryRowContext(bg).Scan(&maxConcurrency, &maxTokens, &maxCostUSD, &usedTokens, &usedCostUSD, &runningPacked, &candidatesPacked); err != nil {
 		return Job{}, false, err
 	}
 	if maxTokens > 0 || maxCostUSD > 0 {
@@ -541,10 +540,10 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 
 	started := time.Now().UTC()
 	startedStr := started.Format(time.RFC3339Nano)
-	txUpdateSt := transaction.StmtContext(bg, updateSt)
+	txUpdateSt := transaction.StmtContext(bg, updateSt.stmt)
+	defer txUpdateSt.Close()
 	var jobPacked string
 	err = txUpdateSt.QueryRowContext(bg, JobRunning, startedStr, winnerID, JobQueued).Scan(&jobPacked)
-	_ = txUpdateSt.Close()
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, false, nil
 	}
@@ -555,10 +554,9 @@ func (s *Store) ClaimNextJob(ctx context.Context) (Job, bool, error) {
 	if err != nil {
 		return Job{}, false, err
 	}
-	txEventSt := transaction.StmtContext(bg, eventSt)
-	_, err = txEventSt.ExecContext(bg, job.ID, "status", JobRunning, nowText())
-	_ = txEventSt.Close()
-	if err != nil {
+	txEventSt := transaction.StmtContext(bg, eventSt.stmt)
+	defer txEventSt.Close()
+	if _, err := txEventSt.ExecContext(bg, job.ID, "status", JobRunning, nowText()); err != nil {
 		return Job{}, false, err
 	}
 	if err := transaction.Commit(); err != nil {
