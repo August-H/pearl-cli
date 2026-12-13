@@ -50,3 +50,18 @@ func TestOnlyTerminalSandboxesCanOpenPseudoTerminals(t *testing.T) {
 		t.Fatalf("terminals are blocked:\n%s", terminal)
 	}
 }
+
+func TestBubblewrapProcessIsolation(t *testing.T) {
+	for _, network := range []bool{true, false} {
+		args := bubblewrapArguments(commandSandbox{Network: network}, "true", nil, "/workspace")
+		joined := strings.Join(args, " ")
+		for _, flag := range []string{"--new-session", "--unshare-ipc", "--cap-drop ALL", "--unshare-pid"} {
+			if !strings.Contains(joined, flag) {
+				t.Errorf("missing %s in %s", flag, joined)
+			}
+		}
+		if strings.Contains(joined, "--unshare-net") == network {
+			t.Errorf("wrong network isolation: %s", joined)
+		}
+	}
+}

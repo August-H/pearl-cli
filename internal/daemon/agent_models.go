@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -212,9 +213,10 @@ func claudeControlRequest(ctx context.Context, requestID, subtype string) (json.
 	}
 	ctx, cancel := context.WithTimeout(ctx, agentModelsTimeout)
 	defer cancel()
-	command := exec.CommandContext(ctx, path, "-p", "--output-format", "stream-json", "--verbose",
-		"--input-format", "stream-json", "--no-session-persistence",
-		"--strict-mcp-config", "--settings", `{"disableAllHooks":true}`)
+	arguments := []string{"-p", "--output-format", "stream-json", "--verbose",
+		"--input-format", "stream-json", "--no-session-persistence"}
+	arguments = append(arguments, claudeIsolationArguments(`{"disableAllHooks":true}`)...)
+	command := exec.CommandContext(ctx, path, arguments...)
 	command.Dir = os.TempDir()
 	command.Env = ClaudeEnvironment()
 	command.WaitDelay = 2 * time.Second
@@ -252,7 +254,10 @@ func claudeControlRequest(ctx context.Context, requestID, subtype string) (json.
 	}
 	reader := bufio.NewReaderSize(stdout, 256<<10)
 	for {
-		line, readErr := reader.ReadBytes('\n')
+		line, readErr := readProviderLine(reader)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("read Claude Code response: %w", readErr)
+		}
 		var message struct {
 			Type     string `json:"type"`
 			Response struct {

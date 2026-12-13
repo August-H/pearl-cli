@@ -72,7 +72,8 @@ func TestClaudeRunnerStreamsAJobAndAnswersPermissionRequests(t *testing.T) {
 	}
 
 	args := readCodexRecord(t, record, ".args")
-	for _, want := range []string{"stream-json", "--permission-prompt-tool", "stdio", "claude-test-model", `"enabled":true`, "denyRead", "PEARL_QUESTION"} {
+	for _, want := range []string{"stream-json", "--permission-prompt-tool", "stdio", "claude-test-model", `"enabled":true`, "denyRead", "denyWrite", "PEARL_QUESTION",
+		"--strict-mcp-config", "--setting-sources\nuser\n", `"disableAllHooks":true`} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("arguments are missing %q:\n%s", want, args)
 		}
@@ -197,6 +198,12 @@ func TestClaudeToolDecisions(t *testing.T) {
 		{"read workspace .git/config", "Read", map[string]any{"file_path": ".git/config"}, none, false},
 		{"read Pearl's config", "Read", map[string]any{"file_path": filepath.Join(config, ".env")}, none, false},
 		{"grep Pearl's config", "Grep", map[string]any{"path": config}, none, false},
+		{"grep config ancestor", "Grep", map[string]any{"path": filepath.Dir(config)}, none, false},
+		{"glob workspace by default", "Glob", map[string]any{"pattern": "*.go"}, none, true},
+		{"malformed search path", "Grep", map[string]any{"path": 1}, none, false},
+		{"missing read path", "Read", nil, none, false},
+		{"notebook in workspace", "NotebookEdit", map[string]any{"notebook_path": "a.ipynb"}, none, true},
+		{"notebook with conflicting fields", "NotebookEdit", map[string]any{"file_path": "a.ipynb", "notebook_path": filepath.Join(other, "b.ipynb")}, open, false},
 		{"read a skill", "Read", map[string]any{"file_path": filepath.Join(skills, "ship.md")}, none, true},
 		{"edit in workspace", "Edit", map[string]any{"file_path": filepath.Join(workspace, "a.go")}, none, true},
 		{"write .git hook", "Write", map[string]any{"file_path": filepath.Join(workspace, ".git", "hooks", "post-checkout")}, open, false},
@@ -263,16 +270,26 @@ func TestClaudeEnvironmentIgnoresEndpointAndModelOverrides(t *testing.T) {
 		t.Setenv(name, "gpt-5.6-sol")
 	}
 	t.Setenv("ANTHROPIC_API_KEY", "kept")
-	t.Setenv("PEARL_TEST_VALUE", "kept")
+	t.Setenv("PEARL_TEST_VALUE", "private")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "private")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "kept")
 	kept := map[string]string{}
 	for _, value := range ClaudeEnvironment() {
 		name, setting, _ := strings.Cut(value, "=")
 		kept[name] = setting
-		if setting == "gpt-5.6-sol" {
+		if setting == "gpt-5.6-sol" || setting == "private" {
 			t.Errorf("%s reached Claude Code", name)
 		}
 	}
-	if kept["ANTHROPIC_API_KEY"] != "kept" || kept["PEARL_TEST_VALUE"] != "kept" {
-		t.Errorf("removed too much: %v", kept)
+	if kept["ANTHROPIC_API_KEY"] != "kept" || kept["CLAUDE_CODE_OAUTH_TOKEN"] != "kept" {
+		t.Error("Claude authentication variables were removed")
+	}
+}
+
+func TestProviderArgumentValidation(t *testing.T) {
+	for _, value := range []string{"--flag", " -x", "two\nlines", "invalid\x00"} {
+		if validateProviderArguments(value, "") == nil || validateProviderArguments("model", value) == nil {
+			t.Errorf("accepted %q", value)
+		}
 	}
 }

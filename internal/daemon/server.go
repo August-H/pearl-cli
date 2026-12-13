@@ -135,6 +135,8 @@ func Run(ctx context.Context, paths pearlpaths.Paths, runner AgentRunner) error 
 	httpServer := &http.Server{
 		Handler:           server.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	serveResult := make(chan error, 1)
@@ -245,7 +247,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/v1/folders", s.handleFolders)
 	mux.HandleFunc("/v1/folders/", s.handleFolder)
 	mux.HandleFunc("/v1/shutdown", s.handleShutdown)
-	return mux
+	return http.MaxBytesHandler(mux, 2<<20)
 }
 
 func (s *Server) handleAutonomous(writer http.ResponseWriter, request *http.Request) {
@@ -772,9 +774,18 @@ func validateWorkspace(path string) (string, error) {
 }
 
 func decodeJSON(request *http.Request, target any) error {
-	decoder := json.NewDecoder(io.LimitReader(request.Body, 2<<20))
+	decoder := json.NewDecoder(request.Body)
 	decoder.DisallowUnknownFields()
-	return decoder.Decode(target)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("expected a single JSON value")
+	}
+	return nil
 }
 
 func writeJSON(writer http.ResponseWriter, status int, value any) {

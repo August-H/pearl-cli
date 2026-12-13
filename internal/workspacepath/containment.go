@@ -48,8 +48,10 @@ func DeniedRoots() []string {
 			}
 		}
 	}
-	if agHome := strings.TrimSpace(os.Getenv("PEARL_ANTIGRAVITY_HOME")); agHome != "" {
-		roots = append(roots, canonicalOrClean(agHome))
+	for _, name := range []string{"PEARL_ANTIGRAVITY_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"} {
+		if directory := strings.TrimSpace(os.Getenv(name)); directory != "" {
+			roots = append(roots, canonicalOrClean(directory))
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		for _, relative := range deniedHomePaths {
@@ -77,9 +79,12 @@ func DeniedWriteRoots() []string {
 
 // Denied reports whether path is, or is inside, a denied root.
 func Denied(path string) bool {
-	path = canonicalOrClean(path)
+	return DeniedCanonical(canonicalOrClean(path), false)
+}
+
+func DeniedCanonical(path string, recursive bool) bool {
 	for _, root := range DeniedRoots() {
-		if containsFold(root, path) {
+		if containsFold(root, path) || recursive && containsFold(path, root) {
 			return true
 		}
 	}

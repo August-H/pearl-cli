@@ -174,6 +174,7 @@ func CodexUsage(ctx context.Context) (Usage, error) {
 	ctx, cancel := context.WithTimeout(ctx, usageTimeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, path, "app-server")
+	command.Env = agent.ProviderEnvironment("CODEX_HOME")
 	command.Dir = os.TempDir()
 	command.WaitDelay = 2 * time.Second
 	var stderr codexTailBuffer
@@ -219,7 +220,10 @@ func CodexUsage(ctx context.Context) (Usage, error) {
 		return result || failure
 	}
 	for !answered(accountID) || !answered(limitsID) {
-		line, readErr := reader.ReadBytes('\n')
+		line, readErr := readProviderLine(reader)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return Usage{}, fmt.Errorf("read Codex response: %w", readErr)
+		}
 		var message struct {
 			ID     *int            `json:"id"`
 			Result json.RawMessage `json:"result"`
@@ -227,7 +231,7 @@ func CodexUsage(ctx context.Context) (Usage, error) {
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		if json.Unmarshal(line, &message) == nil && message.ID != nil {
+		if json.Unmarshal(line, &message) == nil && message.ID != nil && (*message.ID == accountID || *message.ID == limitsID) {
 			if message.Error != nil {
 				failures[*message.ID] = message.Error.Message
 			} else {

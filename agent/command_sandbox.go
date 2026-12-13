@@ -163,7 +163,8 @@ func seatbeltProfile(s commandSandbox) string {
 }
 
 func bubblewrapArguments(s commandSandbox, executable string, args []string, directory string) []string {
-	arguments := []string{"--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--die-with-parent"}
+	arguments := []string{"--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc",
+		"--die-with-parent", "--new-session", "--unshare-ipc", "--cap-drop", "ALL"}
 	if !s.Network {
 		arguments = append(arguments, "--unshare-net")
 	}

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,31 @@ import (
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/workspacepath"
 )
+
+const maxProviderLineBytes = 16 << 20
+
+func readProviderLine(reader *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := reader.ReadSlice('\n')
+		if len(part) > maxProviderLineBytes-len(line) {
+			return nil, errors.New("provider message exceeds 16 MiB")
+		}
+		line = append(line, part...)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return line, err
+		}
+	}
+}
+
+func validateProviderArguments(model, sessionID string) error {
+	for _, value := range []string{model, sessionID} {
+		if strings.HasPrefix(strings.TrimSpace(value), "-") || strings.ContainsAny(value, "\x00\r\n") {
+			return errors.New("invalid provider model or session ID")
+		}
+	}
+	return nil
+}
 
 // externalRun is the setup shared by harnesses that drive a CLI the user
 // installed and signed in to themselves.
@@ -150,23 +176,6 @@ func findInstalledCLI(pathEnvironment, name string) (string, bool) {
 	return "", false
 }
 
-// environmentWithout copies the environment minus the named variables. Names
-// compare without regard to case because Windows treats them that way.
-func environmentWithout(names ...string) []string {
-	removed := make(map[string]bool, len(names))
-	for _, name := range names {
-		removed[strings.ToUpper(name)] = true
-	}
-	var kept []string
-	for _, value := range os.Environ() {
-		name, _, _ := strings.Cut(value, "=")
-		if !removed[strings.ToUpper(name)] {
-			kept = append(kept, value)
-		}
-	}
-	return kept
-}
-
 // agentPath makes a path from a tool call absolute against the workspace.
 func agentPath(workspace, path string) string {
 	if filepath.IsAbs(path) {
@@ -218,22 +227,25 @@ func workspaceRelativePath(workspace, target string) (string, string, bool) {
 	return "", "", false
 }
 
-// agentMayRead allows reads anywhere except credentials, protected files
-// (.git, .env*), and Pearl's own files. The user's skills live in Pearl's
-// config folder and stay readable because jobs are told to open them.
-func agentMayRead(workspace, path string) error {
-	path = agentPath(workspace, path)
-	canonical := workspacepath.CanonicalPath(path)
+func checkAgentRead(path, canonical string, recursive bool) error {
 	if workspacepath.HasProtectedSegment(path) || workspacepath.HasProtectedSegment(canonical) {
 		return fmt.Errorf("Pearl doesn't let agents read %s because access to .git and .env files is not allowed", path)
 	}
-	if directory, err := agent.SkillsDirectory(); err == nil && workspacepath.ContainsPath(directory, canonical) {
-		return nil
+	if directory, err := agent.SkillsDirectory(); err == nil && !recursive {
+		skills := filepath.Join(workspacepath.CanonicalPath(filepath.Dir(directory)), "skills")
+		if workspacepath.Contains(skills, canonical) && strings.EqualFold(filepath.Ext(canonical), ".md") {
+			return nil
+		}
 	}
-	if workspacepath.Denied(canonical) {
+	if workspacepath.DeniedCanonical(canonical, recursive) {
 		return fmt.Errorf("Pearl doesn't let agents read %s because it may hold credentials", path)
 	}
 	return nil
+}
+
+func agentMayRead(workspace, path string, recursive bool) error {
+	path = agentPath(workspace, path)
+	return checkAgentRead(path, workspacepath.CanonicalPath(path), recursive)
 }
 
 // agentMayWrite allows writes only inside the job's workspace, excluding

@@ -131,34 +131,27 @@ func (r ClaudeRunner) Run(
 	return run.result()
 }
 
-// ClaudeEnvironment is what Pearl starts Claude Code with. It removes the markers
-// that would make Claude Code refuse to start inside a Claude Code session, and
-// any shell settings that send it to another endpoint or rename its models. Those
-// would make the Anthropic models Pearl lists run on something else.
 func ClaudeEnvironment() []string {
-	var kept []string
-	for _, value := range environmentWithout(
-		"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
-		"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
-		"ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
-	) {
-		name := strings.ToUpper(value)
-		if !strings.HasPrefix(name, "ANTHROPIC_DEFAULT_") && !strings.HasPrefix(name, "ANTHROPIC_CUSTOM_MODEL_OPTION") {
-			kept = append(kept, value)
-		}
-	}
-	return kept
+	return agent.ProviderEnvironment("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+		"DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR")
+}
+
+func claudeIsolationArguments(settings string) []string {
+	return []string{"--setting-sources", "user", "--strict-mcp-config", "--settings", settings}
 }
 
 // claudeArguments asks for the CLI's streaming interface. Permission requests
 // come back over stdio so Pearl can answer them, and Bash runs in Claude Code's
 // own sandbox with Pearl's protected paths unreadable.
 func claudeArguments(model, sessionID string) ([]string, error) {
-	sandbox, err := json.Marshal(map[string]any{"sandbox": map[string]any{
+	if err := validateProviderArguments(model, sessionID); err != nil {
+		return nil, err
+	}
+	sandbox, err := json.Marshal(map[string]any{"disableAllHooks": true, "sandbox": map[string]any{
 		"enabled":                  true,
 		"autoAllowBashIfSandboxed": true,
 		"allowUnsandboxedCommands": false,
-		"filesystem":               map[string]any{"denyRead": workspacepath.DeniedRoots()},
+		"filesystem":               map[string]any{"denyRead": workspacepath.DeniedRoots(), "denyWrite": workspacepath.DeniedWriteRoots()},
 	}})
 	if err != nil {
 		return nil, err
@@ -167,9 +160,9 @@ func claudeArguments(model, sessionID string) ([]string, error) {
 	arguments := []string{
 		"-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
 		"--permission-prompt-tool", "stdio", "--permission-mode", "default",
-		"--settings", string(sandbox),
 		"--append-system-prompt", codexDeveloperInstructions(skills),
 	}
+	arguments = append(arguments, claudeIsolationArguments(string(sandbox))...)
 	if model = strings.TrimSpace(model); model != "" {
 		arguments = append(arguments, "--model", model)
 	}
@@ -184,21 +177,28 @@ func claudeArguments(model, sessionID string) ([]string, error) {
 func claudeToolDecision(tool string, input map[string]any, workspace string, permissions agent.CommandPermissions) error {
 	switch tool {
 	case "Read", "Glob", "Grep", "LS", "NotebookRead":
-		for _, key := range []string{"file_path", "path", "notebook_path"} {
-			if path, _ := input[key].(string); path != "" {
-				if err := agentMayRead(workspace, path); err != nil {
-					return err
-				}
-			}
+		recursive := tool == "Glob" || tool == "Grep" || tool == "LS"
+		key := "file_path"
+		if recursive {
+			key = "path"
+		} else if tool == "NotebookRead" {
+			key = "notebook_path"
 		}
-		return nil
+		path, err := claudeToolPath(input, key, recursive)
+		if err != nil {
+			return err
+		}
+		return agentMayRead(workspace, path, recursive)
 	case "Edit", "MultiEdit", "Write", "NotebookEdit":
-		for _, key := range []string{"file_path", "notebook_path"} {
-			if path, _ := input[key].(string); path != "" {
-				return agentMayWrite(workspace, path)
-			}
+		key := "file_path"
+		if tool == "NotebookEdit" {
+			key = "notebook_path"
 		}
-		return errors.New("Pearl can't tell which file this edit changes")
+		path, err := claudeToolPath(input, key, false)
+		if err != nil {
+			return err
+		}
+		return agentMayWrite(workspace, path)
 	case "Bash":
 		// Sandboxed commands are allowed without asking, so one that reaches
 		// Pearl can't be sandboxed on this system.
@@ -217,6 +217,22 @@ func claudeToolDecision(tool string, input map[string]any, workspace string, per
 		return errors.New("nobody can answer during this turn. End your turn with a final message that starts with " + codexQuestionMarker + " and your question")
 	}
 	return fmt.Errorf("Pearl doesn't allow %s in unattended jobs", tool)
+}
+
+func claudeToolPath(input map[string]any, key string, optional bool) (string, error) {
+	for _, other := range []string{"file_path", "path", "notebook_path"} {
+		if _, present := input[other]; present && other != key {
+			return "", errors.New("ambiguous file paths in tool request")
+		}
+	}
+	if _, present := input[key]; !present && optional {
+		return ".", nil
+	}
+	path, ok := input[key].(string)
+	if !ok || strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("missing or invalid %s", key)
+	}
+	return path, nil
 }
 
 type claudePendingTool struct {
@@ -288,7 +304,7 @@ func (s *claudeSession) closeInput() {
 func (s *claudeSession) read(output io.Reader) error {
 	reader := bufio.NewReaderSize(output, 64<<10)
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readProviderLine(reader)
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
 			var event claudeEvent
 			if json.Unmarshal(trimmed, &event) == nil {

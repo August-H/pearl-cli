@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -88,6 +89,52 @@ func TestLoadSkillsWithoutAFolderHasNoSkillsOrTool(t *testing.T) {
 	for _, tool := range agentTools(RunOptions{}) {
 		if tool["function"].(map[string]any)["name"] == readSkillTool {
 			t.Fatal("read_skill tool offered with no skills saved")
+		}
+	}
+}
+
+func TestSkillsUsePrivateDirectoryAndBoundedRegularFiles(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "config")
+	t.Setenv("PEARL_CONFIG_DIR", config)
+	directory, err := EnsureSkillsDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		for _, path := range []string{config, directory} {
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o077 != 0 {
+				t.Fatalf("expected a private directory: %s, %v", path, err)
+			}
+		}
+	}
+	writeSkillFile(t, filepath.Join(directory, "large.md"), strings.Repeat("a", maxSkillBytes+1))
+	writeSkillFile(t, filepath.Join(directory, "long.md"), "---\nname: "+strings.Repeat("a", maxSkillNameLen+1)+"\n---\n")
+	path := filepath.Join(directory, "valid.md")
+	writeSkillFile(t, path, "one\r\ntwo")
+	outside := filepath.Join(config, "other.md")
+	writeSkillFile(t, outside, "private")
+	if err := os.Link(outside, filepath.Join(directory, "linked.md")); err != nil {
+		t.Fatal(err)
+	}
+	skills, err := LoadSkills()
+	if err != nil || len(skills) != 1 || skills[0].Name != "valid" {
+		t.Fatalf("skills = %v, %v", skills, err)
+	}
+	if text, err := skills[0].Read(); err != nil || text != "one\ntwo" {
+		t.Fatalf("skill read = %q, %v", text, err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := skills[0].Read(); err == nil {
+			t.Fatal("skill re-read followed a replacement link")
+		}
+		if skills, err := LoadSkills(); err != nil || len(skills) != 0 {
+			t.Fatalf("linked skills = %v, %v", skills, err)
 		}
 	}
 }
