@@ -36,15 +36,6 @@ const (
 	updateSkipVersion
 )
 
-func runDashboardWithUpdate(args []string) int {
-	if len(args) == 0 {
-		if handled, code := runStartupUpdate(); handled {
-			return code
-		}
-	}
-	return runDashboard(args)
-}
-
 func runStartupUpdate() (bool, int) {
 	if os.Getenv("PEARL_NO_UPDATE_CHECK") != "" || !hasComparableVersion(version) ||
 		!term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {

@@ -433,6 +433,15 @@ func runDashboard(args []string) int {
 	if !term.IsTerminal(int(os.Stdout.Fd())) || !term.IsTerminal(int(os.Stdin.Fd())) {
 		return printError("Dashboard", fmt.Errorf("requires an interactive terminal"))
 	}
+	restoreOutput, err := enableDashboardOutput(os.Stdout)
+	if err != nil {
+		return printError("Dashboard", err)
+	}
+	defer restoreOutput()
+
+	if handled, code := runStartupUpdate(); handled {
+		return code
+	}
 	if err := ensureDaemonRunning(); err != nil {
 		return printError("Dashboard", err)
 	}
