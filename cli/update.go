@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -145,25 +144,16 @@ func installLatestRelease(force bool) int {
 		return printError("Update", err)
 	}
 	defer body.Close()
-	oldPath, err := oldExecutablePath()
-	if err != nil {
-		return printError("Update", err)
-	}
-	if err := applyUpdate(body, selfupdate.Options{
-		Checksum:    expectedChecksum,
-		OldSavePath: oldPath,
-	}); err != nil {
+	if err := applyUpdate(body, selfupdate.Options{Checksum: expectedChecksum}); err != nil {
 		if rollbackErr := selfupdate.RollbackError(err); rollbackErr != nil {
 			err = fmt.Errorf("%w; rollback also failed: %v", err, rollbackErr)
 		}
 		return printError("Update", err)
 	}
 	if length >= 0 {
-		fmt.Printf("Updated to %s (%.1f MiB); previous binary saved as %s\n",
-			release.TagName, float64(length)/(1024*1024), filepath.Base(oldPath))
+		fmt.Printf("Updated to %s (%.1f MiB)\n", release.TagName, float64(length)/(1024*1024))
 	} else {
-		fmt.Printf("Updated to %s; previous binary saved as %s\n",
-			release.TagName, filepath.Base(oldPath))
+		fmt.Printf("Updated to %s\n", release.TagName)
 	}
 	return restartDaemonAfterUpdate()
 }
@@ -373,18 +363,6 @@ func downloadBinary(ctx context.Context, rawURL string) (io.ReadCloser, int64, e
 		remaining: maxUpdateBinaryBytes,
 		limit:     maxUpdateBinaryBytes,
 	}, response.ContentLength, nil
-}
-
-func oldExecutablePath() (string, error) {
-	executable, err := os.Executable()
-	if err != nil {
-		return "", fmt.Errorf("locate current executable: %w", err)
-	}
-	resolved, err := filepath.EvalSymlinks(executable)
-	if err != nil {
-		resolved = executable
-	}
-	return resolved + ".old", nil
 }
 
 func exeSuffix() string {

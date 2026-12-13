@@ -275,8 +275,8 @@ func TestInstallLatestReleaseDownloadsVerifiesAndApplies(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("installLatestRelease exited %d, stderr=%q", code, stderr)
 	}
-	if !strings.Contains(stdout, "Updated to v99.0.0") {
-		t.Fatalf("stdout missing success line: %q", stdout)
+	if !strings.Contains(stdout, "Updated to v99.0.0 (0.0 MiB)\n") {
+		t.Fatalf("unexpected update output: %q", stdout)
 	}
 	if string(appliedBody) != string(newBinary) {
 		t.Fatalf("applied body = %q, want the downloaded binary", appliedBody)
@@ -284,19 +284,8 @@ func TestInstallLatestReleaseDownloadsVerifiesAndApplies(t *testing.T) {
 	if string(appliedOptions.Checksum) != string(sum[:]) {
 		t.Fatalf("applied checksum = %x, want %x", appliedOptions.Checksum, sum[:])
 	}
-	if appliedOptions.OldSavePath == "" {
-		t.Fatal("applied options did not keep the old executable path")
-	}
-}
-
-func TestOldExecutablePathKeepsRollbackCopyNextToBinary(t *testing.T) {
-	oldPath, err := oldExecutablePath()
-	if err != nil {
-		t.Skipf("cannot locate the test executable: %v", err)
-	}
-	if filepath.Base(oldPath) != filepath.Base(os.Args[0])+".old" &&
-		!strings.HasSuffix(oldPath, ".old") {
-		t.Fatalf("oldExecutablePath = %q, want a .old sibling of the binary", oldPath)
+	if appliedOptions.OldSavePath != "" {
+		t.Fatalf("unexpected backup path: %q", appliedOptions.OldSavePath)
 	}
 }
 
