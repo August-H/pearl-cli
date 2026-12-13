@@ -303,7 +303,7 @@ func AntigravityModels(ctx context.Context) ([]AgentModel, error) {
 	ctx, cancel := context.WithTimeout(ctx, agentModelsTimeout)
 	defer cancel()
 	directory := filepath.Join(profile, "tmp")
-	command := exec.CommandContext(ctx, install.Server, antigravityServerArguments()...)
+	command := exec.CommandContext(ctx, install.Server, antigravityArguments(install, profile)...)
 	command.Dir = directory
 	command.Env = antigravityEnvironment(install, profile, false)
 	var signedOut sync.Once
@@ -337,6 +337,9 @@ func AntigravityModels(ctx context.Context) ([]AgentModel, error) {
 	default:
 	}
 	if err != nil {
+		if isAntigravityAuthError(err) {
+			return nil, ErrAntigravitySignIn
+		}
 		return nil, fmt.Errorf("ask Antigravity for its models: %w", err)
 	}
 	for _, option := range setup.ConfigOptions {

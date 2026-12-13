@@ -64,9 +64,9 @@ The model you pick in `pearl model` selects both the provider and its harness:
 |---|---|---|
 | Claude | `pearl auth login claude` | Installed `claude` CLI (`PEARL_CLAUDE_PATH`) |
 | GPT | `pearl auth login chatgpt` | Installed `codex` CLI (`PEARL_CODEX_PATH`) |
-| Gemini | `pearl auth login antigravity` | Installed `agy_acp_server` (`PEARL_ANTIGRAVITY_PATH`) |
+| Gemini | `pearl auth login antigravity` | Antigravity CLI (`PEARL_ANTIGRAVITY_PATH`, downloaded automatically on login) |
 
-Pearl does not bundle external CLIs—install Codex, Claude Code, or Antigravity yourself if you use those models. Check live plan limits with `pearl usage` or `pearl accounts`.
+Pearl does not bundle Codex or Claude Code—install them yourself if you use those models. For Gemini, `pearl auth login antigravity` (or `pearl auth login gemini`) uses an existing Antigravity CLI / T3 Code install or downloads Google's Antigravity CLI automatically. Check live plan limits with `pearl usage` or `pearl accounts`.
 
 ## Autonomous mode
 

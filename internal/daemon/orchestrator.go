@@ -948,14 +948,15 @@ func askAntigravity(ctx context.Context, model, prompt string, progress orchestr
 	if err != nil {
 		return "", err
 	}
+	serverArgs := antigravityArguments(install, profile)
 	program, arguments, err := agent.SandboxedTerminalProcess(
-		scratch, []string{profile}, true, install.Server, antigravityServerArguments(), scratch,
+		scratch, []string{profile}, true, install.Server, serverArgs, scratch,
 	)
 	if err != nil {
 		if !errors.Is(err, agent.ErrNoSandbox) || !permissions.AllowUnsandboxed {
 			return "", err
 		}
-		program, arguments = install.Server, antigravityServerArguments()
+		program, arguments = install.Server, serverArgs
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1002,7 +1003,7 @@ func askAntigravity(ctx context.Context, model, prompt string, progress orchestr
 	}
 	stop()
 	_ = client.wait()
-	if needsSignIn {
+	if needsSignIn || isAntigravityAuthError(err) {
 		return "", ErrAntigravitySignIn
 	}
 	if err != nil {

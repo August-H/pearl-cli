@@ -354,17 +354,19 @@ func TestFindAntigravity(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv(antigravityPathEnvironment, "")
-	if _, err := FindAntigravity(); err == nil || !strings.Contains(err.Error(), "doesn't download") {
+	if _, err := FindAntigravity(); !errors.Is(err, ErrAntigravityNotInstalled) {
 		t.Fatalf("missing server error = %v", err)
 	}
 
-	server := filepath.Join(directory, "custom_server")
-	if err := os.WriteFile(server, nil, 0o700); err != nil {
+	// Legacy agy_acp_server override requires localharness_external beside it.
+	legacyServer := filepath.Join(directory, "agy_acp_server")
+	if err := os.WriteFile(legacyServer, nil, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(antigravityPathEnvironment, server)
+	t.Setenv(antigravityPathEnvironment, legacyServer)
 	if _, err := FindAntigravity(); err == nil || !strings.Contains(err.Error(), "localharness_external") {
 		t.Fatalf("missing harness error = %v", err)
 	}
@@ -376,19 +378,26 @@ func TestFindAntigravity(t *testing.T) {
 		t.Fatal(err)
 	}
 	install, err := FindAntigravity()
-	if err != nil || install.Server != server || install.Harness != filepath.Join(directory, harnessName) {
-		t.Fatalf("install = %+v, %v", install, err)
+	if err != nil || install.Server != legacyServer || install.Harness != filepath.Join(directory, harnessName) || install.CLI {
+		t.Fatalf("legacy install = %+v, %v", install, err)
 	}
 
-	// T3 Code's copy is used only through its own record of the active release.
+	// Modern Antigravity CLI override needs no companion harness.
+	cliDir := t.TempDir()
+	cliBin := filepath.Join(cliDir, antigravityCLIBinaryName(runtime.GOOS))
+	if err := os.WriteFile(cliBin, []byte("cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(antigravityPathEnvironment, cliBin)
+	install, err = FindAntigravity()
+	if err != nil || install.Server != cliBin || install.Harness != "" || !install.CLI {
+		t.Fatalf("CLI override install = %+v, %v", install, err)
+	}
+
+	// T3 Code's copy is used only through its own record of the active release,
+	// supporting both modern CLI binaries and legacy agy_acp_server releases.
 	t.Setenv(antigravityPathEnvironment, "")
-	platform, arch := runtime.GOOS, runtime.GOARCH
-	if platform == "windows" {
-		platform = "win32"
-	}
-	if arch == "amd64" {
-		arch = "x64"
-	}
+	platform, arch := antigravityPlatformArch()
 	serverName := "agy_acp_server.par"
 	if runtime.GOOS == "windows" {
 		serverName = "agy_acp_server.exe"
@@ -400,7 +409,7 @@ func TestFindAntigravity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{serverName, harnessName} {
-		if err := os.WriteFile(filepath.Join(version, name), nil, 0o700); err != nil {
+		if err := os.WriteFile(filepath.Join(version, name), []byte("x"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -414,8 +423,40 @@ func TestFindAntigravity(t *testing.T) {
 		t.Fatal(err)
 	}
 	install, err = FindAntigravity()
-	if err != nil || install.Server != filepath.Join(version, serverName) {
-		t.Fatalf("T3 install = %+v, %v", install, err)
+	if err != nil || install.Server != filepath.Join(version, serverName) || install.CLI {
+		t.Fatalf("T3 legacy install = %+v, %v", install, err)
+	}
+
+	// Modern T3 Code release with the Antigravity CLI binary.
+	t3CLI := filepath.Join(version, antigravityCLIBinaryName(runtime.GOOS))
+	if err := os.WriteFile(t3CLI, []byte("cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	install, err = FindAntigravity()
+	if err != nil || install.Server != t3CLI || !install.CLI {
+		t.Fatalf("T3 CLI install = %+v, %v", install, err)
+	}
+
+	// Pearl's own managed CLI takes precedence over T3 Code's copy.
+	pearlManaged, err := pearlAntigravityDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pearlRelease := strings.Repeat("b", 64)
+	pearlVersion := filepath.Join(pearlManaged, "versions", pearlRelease)
+	if err := os.MkdirAll(pearlVersion, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pearlBin := filepath.Join(pearlVersion, antigravityCLIBinaryName(runtime.GOOS))
+	if err := os.WriteFile(pearlBin, []byte("pearl-cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeActiveAntigravityRelease(pearlManaged, pearlRelease); err != nil {
+		t.Fatal(err)
+	}
+	install, err = FindAntigravity()
+	if err != nil || install.Server != pearlBin || !install.CLI {
+		t.Fatalf("Pearl managed install = %+v, %v", install, err)
 	}
 }
 

@@ -1135,6 +1135,21 @@ func TestDashboardUnifiesAuthCommands(t *testing.T) {
 			}
 		}
 	}
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"auth", "login", "antigravity"}, true},
+		{[]string{"auth", "login", "gemini"}, true},
+		{[]string{"auth", "login", "claude"}, true},
+		{[]string{"auth", "login", "chatgpt"}, false},
+		{[]string{"auth", "status", "antigravity"}, false},
+		{[]string{"auth", "login", "--help"}, false},
+	} {
+		if got := dashboardNeedsInteractiveTerminal(tc.args); got != tc.want {
+			t.Errorf("dashboardNeedsInteractiveTerminal(%v) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
 }
 
 func numberedBody(count int) string {

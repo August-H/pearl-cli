@@ -31,7 +31,7 @@ var deniedHomePaths = []string{
 // itself). Agents may still read and execute tools from these folders, but may
 // never write to them or receive an outside write grant covering them.
 var deniedWriteHomePaths = []string{
-	".local/bin", "bin", "go/bin", ".cargo/bin",
+	".local/bin", "bin", "go/bin", ".cargo/bin", ".pearl/tools",
 }
 
 // DeniedRoots returns every path no agent may touch: the list above plus
