@@ -648,25 +648,25 @@ func dashboardLoop(
 		if autonomousFormView != nil {
 			frame := autonomousFormView.render(width, height, color)
 			inputLock.Unlock()
-			fmt.Fprint(output, frameRenderer.render(frame, width, height))
+			frameRenderer.writeTo(output, frame, width, height)
 			return
 		}
 		if responseView != nil {
 			frame := responseView.render(width, height, color)
 			inputLock.Unlock()
-			fmt.Fprint(output, frameRenderer.render(frame, width, height))
+			frameRenderer.writeTo(output, frame, width, height)
 			return
 		}
 		if modelView != nil {
 			screen := modelView.screen(width, height, color)
 			inputLock.Unlock()
-			fmt.Fprint(output, frameRenderer.render(screen.Frame, width, height))
+			frameRenderer.writeTo(output, screen.Frame, width, height)
 			return
 		}
 		if autonomousView != nil {
 			frame := autonomousView.screen.frame("Esc back", width, height, color, time.Now())
 			inputLock.Unlock()
-			fmt.Fprint(output, frameRenderer.render(frame, width, height))
+			frameRenderer.writeTo(output, frame, width, height)
 			return
 		}
 		if jobDetailsView != nil {
@@ -678,15 +678,18 @@ func dashboardLoop(
 			if view.keepSelected && view.selected >= 0 &&
 				view.selected < len(screen.HeaderPositions) {
 				header := screen.HeaderPositions[view.selected]
+				prevScroll := view.scroll
 				if view.bodyHeight == 0 || header < view.scroll {
 					view.scroll = header
 				} else if header >= view.scroll+screen.BodyHeight {
 					view.scroll = header - screen.BodyHeight + 1
 				}
-				screen = renderJobViewScreenWithQuitLabel(
-					view.job, view.sections, width, height,
-					view.selected, view.scroll, color, "Esc back",
-				)
+				if view.scroll != prevScroll {
+					screen = renderJobViewScreenWithQuitLabel(
+						view.job, view.sections, width, height,
+						view.selected, view.scroll, color, "Esc back",
+					)
+				}
 			}
 			view.scroll = min(
 				max(0, view.scroll), max(0, screen.TotalLines-screen.BodyHeight),
@@ -697,8 +700,7 @@ func dashboardLoop(
 			view.keepSelected = false
 			*jobDetailsView = view
 			inputLock.Unlock()
-			frameRenderer = dashboardFrameRenderer{}
-			fmt.Fprint(output, "\x1b[H\x1b[2J", dashboardTerminalFrame(screen.Frame))
+			frameRenderer.writeTo(output, screen.Frame, width, height)
 			return
 		}
 		if jobsView.open {
@@ -748,7 +750,7 @@ func dashboardLoop(
 			)
 			jobsView.bodyHeight = screen.BodyHeight
 			inputLock.Unlock()
-			fmt.Fprint(output, frameRenderer.render(screen.Frame, width, height))
+			frameRenderer.writeTo(output, screen.Frame, width, height)
 			return
 		}
 		boardJobs, visibleLoadErr := workspaceJobs, loadErr
@@ -780,7 +782,7 @@ func dashboardLoop(
 		inboxNavigation.bodyHeight = max(2, visibleInbox.visibleRows)
 		frame := bodyScroll.fit(body, composer, width, height, color)
 		inputLock.Unlock()
-		fmt.Fprint(output, frameRenderer.render(frame, width, height))
+		frameRenderer.writeTo(output, frame, width, height)
 	}
 	draw(true)
 	subscriptions := newSubscriptionMonitor(sessionContext, checkSubscriptions)
@@ -1765,18 +1767,27 @@ func (scroll *dashboardBodyScroll) apply(action string) bool {
 
 // fit returns a screenful: the scrolled part of the body above the input box.
 func (scroll *dashboardBodyScroll) fit(body, composer string, width, height int, color bool) string {
-	composerLines := strings.Split(strings.TrimSuffix(composer, "\n"), "\n")
-	bodyLines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
-	visible := height - len(composerLines)
+	trimmedComposer := strings.TrimSuffix(composer, "\n")
+	trimmedBody := strings.TrimSuffix(body, "\n")
+	composerCount := strings.Count(trimmedComposer, "\n") + 1
+	bodyCount := strings.Count(trimmedBody, "\n") + 1
+	visible := height - composerCount
 	// With no real height, or no room left for the body, keep the input box.
 	if height <= 0 || visible < 2 {
 		*scroll = dashboardBodyScroll{}
 		return dashboardFitHeight(body+composer, height)
 	}
-	if len(bodyLines) <= visible {
-		*scroll = dashboardBodyScroll{total: len(bodyLines), visible: visible}
-		return strings.Join(append(bodyLines, composerLines...), "\n")
+	if bodyCount <= visible {
+		*scroll = dashboardBodyScroll{total: bodyCount, visible: visible}
+		var out strings.Builder
+		out.Grow(len(trimmedBody) + 1 + len(trimmedComposer))
+		out.WriteString(trimmedBody)
+		out.WriteByte('\n')
+		out.WriteString(trimmedComposer)
+		return out.String()
 	}
+	composerLines := strings.Split(trimmedComposer, "\n")
+	bodyLines := strings.Split(trimmedBody, "\n")
 	// One line says there's more.
 	visible--
 	// While scrolled up, stay on the same lines as new ones arrive below.
@@ -2830,21 +2841,26 @@ func (inbox *dashboardInbox) parts(jobs []store.Job, now time.Time, width, heigh
 		jobs, commandText, dashboardNotice{text: notice, level: commandView.noticeLevel}, width, color, selectedSuggestion,
 		commandView, *inbox, loadErr == nil,
 	)
-	var frame bytes.Buffer
+	var body string
 	if loadErr == nil && len(inbox.jobs) > 0 {
 		available := 0
 		if height > 0 && commandView.command == "" {
 			available = max(1, height-strings.Count(composer, "\n"))
 		}
-		frame.WriteString(inbox.render(now, width, available, color, inbox.focused(commandView, commandText)))
+		body = inbox.render(now, width, available, color, inbox.focused(commandView, commandText))
 	} else {
-		frame.WriteString(renderDashboardEmpty(jobs, now, width, color, loadErr, commandView.command == ""))
+		body = renderDashboardEmpty(jobs, now, width, color, loadErr, commandView.command == "")
 	}
-	if commandView.command != "" {
-		fmt.Fprintln(&frame)
-		fmt.Fprint(&frame, renderDashboardCommandOutput(commandView, width, color))
-		fmt.Fprintln(&frame)
+	if commandView.command == "" {
+		return body, composer
 	}
+	cmdOut := renderDashboardCommandOutput(commandView, width, color)
+	var frame strings.Builder
+	frame.Grow(len(body) + len(cmdOut) + 2)
+	frame.WriteString(body)
+	frame.WriteByte('\n')
+	frame.WriteString(cmdOut)
+	frame.WriteByte('\n')
 	return frame.String(), composer
 }
 
@@ -3189,41 +3205,71 @@ func renderDashboardComposerWithView(
 	inbox dashboardInbox,
 	daemonActive bool,
 ) string {
-	var composer bytes.Buffer
+	var composer strings.Builder
+	composer.Grow(width*6 + 128)
 	displayText := commandText
 	focused := daemonActive && inbox.focused(view, commandText)
 	if notice.text != "" {
-		fmt.Fprintln(&composer, dashboardPaint(
-			color, dashboardNoticeColor(notice.level), dashboardTruncate(notice.text, width),
-		))
+		writePainted(&composer, color, dashboardNoticeColor(notice.level), dashboardTruncate(notice.text, width))
+		composer.WriteByte('\n')
 	}
 	if !focused {
-		fmt.Fprintln(&composer, renderDashboardJobCounts(
+		composer.WriteString(renderDashboardJobCounts(
 			inbox.running, inbox.queued, inbox.waiting, width, color, daemonActive,
 		))
+		composer.WriteByte('\n')
 	}
 	if width < 8 {
 		value := displayText
 		if value == "" {
 			value = "Type"
 		}
-		fmt.Fprintln(&composer, dashboardTruncate("› "+value, width))
+		writeDashboardTruncated(&composer, "› "+value, width)
+		composer.WriteByte('\n')
 		return composer.String()
 	}
 
-	border := strings.Repeat("─", width-2)
-	fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, "╭"+border+"╮"))
-	innerWidth := width - 4
-	indicator := "› "
-	plainContent := indicator
-	styledContent := dashboardPaint(color, ansiCyan, indicator)
-	if commandText == "" {
-		placeholder := dashboardTruncate("Type a Pearl command", max(0, innerWidth-2))
-		if view.commandMode {
-			placeholder = dashboardTruncate("█ Type a Pearl command", max(0, innerWidth-2))
+	writeBoxRule := func(left, right string) {
+		if color {
+			composer.WriteString(ansiDim)
 		}
-		plainContent += placeholder
-		styledContent += dashboardPaint(color, ansiDim, placeholder)
+		composer.WriteString(left)
+		writeRule(&composer, width-2)
+		composer.WriteString(right)
+		if color {
+			composer.WriteString(ansiReset)
+		}
+		composer.WriteByte('\n')
+	}
+	writeBar := func() {
+		writePainted(&composer, color, ansiDim, "│")
+	}
+
+	writeBoxRule("╭", "╮")
+	innerWidth := width - 4
+	const indicator = "› "
+	if commandText == "" {
+		placeholder := "Type a Pearl command"
+		if view.commandMode {
+			placeholder = "█ Type a Pearl command"
+		}
+		placeholderLimit := max(0, innerWidth-2)
+		writeBar()
+		composer.WriteByte(' ')
+		writePainted(&composer, color, ansiCyan, indicator)
+		if color {
+			composer.WriteString(ansiDim)
+		}
+		placeholderRunes := writeDashboardTruncated(&composer, placeholder, placeholderLimit)
+		if color {
+			composer.WriteString(ansiReset)
+		}
+		if pad := innerWidth - (2 + placeholderRunes); pad > 0 {
+			writeSpaces(&composer, pad)
+		}
+		composer.WriteByte(' ')
+		writeBar()
+		composer.WriteByte('\n')
 	} else {
 		cursor := len(displayText)
 		if view.inputCursor != nil {
@@ -3244,22 +3290,26 @@ func renderDashboardComposerWithView(
 				plainPrefix = "↓ "
 				styledPrefix = dashboardPaint(color, ansiDim, plainPrefix)
 			}
-			padding := strings.Repeat(" ", max(0, innerWidth-len([]rune(plainPrefix+row))))
-			fmt.Fprintf(&composer, "%s %s%s%s %s\n", dashboardPaint(color, ansiDim, "│"), styledPrefix, row, padding, dashboardPaint(color, ansiDim, "│"))
+			writeBar()
+			composer.WriteByte(' ')
+			composer.WriteString(styledPrefix)
+			composer.WriteString(row)
+			if pad := innerWidth - (utf8.RuneCountInString(plainPrefix) + utf8.RuneCountInString(row)); pad > 0 {
+				writeSpaces(&composer, pad)
+			}
+			composer.WriteByte(' ')
+			writeBar()
+			composer.WriteByte('\n')
 		}
 	}
-	if commandText == "" {
-		padding := strings.Repeat(" ", max(0, innerWidth-len([]rune(plainContent))))
-		fmt.Fprintf(&composer, "%s %s%s %s\n", dashboardPaint(color, ansiDim, "│"), styledContent, padding, dashboardPaint(color, ansiDim, "│"))
-	}
 	var suggestions []dashboardCommandSuggestion
-	if !view.recalling {
+	if !view.recalling && commandText != "" {
 		suggestions = dashboardCommandSuggestionsWithContext(commandText, jobs, view.folders)
 	}
 	if len(suggestions) == 0 {
-		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, "╰"+border+"╯"))
+		writeBoxRule("╰", "╯")
 	} else {
-		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, "├"+border+"┤"))
+		writeBoxRule("├", "┤")
 		selectedSuggestion %= len(suggestions)
 		if selectedSuggestion < 0 {
 			selectedSuggestion += len(suggestions)
@@ -3279,18 +3329,21 @@ func renderDashboardComposerWithView(
 				prefix+suggestion.usage+"  "+suggestion.description,
 				innerWidth,
 			)
-			padding := strings.Repeat(" ", max(0, innerWidth-len([]rune(plainLine))))
-			fmt.Fprintf(&composer, "%s %s%s %s\n",
-				dashboardPaint(color, ansiDim, "│"),
-				renderDashboardSuggestionLine(prefix, suggestion.usage, suggestion.description, innerWidth, index == selectedSuggestion, color),
-				padding,
-				dashboardPaint(color, ansiDim, "│"),
-			)
+			writeBar()
+			composer.WriteByte(' ')
+			composer.WriteString(renderDashboardSuggestionLine(prefix, suggestion.usage, suggestion.description, innerWidth, index == selectedSuggestion, color))
+			if pad := innerWidth - utf8.RuneCountInString(plainLine); pad > 0 {
+				writeSpaces(&composer, pad)
+			}
+			composer.WriteByte(' ')
+			writeBar()
+			composer.WriteByte('\n')
 		}
-		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, "╰"+border+"╯"))
+		writeBoxRule("╰", "╯")
 	}
 	if focused {
-		fmt.Fprintln(&composer, inbox.hint(view, width, color))
+		inbox.writeHint(&composer, view, width, color)
+		composer.WriteByte('\n')
 	} else if view.model != "" || view.harness != "" || view.workspace != "" {
 		var details []string
 		if view.provider != "" {
@@ -3305,7 +3358,8 @@ func renderDashboardComposerWithView(
 		if view.workspace != "" {
 			details = append(details, "Workspace: "+dashboardText(displayJobDirectory(view.workspace)))
 		}
-		fmt.Fprintln(&composer, dashboardTruncate("  "+strings.Join(details, " · "), width))
+		writeDashboardTruncated(&composer, "  "+strings.Join(details, " · "), width)
+		composer.WriteByte('\n')
 	}
 
 	leftHint := ""
@@ -3323,13 +3377,25 @@ func renderDashboardComposerWithView(
 		leftHint = "  Esc inbox · ↑/↓ history"
 	}
 	if leftHint != "" {
-		fmt.Fprintln(&composer, dashboardPaint(
-			color, ansiDim, dashboardTruncate(leftHint, width),
-		))
+		if color {
+			composer.WriteString(ansiDim)
+		}
+		writeDashboardTruncated(&composer, leftHint, width)
+		if color {
+			composer.WriteString(ansiReset)
+		}
+		composer.WriteByte('\n')
 	}
 	if view.inputCursor != nil && view.mouseScroll {
-		selectionHint := "  Mouse scroll on · Shift+drag to select · F2 mouse off"
-		fmt.Fprintln(&composer, dashboardPaint(color, ansiDim, dashboardTruncate(selectionHint, width)))
+		const selectionHint = "  Mouse scroll on · Shift+drag to select · F2 mouse off"
+		if color {
+			composer.WriteString(ansiDim)
+		}
+		writeDashboardTruncated(&composer, selectionHint, width)
+		if color {
+			composer.WriteString(ansiReset)
+		}
+		composer.WriteByte('\n')
 	}
 	return composer.String()
 }
@@ -3359,24 +3425,8 @@ func renderDashboardJobCounts(
 }
 
 func dashboardJobAge(job store.Job, now time.Time) string {
-	started := job.CreatedAt
-	if job.Status == store.JobRunning && job.StartedAt != nil {
-		started = *job.StartedAt
-	}
-	age := now.Sub(started)
-	if age < 0 {
-		age = 0
-	}
-	switch {
-	case age < time.Minute:
-		return fmt.Sprintf("%ds", int(age.Seconds()))
-	case age < time.Hour:
-		return fmt.Sprintf("%dm", int(age.Minutes()))
-	case age < 24*time.Hour:
-		return fmt.Sprintf("%dh", int(age.Hours()))
-	default:
-		return fmt.Sprintf("%dd", int(age.Hours()/24))
-	}
+	var buf [16]byte
+	return string(appendDashboardJobAge(buf[:0], &job, now))
 }
 
 func dashboardPaint(enabled bool, code, value string) string {
@@ -3391,14 +3441,68 @@ func dashboardText(value string) string {
 }
 
 func dashboardTextPrefix(value string, limit int) string {
-	if limit <= 0 {
+	if limit <= 0 || value == "" {
 		return ""
 	}
+	// Fast path for clean printable ASCII without leading/trailing/consecutive spaces.
+	ascii := true
+	prevSpace := true
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= utf8.RuneSelf || c < 0x20 || c == 0x7f {
+			ascii = false
+			break
+		}
+		if c == ' ' {
+			if prevSpace {
+				ascii = false
+				break
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+		if i+1 == limit {
+			if !prevSpace {
+				return value[:limit]
+			}
+			ascii = false
+			break
+		}
+	}
+	if ascii && !prevSpace {
+		return value
+	}
+
 	var text strings.Builder
 	text.Grow(min(len(value), limit))
 	space := false
-	for _, character := range value {
-		if unicode.IsControl(character) || unicode.IsSpace(character) {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= utf8.RuneSelf {
+			// Fall back to full Unicode handling for the remainder.
+			for _, character := range value[i:] {
+				if unicode.IsControl(character) || unicode.IsSpace(character) {
+					space = text.Len() != 0
+					continue
+				}
+				if space {
+					text.WriteByte(' ')
+					limit--
+					if limit == 0 {
+						break
+					}
+					space = false
+				}
+				text.WriteRune(character)
+				limit--
+				if limit <= 0 {
+					break
+				}
+			}
+			return text.String()
+		}
+		if c <= ' ' || c == 0x7f {
 			space = text.Len() != 0
 			continue
 		}
@@ -3410,7 +3514,7 @@ func dashboardTextPrefix(value string, limit int) string {
 			}
 			space = false
 		}
-		text.WriteRune(character)
+		text.WriteByte(c)
 		limit--
 		if limit <= 0 {
 			break
@@ -3422,6 +3526,9 @@ func dashboardTextPrefix(value string, limit int) string {
 func dashboardTruncate(value string, width int) string {
 	if width <= 0 {
 		return ""
+	}
+	if len(value) <= width {
+		return value
 	}
 	cut, count := 0, 0
 	for index := range value {

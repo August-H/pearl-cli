@@ -115,7 +115,11 @@ func saveModelCatalogs(catalogs []modelCatalog) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(temporary.Name(), path)
+	if err := os.Rename(temporary.Name(), path); err != nil {
+		return err
+	}
+	invalidateModelNamesCache()
+	return nil
 }
 
 // forgetModelCatalogs is for sign-ins and sign-outs, which change what's offered.
@@ -124,6 +128,7 @@ func forgetModelCatalogs() {
 	if path, err := modelCatalogCachePath(); err == nil {
 		_ = os.Remove(path)
 	}
+	invalidateModelNamesCache()
 }
 
 func isCatalogSignInError(err error) bool {

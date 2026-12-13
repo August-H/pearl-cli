@@ -670,6 +670,7 @@ func runModelTUI(input, output *os.File, rows []modelRow, currentID, notice stri
 	defer fmt.Fprint(output, jobsListMouseDisable, "\x1b[?25h\x1b[?1049l")
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 	state := newModelPickerState(rows, currentID, notice)
+	var frameRenderer dashboardFrameRenderer
 	draw := func() {
 		width, height, sizeErr := term.GetSize(int(output.Fd()))
 		if sizeErr != nil || width <= 0 {
@@ -679,7 +680,7 @@ func runModelTUI(input, output *os.File, rows []modelRow, currentID, notice stri
 			height = 24
 		}
 		screen := state.screen(width, height, color)
-		fmt.Fprint(output, "\x1b[H", listTerminalFrame(screen.Frame))
+		frameRenderer.writeTo(output, screen.Frame, width, height)
 	}
 	draw()
 	reader := bufio.NewReader(input)

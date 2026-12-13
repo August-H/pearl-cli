@@ -394,32 +394,35 @@ func jobsListEntriesFooter(
 	allowActions bool,
 	openFolder string,
 ) string {
-	parts := []string{quitLabel, "↑/↓ navigate"}
+	var b strings.Builder
+	b.Grow(96)
+	b.WriteString(quitLabel)
+	b.WriteString(" · ↑/↓ navigate")
 	if len(entries) > 0 {
 		entry := entries[min(max(0, selected), len(entries)-1)]
 		if entry.isFolder() {
-			parts = append(parts, "Enter open", "Space new job", "e directory")
+			b.WriteString(" · Enter open · Space new job · e directory")
 		} else {
-			parts = append(parts, "Enter view")
+			b.WriteString(" · Enter view")
 			if allowActions {
 				switch jobsListAction(*entry.job) {
 				case "respond":
-					parts = append(parts, "Space answer")
+					b.WriteString(" · Space answer")
 				case "run":
-					parts = append(parts, "Space run")
+					b.WriteString(" · Space run")
 				case "retry":
-					parts = append(parts, "Space retry")
+					b.WriteString(" · Space retry")
 				}
-				parts = append(parts, "d archive")
+				b.WriteString(" · d archive")
 			}
 		}
 	}
 	if allowActions && openFolder != "" {
-		parts = append(parts, "n new job", "e directory")
+		b.WriteString(" · n new job · e directory")
 	} else if allowActions {
-		parts = append(parts, "f new folder")
+		b.WriteString(" · f new folder")
 	}
-	return strings.Join(parts, " · ")
+	return b.String()
 }
 
 func jobsListFolderJobCommand(folder string) string {

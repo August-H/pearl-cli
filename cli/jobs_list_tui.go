@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/August-H/pearl-cli/internal/store"
 	"golang.org/x/term"
@@ -574,6 +576,7 @@ func runJobsListTUIWithState(
 	defer fmt.Fprint(output, jobsListMouseDisable, "\x1b[?25h\x1b[?1049l")
 
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	var frameRenderer dashboardFrameRenderer
 	draw := func() {
 		width, height, sizeErr := term.GetSize(int(output.Fd()))
 		if sizeErr != nil || width <= 0 {
@@ -583,7 +586,7 @@ func runJobsListTUIWithState(
 			height = 24
 		}
 		screen := state.screen(width, height, color)
-		fmt.Fprint(output, "\x1b[H", listTerminalFrame(screen.Frame))
+		frameRenderer.writeTo(output, screen.Frame, width, height)
 	}
 	draw()
 
@@ -767,6 +770,7 @@ func renderJobsListEntriesScreen(
 	end := min(len(entries), scroll+bodyHeight)
 
 	var frame strings.Builder
+	frame.Grow(height * (width + 32))
 	title := view.title
 	if title == "" {
 		title = "Pearl"
@@ -777,44 +781,73 @@ func renderJobsListEntriesScreen(
 			folders++
 		}
 	}
-	count := jobViewCountSummary(len(entries)-folders, "job", "jobs")
+	var countBuf [48]byte
+	countBytes := countBuf[:0]
 	if folders > 0 {
-		count = jobViewCountSummary(folders, "folder", "folders") + " · " + count
+		countBytes = appendCountSummary(countBytes, folders, "folder", "folders")
+		countBytes = append(countBytes, " · "...)
 	}
-	if len([]rune(title))+len([]rune(count))+1 <= width {
-		title += strings.Repeat(" ", width-len([]rune(title))-len([]rune(count))) + count
+	countBytes = appendCountSummary(countBytes, len(entries)-folders, "job", "jobs")
+	titleRunes := utf8.RuneCountInString(title)
+	countRunes := utf8.RuneCount(countBytes)
+	if color {
+		frame.WriteString(ansiBold + ansiCyan)
 	}
-	fmt.Fprintln(&frame, dashboardPaint(color, ansiBold+ansiCyan, dashboardTruncate(title, width)))
-	divider := strings.Repeat("─", width)
-	fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, divider))
-	fmt.Fprintln(&frame, renderJobsListHeader(layout, color))
+	if titleRunes+countRunes+1 <= width {
+		frame.WriteString(title)
+		writeSpaces(&frame, width-titleRunes-countRunes)
+		frame.Write(countBytes)
+	} else {
+		writeDashboardTruncated(&frame, title, width)
+	}
+	if color {
+		frame.WriteString(ansiReset)
+	}
+	frame.WriteByte('\n')
+
+	writeJobsListDivider(&frame, width, color)
+	writeJobsListHeader(&frame, layout, color)
+	frame.WriteByte('\n')
 	if len(entries) == 0 {
 		empty := view.empty
 		if empty == "" {
 			empty = "No jobs recorded."
 		}
-		fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, dashboardTruncate("  "+empty, width)))
+		if color {
+			frame.WriteString(ansiDim)
+		}
+		writeDashboardTruncated(&frame, "  "+empty, width)
+		if color {
+			frame.WriteString(ansiReset)
+		}
+		frame.WriteByte('\n')
 	}
 	for index := scroll; index < end; index++ {
 		entry := entries[index]
 		if entry.isFolder() {
-			fmt.Fprintln(&frame, renderJobsListFolderRow(entry, layout, index == selected, color))
+			writeJobsListFolderRow(&frame, entry, layout, index == selected, color)
 		} else {
-			fmt.Fprintln(&frame, renderJobsListRow(*entry.job, layout, index == selected, color))
+			writeJobsListRow(&frame, entry.job, layout, index == selected, color)
 		}
+		frame.WriteByte('\n')
 	}
 	usedRows := end - scroll
 	if len(entries) == 0 {
 		usedRows = 1
 	}
 	for row := usedRows; row < bodyHeight; row++ {
-		fmt.Fprintln(&frame)
+		frame.WriteByte('\n')
 	}
-	fmt.Fprintln(&frame, dashboardPaint(color, ansiDim, divider))
+	writeJobsListDivider(&frame, width, color)
 	hint := view.footer
-	position := "0/0"
+	var posBuf [32]byte
+	posBytes := posBuf[:0]
 	if len(entries) > 0 {
-		position = fmt.Sprintf("%d/%d", selected+1, len(entries))
+		posBytes = strconv.AppendInt(posBytes, int64(selected+1), 10)
+		posBytes = append(posBytes, '/')
+		posBytes = strconv.AppendInt(posBytes, int64(len(entries)), 10)
+	} else {
+		posBytes = append(posBytes, "0/0"...)
 	}
 	footerColor := ansiDim
 	if strings.HasPrefix(hint, "Archive ") || strings.HasPrefix(hint, "Archive failed:") ||
@@ -827,8 +860,14 @@ func renderJobsListEntriesScreen(
 	} else if strings.HasPrefix(hint, "/") {
 		footerColor = ansiCyan
 	}
-	hint = jobViewFooterWithRight(hint, position, width)
-	fmt.Fprintln(&frame, dashboardPaint(color, footerColor, hint))
+	if color {
+		frame.WriteString(footerColor)
+	}
+	writeJobViewFooterWithRightBytes(&frame, hint, posBytes, width)
+	if color {
+		frame.WriteString(ansiReset)
+	}
+	frame.WriteByte('\n')
 	return jobsListScreen{Frame: frame.String(), BodyHeight: bodyHeight}
 }
 
@@ -929,117 +968,221 @@ func calculateJobsListLayoutWithWorkspace(width int) jobsListLayout {
 	return layout
 }
 
-func renderJobsListHeader(layout jobsListLayout, color bool) string {
-	line := "  " + jobsListCell("ID", layout.IDWidth) + "  " +
-		jobsListCell("STATUS", layout.StatusWidth)
-	if layout.CreatedWidth > 0 {
-		line += "  " + jobsListCell("CREATED", layout.CreatedWidth)
+func appendCountSummary(dst []byte, count int, singular, plural string) []byte {
+	dst = strconv.AppendInt(dst, int64(count), 10)
+	dst = append(dst, ' ')
+	if count == 1 {
+		return append(dst, singular...)
 	}
-	if layout.WorkspaceWidth > 0 {
-		line += "  " + jobsListCell("WORKSPACE", layout.WorkspaceWidth)
-	}
-	if layout.PromptWidth > 0 {
-		line += "  " + jobsListCell("PROMPT", layout.PromptWidth)
-	}
-	return dashboardPaint(color, ansiBold+ansiCyan, line)
+	return append(dst, plural...)
 }
 
-func renderJobsListRow(
-	job store.Job,
+func writeJobsListDivider(b *strings.Builder, width int, color bool) {
+	if color {
+		b.WriteString(ansiDim)
+	}
+	writeRule(b, width)
+	if color {
+		b.WriteString(ansiReset)
+	}
+	b.WriteByte('\n')
+}
+
+func writeJobViewFooterWithRightBytes(b *strings.Builder, hint string, right []byte, width int) {
+	rightRunes := utf8.RuneCount(right)
+	if width > rightRunes+2 {
+		maxHint := width - rightRunes - 1
+		written := writeDashboardTruncated(b, hint, maxHint)
+		writeSpaces(b, max(1, width-written-rightRunes))
+		b.Write(right)
+		return
+	}
+	writeDashboardTruncated(b, hint, width)
+}
+
+func writeJobsListHeader(b *strings.Builder, layout jobsListLayout, color bool) {
+	if color {
+		b.WriteString(ansiBold + ansiCyan)
+	}
+	b.WriteString("  ")
+	writeJobsListCell(b, "ID", layout.IDWidth)
+	b.WriteString("  ")
+	writeJobsListCell(b, "STATUS", layout.StatusWidth)
+	if layout.CreatedWidth > 0 {
+		b.WriteString("  ")
+		writeJobsListCell(b, "CREATED", layout.CreatedWidth)
+	}
+	if layout.WorkspaceWidth > 0 {
+		b.WriteString("  ")
+		writeJobsListCell(b, "WORKSPACE", layout.WorkspaceWidth)
+	}
+	if layout.PromptWidth > 0 {
+		b.WriteString("  ")
+		writeJobsListCell(b, "PROMPT", layout.PromptWidth)
+	}
+	if color {
+		b.WriteString(ansiReset)
+	}
+}
+
+func writeJobsListCellBytes(b *strings.Builder, value []byte, width int) {
+	if width <= 0 {
+		return
+	}
+	if len(value) <= width {
+		b.Write(value)
+		writeSpaces(b, width-len(value))
+		return
+	}
+	if width <= 3 {
+		b.Write(value[:width])
+		return
+	}
+	b.Write(value[:width-3])
+	b.WriteString("...")
+}
+
+func writeJobsListRow(
+	b *strings.Builder,
+	job *store.Job,
 	layout jobsListLayout,
 	selected, color bool,
-) string {
+) {
 	prefix := "  "
 	if selected {
 		prefix = "› "
 	}
-	id := jobsListCell(jobViewText(job.ID), layout.IDWidth)
+	id := jobViewText(job.ID)
 	testsFailed := job.Status == store.JobCompleted && job.Verification == "failed"
-	status := renderJobsListStatusCell(job.Status, testsFailed, layout.StatusWidth, color)
 	if color && selected {
-		prefix = dashboardPaint(true, ansiBold+ansiCyan, prefix)
-		id = dashboardPaint(true, ansiBold+ansiCyan, id)
+		writePainted(b, true, ansiBold+ansiCyan, prefix)
+		b.WriteString(ansiBold + ansiCyan)
+		writeJobsListCell(b, id, layout.IDWidth)
+		b.WriteString(ansiReset)
+	} else {
+		b.WriteString(prefix)
+		writeJobsListCell(b, id, layout.IDWidth)
 	}
-	line := prefix + id + "  " + status
+	b.WriteString("  ")
+	writeJobsListStatusCell(b, job.Status, testsFailed, layout.StatusWidth, color)
 	if layout.CreatedWidth > 0 {
-		line += "  " + jobsListCell(formatJobCreatedAt(job.CreatedAt), layout.CreatedWidth)
+		b.WriteString("  ")
+		var createdBuf [32]byte
+		created := appendJobCreatedAt(createdBuf[:0], job.CreatedAt)
+		writeJobsListCellBytes(b, created, layout.CreatedWidth)
 	}
 	if layout.WorkspaceWidth > 0 {
-		line += "  " + jobsListCell(workspaceBoardLabel(job.WorkspaceRoot), layout.WorkspaceWidth)
+		b.WriteString("  ")
+		writeJobsListCell(b, workspaceBoardLabel(job.WorkspaceRoot), layout.WorkspaceWidth)
 	}
 	if layout.PromptWidth > 0 {
+		b.WriteString("  ")
 		prompt := dashboardTextPrefix(job.Prompt, layout.PromptWidth+1)
-		line += "  " + renderJobsListPromptCell(prompt, testsFailed, layout.PromptWidth, color)
+		writeJobsListPromptCell(b, prompt, testsFailed, layout.PromptWidth, color)
 	}
-	return line
 }
 
-func renderJobsListStatusCell(status string, testsFailed bool, width int, color bool) string {
+func writeJobsListStatusCell(b *strings.Builder, status string, testsFailed bool, width int, color bool) {
 	if testsFailed && width >= len(status)+2 {
-		pad := strings.Repeat(" ", max(0, width-len(status)-2))
+		pad := max(0, width-len(status)-2)
 		if !color {
-			return status + " !" + pad
+			b.WriteString(status)
+			b.WriteString(" !")
+			writeSpaces(b, pad)
+			return
 		}
-		return dashboardPaint(true, jobStatusColor(status), status) +
-			" " + dashboardPaint(true, ansiRed, "!") + pad
+		writePainted(b, true, jobStatusColor(status), status)
+		b.WriteByte(' ')
+		writePainted(b, true, ansiRed, "!")
+		writeSpaces(b, pad)
+		return
 	}
-	cell := jobsListCell(status, width)
 	if !color {
-		return cell
+		writeJobsListCell(b, status, width)
+		return
 	}
-	return dashboardPaint(true, jobStatusColor(status), cell)
+	b.WriteString(jobStatusColor(status))
+	writeJobsListCell(b, status, width)
+	b.WriteString(ansiReset)
 }
 
-func renderJobsListPromptCell(prompt string, testsFailed bool, width int, color bool) string {
+func writeJobsListPromptCell(b *strings.Builder, prompt string, testsFailed bool, width int, color bool) {
 	const marker = "tests failed · "
-	markerLen := len([]rune(marker))
+	const markerLen = 15 // rune count of "tests failed · "
 	if !testsFailed || width <= markerLen {
-		return jobsListCell(prompt, width)
+		writeJobsListCell(b, prompt, width)
+		return
 	}
-	rest := jobsListCell(prompt, width-markerLen)
 	if !color {
-		return marker + rest
+		b.WriteString(marker)
+	} else {
+		writePainted(b, true, ansiRed, marker)
 	}
-	return dashboardPaint(true, ansiRed, marker) + rest
+	writeJobsListCell(b, prompt, width-markerLen)
 }
 
-func renderJobsListFolderRow(
+func writeJobsListFolderRow(
+	b *strings.Builder,
 	entry jobsListEntry,
 	layout jobsListLayout,
 	selected, color bool,
-) string {
+) {
 	prefix := "  "
 	if selected {
 		prefix = "› "
 	}
 	folder := entry.folder
-	name := jobsListCell(dashboardText(folder.Name)+"/", layout.IDWidth)
-	count := jobsListCell(jobViewCountSummary(entry.jobCount, "job", "jobs"), layout.StatusWidth)
+	name := dashboardText(folder.Name) + "/"
+	var countBuf [32]byte
+	countBytes := appendCountSummary(countBuf[:0], entry.jobCount, "job", "jobs")
 	if color {
 		if selected {
-			prefix = dashboardPaint(true, ansiBold+ansiCyan, prefix)
-			name = dashboardPaint(true, ansiBold+ansiCyan, name)
+			writePainted(b, true, ansiBold+ansiCyan, prefix)
+			b.WriteString(ansiBold + ansiCyan)
+			writeJobsListCell(b, name, layout.IDWidth)
+			b.WriteString(ansiReset)
 		} else {
-			name = dashboardPaint(true, ansiBold+ansiYellow, name)
+			b.WriteString(prefix)
+			b.WriteString(ansiBold + ansiYellow)
+			writeJobsListCell(b, name, layout.IDWidth)
+			b.WriteString(ansiReset)
 		}
-		count = dashboardPaint(true, ansiDim, count)
+		b.WriteString("  ")
+		b.WriteString(ansiDim)
+		writeJobsListCellBytes(b, countBytes, layout.StatusWidth)
+		b.WriteString(ansiReset)
+	} else {
+		b.WriteString(prefix)
+		writeJobsListCell(b, name, layout.IDWidth)
+		b.WriteString("  ")
+		writeJobsListCellBytes(b, countBytes, layout.StatusWidth)
 	}
-	line := prefix + name + "  " + count
 	if layout.CreatedWidth > 0 {
-		line += "  " + jobsListCell(formatJobCreatedAt(folder.CreatedAt), layout.CreatedWidth)
+		b.WriteString("  ")
+		var createdBuf [32]byte
+		writeJobsListCellBytes(b, appendJobCreatedAt(createdBuf[:0], folder.CreatedAt), layout.CreatedWidth)
 	}
 	directory := workspaceBoardLabel(folder.WorkspaceRoot)
 	if layout.WorkspaceWidth > 0 {
-		line += "  " + jobsListCell(directory, layout.WorkspaceWidth)
+		b.WriteString("  ")
+		writeJobsListCell(b, directory, layout.WorkspaceWidth)
 		directory = ""
 	}
 	if layout.PromptWidth > 0 {
-		line += "  " + jobsListCell(directory, layout.PromptWidth)
+		b.WriteString("  ")
+		writeJobsListCell(b, directory, layout.PromptWidth)
 	}
-	return line
 }
 
 func jobsListCell(value string, width int) string {
 	value = dashboardTruncate(value, width)
-	return value + strings.Repeat(" ", max(0, width-len([]rune(value))))
+	pad := width - utf8.RuneCountInString(value)
+	if pad <= 0 {
+		return value
+	}
+	var b strings.Builder
+	b.Grow(len(value) + pad)
+	b.WriteString(value)
+	writeSpaces(&b, pad)
+	return b.String()
 }
