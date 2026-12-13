@@ -359,7 +359,7 @@ func (s *Store) closeStmts() {
 	s.stmts.closed = true
 	for i := range s.stmts.slots {
 		if st := s.stmts.slots[i].Swap(nil); st != nil {
-			_ = st.Close()
+			_ = st.Close() //nolint:sqlclosecheck // closing cached statements during Store.Close
 		}
 	}
 }
