@@ -38,11 +38,12 @@ const (
 )
 
 const (
-	dashboardSuggestionLimit    = 12
-	dashboardCommandOutputLimit = 100
-	dashboardCommandBufferLimit = 64 * 1024
-	dashboardTitle              = "Pearl"
-	dashboardThinkingMessage    = "Thinking..."
+	dashboardSuggestionLimit     = 12
+	dashboardCommandOutputLimit  = 100
+	dashboardCommandBufferLimit  = 64 * 1024
+	dashboardCommandEntriesLimit = 50
+	dashboardTitle               = "Pearl"
+	dashboardThinkingMessage     = "Thinking..."
 )
 
 type dashboardCommandSuggestion struct {
@@ -87,10 +88,18 @@ func dashboardNoticeColor(level dashboardNoticeLevel) string {
 	}
 }
 
+type dashboardCommandEntry struct {
+	command  string
+	output   string
+	running  bool
+	exitCode int
+}
+
 type dashboardCommandView struct {
 	commandMode   bool
 	inputCursor   *int
 	mouseScroll   bool
+	entries       []dashboardCommandEntry
 	command       string
 	output        string
 	running       bool
@@ -103,6 +112,46 @@ type dashboardCommandView struct {
 	folders       []store.Folder
 	noticeLevel   dashboardNoticeLevel
 	subscriptions []subscriptionWarning
+}
+
+func (view dashboardCommandView) hasOutput() bool {
+	return view.command != "" || len(view.entries) > 0
+}
+
+func (view *dashboardCommandView) start(command, initialOutput string) {
+	if view.command != "" {
+		entry := dashboardCommandEntry{
+			command:  view.command,
+			output:   view.output,
+			running:  view.running,
+			exitCode: view.exitCode,
+		}
+		if len(view.entries) >= dashboardCommandEntriesLimit {
+			next := make([]dashboardCommandEntry, dashboardCommandEntriesLimit)
+			copy(next, view.entries[len(view.entries)-dashboardCommandEntriesLimit+1:])
+			next[dashboardCommandEntriesLimit-1] = entry
+			view.entries = next
+		} else {
+			view.entries = append(view.entries[:len(view.entries):len(view.entries)], entry)
+		}
+	}
+	view.command = command
+	view.output = initialOutput
+	view.running = true
+	view.exitCode = 0
+	view.commandMode = false
+}
+
+func (view *dashboardCommandView) discardCurrent() {
+	view.command = ""
+	view.output = ""
+	view.running = false
+	view.exitCode = 0
+}
+
+func (view *dashboardCommandView) clearOutput() {
+	view.entries = nil
+	view.discardCurrent()
 }
 
 const dashboardHistoryLimit = 100
@@ -244,8 +293,8 @@ func dashboardHandleEscape(
 		*selectedSuggestion = 0
 		return
 	}
-	if commandView.command != "" && !commandView.running {
-		*commandView = dashboardCommandView{}
+	if commandView.hasOutput() && !commandView.running {
+		commandView.clearOutput()
 	}
 }
 
@@ -388,20 +437,28 @@ var dashboardCommandOptions = []dashboardCommandSuggestion{
 	{usage: "daemon restart", completion: "daemon restart", description: "Restart the daemon"},
 	{usage: "daemon install", completion: "daemon install", description: "Start Pearl at login"},
 	{usage: "daemon uninstall", completion: "daemon uninstall", description: "Remove the login service"},
-	{usage: "auth login chatgpt", completion: "auth login chatgpt", description: "Link your ChatGPT plan"},
-	{usage: "auth login claude", completion: "auth login claude", description: "Add Claude models from Claude Code"},
-	{usage: "auth login antigravity", completion: "auth login antigravity", description: "Add Google models from Antigravity"},
+	{usage: "auth login", completion: "auth login ", description: "Sign in to a provider"},
 	{usage: "auth status", completion: "auth status", description: "Show sign-in status"},
 	{usage: "auth status codex", completion: "auth status codex", description: "Check the Codex CLI connection"},
 	{usage: "auth status claude", completion: "auth status claude", description: "Check the Claude Code connection"},
 	{usage: "auth status antigravity", completion: "auth status antigravity", description: "Check the Antigravity connection"},
 	{usage: "auth accounts", completion: "auth accounts", description: "List ChatGPT accounts"},
-	{usage: "auth logout", completion: "auth logout", description: "Sign out of ChatGPT"},
-	{usage: "auth logout claude", completion: "auth logout claude", description: "Sign out of Claude Code"},
-	{usage: "auth logout antigravity", completion: "auth logout antigravity", description: "Remove Pearl's Antigravity sign-in"},
+	{usage: "auth logout", completion: "auth logout ", description: "Sign out of a provider"},
 	{usage: "clear", completion: "clear", description: "Clear command output"},
 	{usage: "help", completion: "help", description: "Show command help"},
 	{usage: "exit", completion: "exit", description: "Close the dashboard"},
+}
+
+var dashboardAuthLoginOptions = []dashboardCommandSuggestion{
+	{usage: "chatgpt", completion: "auth login chatgpt", description: "Link your ChatGPT plan"},
+	{usage: "claude", completion: "auth login claude", description: "Add Claude models from Claude Code"},
+	{usage: "antigravity", completion: "auth login antigravity", description: "Add Google models from Antigravity"},
+}
+
+var dashboardAuthLogoutOptions = []dashboardCommandSuggestion{
+	{usage: "chatgpt", completion: "auth logout chatgpt", description: "Sign out of ChatGPT"},
+	{usage: "claude", completion: "auth logout claude", description: "Sign out of Claude Code"},
+	{usage: "antigravity", completion: "auth logout antigravity", description: "Remove Pearl's Antigravity sign-in"},
 }
 
 var dashboardCommandDescriptions = map[string]string{
@@ -794,10 +851,7 @@ func dashboardLoop(
 		inputLock.Lock()
 		commandContext, cancel := context.WithCancel(sessionContext)
 		commandCancel = cancel
-		commandView = dashboardCommandView{
-			command: strings.Join(arguments, " "),
-			running: true,
-		}
+		commandView.start(strings.Join(arguments, " "), "")
 		bodyScroll.toBottom()
 		commandInput.set("")
 		selectedSuggestion = 0
@@ -1506,7 +1560,7 @@ func dashboardLoop(
 					responseView = &responseEditor{job: job}
 					commandInput.set("")
 					selectedSuggestion = 0
-					commandView = dashboardCommandView{}
+					commandView.commandMode = false
 				}
 				inputLock.Unlock()
 				draw(false)
@@ -1519,7 +1573,8 @@ func dashboardLoop(
 			case "clear":
 				commandInput.set("")
 				selectedSuggestion = 0
-				commandView = dashboardCommandView{}
+				commandView.clearOutput()
+				commandView.commandMode = false
 				bodyScroll.toBottom()
 				inputLock.Unlock()
 				draw(false)
@@ -1528,7 +1583,7 @@ func dashboardLoop(
 				autonomousCommand, _ := parseDashboardAutonomousCommand(parsed[1:])
 				commandInput.set("")
 				selectedSuggestion = 0
-				commandView = dashboardCommandView{}
+				commandView.commandMode = false
 				if !autonomousCommand.latest && autonomousCommand.resumeID == "" {
 					form := newAutonomousForm(autonomousCommand.goal, dashboardWorkspace)
 					autonomousFormView = form
@@ -1574,7 +1629,7 @@ func dashboardLoop(
 				showAll, _ := parseShowAllFlag(parsed[1:])
 				commandInput.set("")
 				selectedSuggestion = 0
-				commandView = dashboardCommandView{}
+				commandView.commandMode = false
 				jobsView = dashboardJobsView{open: true, archived: true, showAll: showAll}
 				inputLock.Unlock()
 				draw(true)
@@ -1584,7 +1639,7 @@ func dashboardLoop(
 				case len(parsed) == 1:
 					commandInput.set("")
 					selectedSuggestion = 0
-					commandView = dashboardCommandView{}
+					commandView.commandMode = false
 					jobsView = dashboardJobsView{open: true}
 					inputLock.Unlock()
 					draw(true)
@@ -1592,7 +1647,7 @@ func dashboardLoop(
 				case len(parsed) == 2 && (parsed[1] == "--all" || parsed[1] == "-a"):
 					commandInput.set("")
 					selectedSuggestion = 0
-					commandView = dashboardCommandView{}
+					commandView.commandMode = false
 					jobsView = dashboardJobsView{open: true, showAll: true}
 					inputLock.Unlock()
 					draw(true)
@@ -1601,7 +1656,7 @@ func dashboardLoop(
 					jobID := parsed[2]
 					commandInput.set("")
 					selectedSuggestion = 0
-					commandView = dashboardCommandView{}
+					commandView.commandMode = false
 					inputLock.Unlock()
 
 					requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
@@ -1627,10 +1682,8 @@ func dashboardLoop(
 				if interactive, refresh := dashboardModelPickerCommand(parsed[1:]); interactive {
 					commandContext, cancel := context.WithCancel(sessionContext)
 					commandCancel = cancel
-					commandView = dashboardCommandView{
-						command: strings.Join(parsed, " "), running: true,
-						output: "Loading models...\n",
-					}
+					commandView.start(strings.Join(parsed, " "), "Loading models...\n")
+					bodyScroll.toBottom()
 					commandInput.set("")
 					selectedSuggestion = 0
 					inputLock.Unlock()
@@ -1650,7 +1703,7 @@ func dashboardLoop(
 							commandView.output = "Model: " + loadErr.Error() + "\n"
 							commandView.exitCode = 1
 						} else {
-							commandView = dashboardCommandView{}
+							commandView.discardCurrent()
 							modelView = picker
 						}
 						inputLock.Unlock()
@@ -1665,7 +1718,7 @@ func dashboardLoop(
 				if dashboardNeedsInteractiveTerminal(parsed) {
 					commandInput.set("")
 					selectedSuggestion = 0
-					commandView = dashboardCommandView{}
+					commandView.commandMode = false
 					editorOpen = true
 					inputLock.Unlock()
 					renderLock.Lock()
@@ -1822,10 +1875,13 @@ func (scroll *dashboardBodyScroll) fit(body, composer string, width, height int,
 	}
 	if bodyCount <= visible {
 		*scroll = dashboardBodyScroll{total: bodyCount, visible: visible}
+		pad := visible - bodyCount
 		var out strings.Builder
-		out.Grow(len(trimmedBody) + 1 + len(trimmedComposer))
+		out.Grow(len(trimmedBody) + pad + 1 + len(trimmedComposer))
 		out.WriteString(trimmedBody)
-		out.WriteByte('\n')
+		for range pad + 1 {
+			out.WriteByte('\n')
+		}
 		out.WriteString(trimmedComposer)
 		return out.String()
 	}
@@ -2109,6 +2165,11 @@ func dashboardCommandSuggestionsInternal(
 	if picker, found := dashboardJobPickers[command]; useJobIDs && found {
 		return dashboardJobIDSuggestions(command, remainder, trailingSpace, jobs, picker)
 	}
+	if command == "auth" {
+		if authSuggestions, handled := dashboardAuthCommandSuggestions(remainder, trailingSpace); handled {
+			return authSuggestions
+		}
+	}
 	if command == "folder" && len(folders) > 0 {
 		if folderSuggestions, handled := dashboardFolderCommandSuggestions(remainder, trailingSpace, folders); handled {
 			return folderSuggestions
@@ -2136,6 +2197,61 @@ func dashboardMatchJobID(value, query string) (matched, isPrefix bool) {
 		return true, false
 	}
 	return false, false
+}
+
+func dashboardAuthCommandSuggestions(
+	remainder string,
+	trailingSpace bool,
+) ([]dashboardCommandSuggestion, bool) {
+	lower := strings.ToLower(remainder)
+	var (
+		subcommand string
+		options    []dashboardCommandSuggestion
+	)
+	for _, candidate := range []struct {
+		name    string
+		options []dashboardCommandSuggestion
+	}{
+		{name: "login", options: dashboardAuthLoginOptions},
+		{name: "logout", options: dashboardAuthLogoutOptions},
+	} {
+		if lower == candidate.name {
+			subcommand, options = candidate.name, candidate.options
+			break
+		}
+		if strings.HasPrefix(lower, candidate.name) {
+			r, _ := utf8.DecodeRuneInString(remainder[len(candidate.name):])
+			if unicode.IsSpace(r) {
+				subcommand, options = candidate.name, candidate.options
+				break
+			}
+		}
+	}
+	if subcommand == "" {
+		return nil, false
+	}
+	query := strings.TrimSpace(remainder[len(subcommand):])
+	if query == "" {
+		return slices.Clone(options), true
+	}
+	if trailingSpace || strings.IndexFunc(query, unicode.IsSpace) != -1 {
+		return nil, true
+	}
+	query = strings.ToLower(strings.Trim(query, "\"'"))
+	prefixMatches := make([]dashboardCommandSuggestion, 0, len(options))
+	var substringMatches []dashboardCommandSuggestion
+	for _, option := range options {
+		matched, isPrefix := dashboardMatchJobID(option.usage, query)
+		if !matched {
+			continue
+		}
+		if isPrefix {
+			prefixMatches = append(prefixMatches, option)
+		} else {
+			substringMatches = append(substringMatches, option)
+		}
+	}
+	return append(prefixMatches, substringMatches...), true
 }
 
 func dashboardFolderSuggestions(prefix, query string, folders []store.Folder) []dashboardCommandSuggestion {
@@ -2924,16 +3040,17 @@ func (inbox *dashboardInbox) parts(jobs []store.Job, now time.Time, width, heigh
 		commandView, *inbox, loadErr == nil,
 	)
 	var body string
+	hasOutput := commandView.hasOutput()
 	if loadErr == nil && len(inbox.jobs) > 0 {
 		available := 0
-		if height > 0 && commandView.command == "" {
+		if height > 0 && !hasOutput {
 			available = max(1, height-strings.Count(composer, "\n"))
 		}
 		body = inbox.render(now, width, available, color, inbox.focused(commandView, commandText))
 	} else {
-		body = renderDashboardEmpty(jobs, now, width, color, loadErr, commandView.command == "")
+		body = renderDashboardEmpty(jobs, now, width, color, loadErr, !hasOutput)
 	}
-	if commandView.command == "" {
+	if !hasOutput {
 		return body, composer
 	}
 	cmdOut := renderDashboardCommandOutput(commandView, width, color)
@@ -3009,15 +3126,46 @@ func renderDashboardCommandOutput(
 	width int,
 	color bool,
 ) string {
+	var output strings.Builder
+	wrote := false
+	for _, entry := range view.entries {
+		if entry.command == "" {
+			continue
+		}
+		if wrote {
+			output.WriteByte('\n')
+		}
+		output.WriteString(renderDashboardCommandEntry(entry, width, color))
+		wrote = true
+	}
+	if view.command != "" {
+		if wrote {
+			output.WriteByte('\n')
+		}
+		output.WriteString(renderDashboardCommandEntry(dashboardCommandEntry{
+			command:  view.command,
+			output:   view.output,
+			running:  view.running,
+			exitCode: view.exitCode,
+		}, width, color))
+	}
+	return output.String()
+}
+
+func renderDashboardCommandEntry(
+	entry dashboardCommandEntry,
+	width int,
+	color bool,
+) string {
 	var output bytes.Buffer
-	command := "$ pearl " + dashboardOutputText(view.command)
+	command := "$ pearl " + dashboardOutputText(entry.command)
 	status := "running"
 	statusColor := ansiYellow
-	if !view.running {
+	if !entry.running {
 		status = "done"
 		statusColor = ansiGreen
-		if view.exitCode != 0 {
-			status = fmt.Sprintf("exit %d", view.exitCode)
+		if entry.exitCode != 0 {
+			status = fmt.Sprintf("exit %d", entry.exitCode)
 			statusColor = ansiRed
 		}
 	}
@@ -3035,14 +3183,14 @@ func renderDashboardCommandOutput(
 		))
 	}
 	fmt.Fprintln(&output, strings.Repeat("─", width))
-	lines := dashboardCommandOutputLines(view.output)
-	thinking := view.running && dashboardCommandStreamsJob(view.command) &&
+	lines := dashboardCommandOutputLines(entry.output)
+	thinking := entry.running && dashboardCommandStreamsJob(entry.command) &&
 		!dashboardModelOutputStarted(lines)
 	if len(lines) == 0 {
 		message := "Waiting for output..."
 		if thinking {
 			message = dashboardThinkingMessage
-		} else if !view.running {
+		} else if !entry.running {
 			message = "Command completed without output."
 		}
 		fmt.Fprintln(&output, dashboardPaint(
@@ -3050,12 +3198,12 @@ func renderDashboardCommandOutput(
 		))
 		return output.String()
 	}
-	table := dashboardCommandPrintsTable(view.command)
+	table := dashboardCommandPrintsTable(entry.command)
 	for _, line := range lines {
 		line = dashboardOutputText(line)
 		if table {
 			line = dashboardTruncate(line, width)
-			if strings.TrimSpace(view.command) == "jobs" {
+			if strings.TrimSpace(entry.command) == "jobs" {
 				line = dashboardColorJobTableLine(line, color)
 			}
 			fmt.Fprintln(&output, line)
@@ -3455,7 +3603,7 @@ func renderDashboardComposerWithView(
 			selectedSuggestion+1,
 			len(suggestions),
 		)
-	} else if view.commandMode || view.command != "" {
+	} else if view.commandMode || view.hasOutput() {
 		leftHint = "  Esc inbox · ↑/↓ history"
 	}
 	if leftHint != "" {

@@ -25,11 +25,12 @@ const authUsage = `Usage:
   pearl auth status [chatgpt | codex | claude | antigravity]
   pearl auth accounts
   pearl auth use <number-or-id>
-  pearl auth logout [chatgpt | claude | antigravity]
+  pearl auth logout <chatgpt | claude | antigravity>
 
 Each sign-in adds its models to pearl model: GPT from ChatGPT, Claude from your
 installed Claude Code, and Gemini from Antigravity (downloaded automatically on
 login if not installed).
+Use pearl auth status to see sign-ins and live plan limits.
 Use pearl auth status <codex|claude|antigravity> to check the local CLI or server
 that Pearl runs. Use the account numbers shown by pearl auth accounts to select
 or refresh a ChatGPT sign-in.
@@ -95,14 +96,14 @@ func runAuth(args []string) int {
 		}
 		ctx, cancel := authCommandContext()
 		defer cancel()
-		return printAuthStatus(ctx, newChatGPTClient(), false)
+		return printAuthStatus(ctx, newChatGPTClient())
 	case "accounts":
 		if len(args) != 1 {
 			return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", args[1]))
 		}
 		ctx, cancel := authCommandContext()
 		defer cancel()
-		return printAuthStatus(ctx, newChatGPTClient(), true)
+		return printAuthAccounts(ctx, newChatGPTClient(), true)
 	case "use":
 		if len(args) < 2 {
 			return printAuthUsageError("Missing account selector. Use an account number or ID from `pearl auth accounts`.")
@@ -124,22 +125,23 @@ func runAuth(args []string) int {
 		if err := activateChatGPT(ctx, client); err != nil {
 			return printError("ChatGPT", err)
 		}
-		return printAuthStatus(ctx, client, false)
+		return printAuthAccounts(ctx, client, false)
 	case "logout":
+		if len(args) < 2 {
+			return printAuthUsageError("Missing provider. Specify chatgpt, claude, or antigravity (or gemini).")
+		}
 		if len(args) > 2 {
 			return printAuthUsageError(fmt.Sprintf("Unexpected argument %q.", args[2]))
 		}
-		if len(args) == 2 {
-			provider, ok := normalizeProviderName(args[1])
-			if !ok {
-				return printUnknownProviderError(args[1], []string{"chatgpt", "claude", "antigravity", "gemini"})
-			}
-			switch provider {
-			case agent.ProviderClaude:
-				return claudeAuthCommand("logout")
-			case agent.ProviderAntigravity:
-				return antigravityLogout()
-			}
+		provider, ok := normalizeProviderName(args[1])
+		if !ok {
+			return printUnknownProviderError(args[1], []string{"chatgpt", "claude", "antigravity", "gemini"})
+		}
+		switch provider {
+		case agent.ProviderClaude:
+			return claudeAuthCommand("logout")
+		case agent.ProviderAntigravity:
+			return antigravityLogout()
 		}
 		ctx, cancel := authCommandContext()
 		defer cancel()
@@ -302,7 +304,7 @@ func runAuthLogin(args []string) int {
 		return printError("ChatGPT linked; provider setup", err)
 	}
 	fmt.Println("ChatGPT connected. Pearl now uses your ChatGPT plan.")
-	return printAuthStatus(ctx, client, false)
+	return printAuthAccounts(ctx, client, false)
 }
 
 func activateChatGPT(ctx context.Context, client *chatgpt.Client) error {
@@ -327,7 +329,7 @@ func activateChatGPT(ctx context.Context, client *chatgpt.Client) error {
 	return err
 }
 
-func printAuthStatus(ctx context.Context, client *chatgpt.Client, all bool) int {
+func printAuthAccounts(ctx context.Context, client *chatgpt.Client, all bool) int {
 	clearStatus := showUsageTTYStatus(os.Stderr, "Checking accounts...")
 	defer clearStatus()
 	accounts, err := client.Accounts(ctx)

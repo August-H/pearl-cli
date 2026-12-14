@@ -98,7 +98,9 @@ pearl folder [edit|remove <name>]
 pearl skills [list|path]               # manage reusable Markdown skill files
 
 # Auth, models, and usage
-pearl auth login|logout|status [chatgpt|claude|antigravity]
+pearl auth login|logout <chatgpt|claude|antigravity>
+pearl auth status                     # sign-ins, live plan limits, model and billing
+pearl auth status <chatgpt|codex|claude|antigravity>
 pearl auth accounts | pearl auth use <n>
 pearl model [--list | --set <id>]
 pearl usage [chatgpt|claude|antigravity]

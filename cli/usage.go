@@ -124,7 +124,7 @@ func runUsage(args []string) int {
 func printUsageHelp() {
 	fmt.Println(usageCommandHelp)
 	fmt.Println()
-	fmt.Println("  Shows your plan's limits. With no name, shows the plan for the selected model.")
+	fmt.Println("  Shows how much quota is left. With no name, shows the plan for the selected model.")
 	fmt.Println("  Aliases: openai/codex (chatgpt), anthropic (claude), gemini (antigravity).")
 }
 
@@ -154,18 +154,33 @@ func printUsageWindowsWithColor(output io.Writer, usage daemon.Usage, now time.T
 		fmt.Fprintln(output, dashboardPaint(color, ansiDim, "  No limits reported."))
 		return
 	}
-	width := 0
+	labelWidth, resetWidth := 0, 0
 	for _, window := range usage.Windows {
-		width = max(width, len([]rune(window.Label)))
+		labelWidth = max(labelWidth, len([]rune(dashboardText(window.Label))))
+		if reset := usageResetText(window.ResetsAt, now); reset != "" {
+			resetWidth = max(resetWidth, 2+len(reset))
+		}
+	}
+	barWidth := usageBarWidth
+	if file, ok := output.(*os.File); ok {
+		const spacing = 2 + 2 + 2
+		available := dashboardWidth(file) - labelWidth - resetWidth - spacing - len("100% left")
+		barWidth = min(usageBarWidth, max(10, available))
 	}
 	for _, window := range usage.Windows {
-		barColor := usageBarColor(window.UsedPercent)
-		bar := dashboardPaint(color, barColor, usageBar(window.UsedPercent))
-		pct := fmt.Sprintf("%3.0f%% used", window.UsedPercent)
-		if window.UsedPercent >= 70 {
+		prefix := fmt.Sprintf("  %-*s  ", labelWidth, dashboardText(window.Label))
+		if window.Unreported {
+			fmt.Fprintln(output, prefix+dashboardPaint(color, ansiDim, "Not reported"))
+			continue
+		}
+		remaining := 100 - window.UsedPercent
+		barColor := usageBarColor(remaining)
+		bar := dashboardPaint(color, barColor, usageBar(remaining, barWidth))
+		pct := fmt.Sprintf("%3.0f%% left", remaining)
+		if barColor != ansiGreen {
 			pct = dashboardPaint(color, barColor, pct)
 		}
-		line := fmt.Sprintf("  %-*s  %s  %s", width, window.Label, bar, pct)
+		line := prefix + bar + "  " + pct
 		if reset := usageResetText(window.ResetsAt, now); reset != "" {
 			line += "  " + dashboardPaint(color, ansiDim, reset)
 		}
@@ -173,11 +188,11 @@ func printUsageWindowsWithColor(output io.Writer, usage daemon.Usage, now time.T
 	}
 }
 
-func usageBarColor(usedPercent float64) string {
+func usageBarColor(remaining float64) string {
 	switch {
-	case usedPercent >= 90:
+	case remaining <= 10:
 		return ansiRed
-	case usedPercent >= 70:
+	case remaining <= 30:
 		return ansiYellow
 	default:
 		return ansiGreen
@@ -243,10 +258,10 @@ func usagePlanName(plan string) string {
 	return strings.ToUpper(plan[:1]) + plan[1:]
 }
 
-func usageBar(usedPercent float64) string {
-	filled := int(math.Round(usedPercent / 100 * usageBarWidth))
-	filled = min(max(0, filled), usageBarWidth)
-	return strings.Repeat("█", filled) + strings.Repeat("░", usageBarWidth-filled)
+func usageBar(remaining float64, width int) string {
+	filled := int(math.Round(remaining / 100 * float64(width)))
+	filled = min(max(0, filled), width)
+	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
 }
 
 func usageResetText(resetsAt, now time.Time) string {

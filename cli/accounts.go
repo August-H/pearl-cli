@@ -36,8 +36,8 @@ func runAccounts(args []string) int {
 	case len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help"):
 		fmt.Println(accountsUsage)
 		fmt.Println()
-		fmt.Println("  Shows every account you're signed in to and how much of its limits you've")
-		fmt.Println("  used. It asks each provider directly and uses no tokens.")
+		fmt.Println("  Shows how much quota is left on each signed-in account.")
+		fmt.Println("  It asks each provider directly and uses no tokens.")
 		fmt.Println("  Use \"pearl usage <provider>\" for one provider, or \"pearl auth status\" to manage sign-ins.")
 		return 0
 	default:
@@ -150,6 +150,20 @@ func antigravityAccountEntries(ctx context.Context, selected string) []accountEn
 	)}
 }
 
+func chatGPTLimitsNote(email string, usage daemon.Usage, err error) string {
+	switch {
+	case errors.Is(err, daemon.ErrNoPlanLimits):
+		return limitsUnavailable + "Pearl reads ChatGPT limits from Codex, which is using an API key."
+	case err != nil:
+		return limitsUnavailable + err.Error()
+	case usage.Account == "":
+		return limitsUnavailable + "Pearl reads ChatGPT limits from Codex, which is signed in to another account."
+	case !strings.EqualFold(email, usage.Account):
+		return limitsUnavailable + "Pearl reads ChatGPT limits from Codex, which is signed in to " + usage.Account + "."
+	}
+	return ""
+}
+
 // chatGPTAccountEntries lists Pearl's ChatGPT sign-ins. OpenAI gives their limits
 // only to Codex's own login, so only the account Codex is signed in to has any to
 // show. That login gets its own entry when Pearl isn't signed in to it.
@@ -168,19 +182,11 @@ func chatGPTAccountEntries(ctx context.Context, selected string) []accountEntry 
 			usage: daemon.Usage{Account: account.Email},
 			inUse: account.Active && selected == provider,
 		}
-		switch {
-		case errors.Is(err, daemon.ErrNoPlanLimits):
-			entry.note = limitsUnavailable + "Pearl reads ChatGPT limits from Codex, which is using an API key."
-		case err != nil:
-			entry.note = limitsUnavailable + err.Error()
-		case usage.Account != "" && strings.EqualFold(account.Email, usage.Account):
+		entry.note = chatGPTLimitsNote(account.Email, usage, err)
+		if entry.note == "" {
 			entry.usage = usage
 			entry.title = usageTitle(provider, usage)
 			matched = true
-		case usage.Account != "":
-			entry.note = limitsUnavailable + "Pearl reads ChatGPT limits from Codex, which is signed in to " + usage.Account + "."
-		default:
-			entry.note = limitsUnavailable + "Pearl reads ChatGPT limits from Codex, which is signed in to another account."
 		}
 		entries = append(entries, entry)
 	}

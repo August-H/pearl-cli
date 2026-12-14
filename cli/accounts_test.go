@@ -52,7 +52,7 @@ func TestAccountsListsEveryProviderInOrderAndMarksTheOneInUse(t *testing.T) {
 		"ChatGPT subscription (Plus) · codex@example.com · Codex sign-in only\n",
 		"Claude subscription (Pro) · claude@example.com · in use\n",
 		"Gemini subscription · google@example.com\n",
-		" 20% used", " 10% used", " 30% used",
+		" 80% left", " 90% left", " 70% left",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in:\n%s", want, output)
@@ -71,7 +71,7 @@ func TestAccountsShowsAProblemWithOneProviderAndStillTheOthers(t *testing.T) {
 	readAntigravityUsage = usageFor("google@example.com", "", 30)
 	output, exitCode := captureTestStdout(t, func() int { return Run([]string{"accounts"}) })
 	if exitCode != 0 || !strings.Contains(output, "claude@example.com") || !strings.Contains(output, "Limits unavailable: it broke") ||
-		!strings.Contains(output, " 30% used") {
+		!strings.Contains(output, " 70% left") {
 		t.Fatalf("exit=%d output:\n%s", exitCode, output)
 	}
 }
@@ -116,7 +116,7 @@ func TestAccountsMatchesChatGPTAccountsToCodexsLogin(t *testing.T) {
 	for _, want := range []string{
 		"ChatGPT subscription · first@example.com · in use\n  Limits unavailable: Pearl reads ChatGPT limits from Codex, which is signed in to SECOND@example.com.",
 		"ChatGPT subscription (Pro) · SECOND@example.com\n",
-		" 40% used",
+		" 60% left",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in:\n%s", want, output)
@@ -231,7 +231,7 @@ func TestPrintAccountEntryColorStyling(t *testing.T) {
 		ansiBold + "Claude subscription (Pro)" + ansiReset,
 		ansiDim + "Codex sign-in only" + ansiReset,
 		ansiGreen + "in use" + ansiReset,
-		ansiRed + usageBar(92) + ansiReset,
+		ansiRed + usageBar(8, usageBarWidth) + ansiReset,
 		ansiDim + "resets in 2h 0m" + ansiReset,
 	} {
 		if !strings.Contains(out, want) {

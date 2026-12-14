@@ -1116,7 +1116,7 @@ func TestDashboardUnifiesAuthCommands(t *testing.T) {
 	for input, want := range map[string][]string{
 		"auth login ":  {"chatgpt", "claude", "antigravity"},
 		"auth status ": {"codex", "claude", "antigravity"},
-		"auth logout ": {"claude", "antigravity"},
+		"auth logout ": {"chatgpt", "claude", "antigravity"},
 	} {
 		items := usages(input)
 		for _, item := range want {
@@ -1148,6 +1148,174 @@ func TestDashboardUnifiesAuthCommands(t *testing.T) {
 	} {
 		if got := dashboardNeedsInteractiveTerminal(tc.args); got != tc.want {
 			t.Errorf("dashboardNeedsInteractiveTerminal(%v) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestDashboardAuthLoginAutocompleteProgressiveProviders(t *testing.T) {
+	usages := func(input string) []string {
+		suggestions := dashboardCommandSuggestions(input)
+		out := make([]string, len(suggestions))
+		for i, s := range suggestions {
+			out[i] = s.usage
+		}
+		return out
+	}
+
+	// Before typing the final "n" of "login", only "login" is suggested for login
+	// (no login provider options yet).
+	for _, input := range []string{"auth ", "pearl auth ", "/auth ", "auth l", "pearl auth lo", "pearl auth log"} {
+		got := usages(input)
+		if len(got) == 0 || got[0] != "login" {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want first item \"login\"", input, got)
+		}
+		for _, item := range got {
+			if strings.HasPrefix(item, "login ") || strings.HasPrefix(item, "logout ") || item == "chatgpt" || item == "claude" || item == "antigravity" {
+				t.Fatalf("dashboardCommandSuggestions(%q) leaked auth provider %q: %#v", input, item, got)
+			}
+		}
+	}
+
+	for _, input := range []string{"auth logi", "pearl auth logi", "/auth logi"} {
+		got := usages(input)
+		if !slices.Equal(got, []string{"login"}) {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want [\"login\"]", input, got)
+		}
+	}
+
+	// Filling "login" before typing "n" completes to "... auth login ".
+	for input, want := range map[string]string{
+		"auth logi":       "auth login ",
+		"pearl auth logi": "pearl auth login ",
+		"/auth logi":      "/auth login ",
+		"pearl auth l":    "pearl auth login ",
+	} {
+		if got := dashboardFillSuggestion(input, 0); got != want {
+			t.Errorf("dashboardFillSuggestion(%q, 0) = %q, want %q", input, got, want)
+		}
+	}
+
+	// As soon as the final "n" of "login" is typed (with or without trailing space),
+	// the available provider options appear.
+	wantProviders := []string{"chatgpt", "claude", "antigravity"}
+	for _, input := range []string{
+		"auth login",
+		"auth login ",
+		"pearl auth login",
+		"pearl auth login ",
+		"/auth login",
+		"/auth login ",
+		"pearl auth LOGIN",
+	} {
+		if got := usages(input); !slices.Equal(got, wantProviders) {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want %#v", input, got, wantProviders)
+		}
+	}
+
+	// Tab completion fills the selected provider both right after "login" and after "login ".
+	for _, tc := range []struct {
+		input    string
+		selected int
+		want     string
+	}{
+		{"pearl auth login", 0, "pearl auth login chatgpt"},
+		{"pearl auth login", 1, "pearl auth login claude"},
+		{"pearl auth login", 2, "pearl auth login antigravity"},
+		{"pearl auth login ", 1, "pearl auth login claude"},
+		{"auth login", 2, "auth login antigravity"},
+		{"/auth login", 0, "/auth login chatgpt"},
+		{"pearl auth login c", 0, "pearl auth login chatgpt"},
+		{"pearl auth login c", 1, "pearl auth login claude"},
+		{"pearl auth login cl", 0, "pearl auth login claude"},
+		{"pearl auth login gpt", 0, "pearl auth login chatgpt"},
+		{"pearl auth login a", 0, "pearl auth login antigravity"},
+	} {
+		if got := dashboardFillSuggestion(tc.input, tc.selected); got != tc.want {
+			t.Errorf("dashboardFillSuggestion(%q, %d) = %q, want %q", tc.input, tc.selected, got, tc.want)
+		}
+	}
+
+	// Provider filtering and termination once a provider argument is complete.
+	if got := usages("pearl auth login c"); !slices.Equal(got, []string{"chatgpt", "claude"}) {
+		t.Fatalf("pearl auth login c = %#v", got)
+	}
+	if got := usages("pearl auth login cl"); !slices.Equal(got, []string{"claude"}) {
+		t.Fatalf("pearl auth login cl = %#v", got)
+	}
+	if got := usages("pearl auth login gpt"); !slices.Equal(got, []string{"chatgpt"}) {
+		t.Fatalf("pearl auth login gpt = %#v", got)
+	}
+	if got := usages("pearl auth login a"); !slices.Equal(got, []string{"antigravity"}) {
+		t.Fatalf("pearl auth login a = %#v", got)
+	}
+	for _, input := range []string{
+		"pearl auth login unknown",
+		"pearl auth login claude ",
+		"pearl auth login chatgpt --no-browser",
+	} {
+		if got := usages(input); len(got) != 0 {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want empty", input, got)
+		}
+	}
+
+	// Same progressive autocomplete for auth logout: only "logout" until the final "t",
+	// then the provider options appear.
+	for _, input := range []string{"auth logo", "auth logou", "pearl auth logo", "pearl auth logou", "/auth logou"} {
+		if got := usages(input); !slices.Equal(got, []string{"logout"}) {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want [\"logout\"]", input, got)
+		}
+	}
+	for input, want := range map[string]string{
+		"auth logou":       "auth logout ",
+		"pearl auth logou": "pearl auth logout ",
+		"/auth logou":      "/auth logout ",
+		"pearl auth logo":  "pearl auth logout ",
+	} {
+		if got := dashboardFillSuggestion(input, 0); got != want {
+			t.Errorf("dashboardFillSuggestion(%q, 0) = %q, want %q", input, got, want)
+		}
+	}
+	for _, input := range []string{
+		"auth logout",
+		"auth logout ",
+		"pearl auth logout",
+		"pearl auth logout ",
+		"/auth logout",
+		"/auth logout ",
+		"pearl auth LOGOUT",
+	} {
+		if got := usages(input); !slices.Equal(got, wantProviders) {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want %#v", input, got, wantProviders)
+		}
+	}
+	for _, tc := range []struct {
+		input    string
+		selected int
+		want     string
+	}{
+		{"pearl auth logout", 0, "pearl auth logout chatgpt"},
+		{"pearl auth logout", 1, "pearl auth logout claude"},
+		{"pearl auth logout", 2, "pearl auth logout antigravity"},
+		{"pearl auth logout ", 0, "pearl auth logout chatgpt"},
+		{"auth logout", 1, "auth logout claude"},
+		{"/auth logout", 2, "/auth logout antigravity"},
+		{"pearl auth logout c", 0, "pearl auth logout chatgpt"},
+		{"pearl auth logout c", 1, "pearl auth logout claude"},
+		{"pearl auth logout cl", 0, "pearl auth logout claude"},
+		{"pearl auth logout gpt", 0, "pearl auth logout chatgpt"},
+		{"pearl auth logout a", 0, "pearl auth logout antigravity"},
+	} {
+		if got := dashboardFillSuggestion(tc.input, tc.selected); got != tc.want {
+			t.Errorf("dashboardFillSuggestion(%q, %d) = %q, want %q", tc.input, tc.selected, got, tc.want)
+		}
+	}
+	for _, input := range []string{
+		"pearl auth logout unknown",
+		"pearl auth logout chatgpt ",
+		"pearl auth logout claude extra",
+	} {
+		if got := usages(input); len(got) != 0 {
+			t.Fatalf("dashboardCommandSuggestions(%q) = %#v, want empty", input, got)
 		}
 	}
 }
@@ -1237,7 +1405,7 @@ func TestDashboardBodyScrollFollowsNewOutputUnlessScrolledUp(t *testing.T) {
 func TestDashboardBodyScrollFitsShortAndTinyScreens(t *testing.T) {
 	var scroll dashboardBodyScroll
 	frame := scroll.fit(numberedBody(3), "input\n", 80, 10, false)
-	if frame != "line 1\nline 2\nline 3\ninput" {
+	if frame != "line 1\nline 2\nline 3\n\n\n\n\n\n\ninput" {
 		t.Fatalf("short frame = %q", frame)
 	}
 	scroll.apply("scroll_up")
@@ -1248,8 +1416,156 @@ func TestDashboardBodyScrollFitsShortAndTinyScreens(t *testing.T) {
 	if !strings.HasSuffix(frame, "a\nb\nc") || len(strings.Split(frame, "\n")) != 4 {
 		t.Fatalf("tiny frame = %q", frame)
 	}
-	if frame = scroll.fit(numberedBody(3), "input\n", 80, 0, false); !strings.HasSuffix(frame, "input") {
+	if frame = scroll.fit(numberedBody(3), "input\n", 80, 0, false); frame != "line 1\nline 2\nline 3\ninput" {
 		t.Fatalf("no height = %q", frame)
+	}
+}
+
+func TestDashboardComposerStaysAtBottomWhenSendingCommand(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 12, 30, 0, 0, time.UTC)
+	const width, height = 80, 32
+
+	jobSets := []struct {
+		name string
+		jobs []store.Job
+	}{
+		{name: "empty inbox", jobs: nil},
+		{
+			name: "active inbox",
+			jobs: []store.Job{
+				{ID: "job-1", Status: store.JobRunning, Prompt: "Run checks", CreatedAt: now},
+			},
+		},
+	}
+
+	states := []struct {
+		name  string
+		draft string
+		view  dashboardCommandView
+	}{
+		{name: "idle", view: dashboardCommandView{model: "gpt-5", harness: "codex"}},
+		{name: "typing", draft: "status", view: dashboardCommandView{model: "gpt-5", harness: "codex"}},
+		{name: "running command", view: dashboardCommandView{command: "status", running: true, model: "gpt-5", harness: "codex"}},
+		{name: "short command output", view: dashboardCommandView{command: "status", output: "Daemon running\n", model: "gpt-5", harness: "codex"}},
+		{name: "long command output", view: dashboardCommandView{command: "help", output: numberedBody(50), model: "gpt-5", harness: "codex"}},
+	}
+
+	for _, jobSet := range jobSets {
+		for _, state := range states {
+			t.Run(jobSet.name+"/"+state.name, func(t *testing.T) {
+				inbox := newDashboardInbox(jobSet.jobs, "")
+				body, composer := inbox.parts(
+					jobSet.jobs, now, width, height, false, nil, state.draft, "", 0, state.view,
+				)
+				var scroll dashboardBodyScroll
+				frame := scroll.fit(body, composer, width, height, false)
+				lines := strings.Split(frame, "\n")
+				if len(lines) != height {
+					t.Fatalf("frame has %d lines, want %d:\n%s", len(lines), height, frame)
+				}
+				composerLines := strings.Split(strings.TrimSuffix(composer, "\n"), "\n")
+				bottom := lines[height-len(composerLines):]
+				if !slices.Equal(bottom, composerLines) {
+					t.Fatalf("composer is not pinned to bottom:\ngot bottom:\n%s\nwant composer:\n%s",
+						strings.Join(bottom, "\n"), strings.Join(composerLines, "\n"))
+				}
+			})
+		}
+	}
+}
+
+func TestDashboardSequentialCommandOutputs(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 12, 30, 0, 0, time.UTC)
+	var view dashboardCommandView
+	view.model = "gpt-5"
+	view.harness = "codex"
+
+	// First command completes cleanly.
+	view.start("status", "")
+	view.output = "Daemon running\n"
+	view.running = false
+	view.exitCode = 0
+
+	// Second command exits with a non-zero status.
+	view.start("usage", "")
+	view.output = "Rate limit reached\n"
+	view.running = false
+	view.exitCode = 1
+
+	// Third command is still running.
+	view.start("accounts", "")
+	view.output = "Checking accounts...\n"
+
+	output := renderDashboardState(nil, now, 80, false, nil, "", "", 0, view)
+	firstIdx := strings.Index(output, "$ pearl status")
+	secondIdx := strings.Index(output, "$ pearl usage")
+	thirdIdx := strings.Index(output, "$ pearl accounts")
+	if firstIdx < 0 || secondIdx < 0 || thirdIdx < 0 {
+		t.Fatalf("missing sequential command headers:\n%s", output)
+	}
+	if !(firstIdx < secondIdx && secondIdx < thirdIdx) {
+		t.Fatalf("commands are not in sequential order (%d, %d, %d):\n%s", firstIdx, secondIdx, thirdIdx, output)
+	}
+	for _, want := range []string{"Daemon running", "done", "Rate limit reached", "exit 1", "Checking accounts...", "running"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("missing %q in sequential output:\n%s", want, output)
+		}
+	}
+
+	// Composer stays pinned at the bottom with sequential messages.
+	inbox := newDashboardInbox(nil, "")
+	body, composer := inbox.parts(nil, now, 80, 36, false, nil, "", "", 0, view)
+	var scroll dashboardBodyScroll
+	frame := scroll.fit(body, composer, 80, 36, false)
+	lines := strings.Split(frame, "\n")
+	composerLines := strings.Split(strings.TrimSuffix(composer, "\n"), "\n")
+	if len(lines) != 36 || !slices.Equal(lines[36-len(composerLines):], composerLines) {
+		t.Fatalf("composer not pinned at bottom:\n%s", frame)
+	}
+
+	// Esc must not dismiss while the latest command is still running.
+	var input composerBuffer
+	var history dashboardHistory
+	selected := 0
+	var notice dashboardNotice
+	dashboardHandleEscape(&input, &history, &view, &selected, &notice)
+	if !view.hasOutput() || len(view.entries) != 2 || view.command != "accounts" {
+		t.Fatalf("Esc dismissed running sequential command: %+v", view)
+	}
+
+	// Discarding the current temporary command preserves prior entries and keeps inbox unfocused.
+	view.discardCurrent()
+	if !view.hasOutput() || len(view.entries) != 2 || view.command != "" {
+		t.Fatalf("discardCurrent failed: %+v", view)
+	}
+	activeInbox := newDashboardInbox([]store.Job{{ID: "j1", Status: store.JobRunning}}, "")
+	if activeInbox.focused(view, "") {
+		t.Fatal("inbox should not be focused while previous command entries are displayed")
+	}
+
+	// Starting another command after discardCurrent does not insert an empty entry.
+	view.start("help", "")
+	if len(view.entries) != 2 {
+		t.Fatalf("unexpected entries count after discard+start: %d", len(view.entries))
+	}
+	view.running = false
+
+	// Esc once completed clears all sequential entries.
+	dashboardHandleEscape(&input, &history, &view, &selected, &notice)
+	if view.hasOutput() || len(view.entries) != 0 || view.command != "" {
+		t.Fatalf("Esc did not clear sequential entries: %+v", view)
+	}
+
+	// Entry cap evicts the oldest entries while keeping the newest ones.
+	for i := range dashboardCommandEntriesLimit + 5 {
+		view.start(fmt.Sprintf("cmd-%d", i), "")
+		view.running = false
+	}
+	if len(view.entries) != dashboardCommandEntriesLimit {
+		t.Fatalf("entries len = %d, want %d", len(view.entries), dashboardCommandEntriesLimit)
+	}
+	if view.entries[0].command != "cmd-4" || view.entries[len(view.entries)-1].command != fmt.Sprintf("cmd-%d", dashboardCommandEntriesLimit+3) {
+		t.Fatalf("unexpected retained entries: first=%q last=%q", view.entries[0].command, view.entries[len(view.entries)-1].command)
 	}
 }
 
