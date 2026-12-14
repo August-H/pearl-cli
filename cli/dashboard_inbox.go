@@ -62,7 +62,7 @@ func newDashboardInbox(jobs []store.Job, selectedID string) dashboardInbox {
 }
 
 func (inbox dashboardInbox) focused(view dashboardCommandView, draft string) bool {
-	return len(inbox.jobs) > 0 && !view.commandMode && !view.running && view.command == "" && draft == ""
+	return len(inbox.jobs) > 0 && !view.commandMode && !view.running && !view.hasOutput() && draft == ""
 }
 
 func (inbox dashboardInbox) shortcut(key rune) []string {

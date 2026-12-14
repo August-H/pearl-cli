@@ -16,9 +16,11 @@ import (
 
 	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/chatgpt"
+	"github.com/August-H/pearl-cli/internal/daemon"
 )
 
 func TestChatGPTProviderUsesAccountModels(t *testing.T) {
+	stubAccounts(t)
 	directory := t.TempDir()
 	t.Setenv("PEARL_CONFIG_DIR", directory)
 	credentials, _ := json.Marshal(map[string]any{"active_client_id": "oaiapp_test", "accounts": []any{map[string]any{"client_id": "oaiapp_test", "email": "user@example.com", "access_token": "secret-account-token", "scopes": "resource.invoke chatgpt.tokens.use.direct", "expires_at": time.Now().Add(time.Hour)}}})
@@ -96,19 +98,20 @@ func TestAuthChecksSavedAccountsAndShowsNumberedRefreshCommands(t *testing.T) {
 	for _, command := range []string{"accounts", "status"} {
 		checked = nil
 		output, code := captureTestStdout(t, func() int { return runAuth([]string{command}) })
-		if code != 0 || !strings.Contains(output, "* 2  second@example.com  refresh required") ||
-			!strings.Contains(output, "To refresh this account, run `pearl auth login 2`.") {
+		if code != 0 || !strings.Contains(output, "pearl auth login 2") {
 			t.Fatalf("%s: code=%d output=%s", command, code, output)
 		}
 		if strings.Contains(output, "oaiapp_") || strings.Contains(output, "-token") || strings.Contains(output, "auth login 1") || strings.Contains(output, "--account") {
 			t.Fatalf("%s: IDs, credentials, or refresh advice for a valid account: %s", command, output)
 		}
 		if command == "accounts" {
-			if len(checked) != 2 || !strings.Contains(output, "  1  first@example.com  connected") ||
+			if len(checked) != 2 || !strings.Contains(output, "* 2  second@example.com  refresh required") ||
+				!strings.Contains(output, "  1  first@example.com  connected") ||
 				!strings.Contains(output, "  3  third@example.com  signed out") || !strings.Contains(output, "auth login 3") {
 				t.Fatalf("accounts: checked=%v output=%s", checked, output)
 			}
-		} else if len(checked) != 1 || checked[0] != "Bearer second-token" || strings.Contains(output, "first@example.com") {
+		} else if len(checked) != 1 || checked[0] != "Bearer second-token" || strings.Contains(output, "first@example.com") ||
+			!strings.HasPrefix(output, "\n! ChatGPT       Refresh required  #2 · second@example.com") {
 			t.Fatalf("status: checked=%v output=%s", checked, output)
 		}
 		accounts, err := newChatGPTClient().Accounts(context.Background())
@@ -128,7 +131,7 @@ func TestAuthCheckFailureDoesNotAskForRefresh(t *testing.T) {
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(""))}, nil
 		})
 		output, code := captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
-		if code != 0 || !strings.Contains(output, "could not check") || strings.Contains(output, "To refresh this account") || strings.Contains(output, "refresh required") {
+		if code != 0 || !strings.Contains(output, "Could not check") || strings.Contains(output, "pearl auth login 2") || strings.Contains(output, "Refresh required") {
 			t.Fatalf("status=%d code=%d output=%s", status, code, output)
 		}
 	}
@@ -199,7 +202,7 @@ func TestAuthRecognizesSignInErrors(t *testing.T) {
 
 func TestAuthHelpAndInvalidArguments(t *testing.T) {
 	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
-	for _, args := range [][]string{{"login"}, {"login", "other"}, {"login", "2", "--new-account"}, {"login", "2", "--account", "1"}, {"login", "2", "extra"}, {"login", "chatgpt", "--new-account", "--account", "id"}, {"status", "other"}, {"use"}, {"logout", "extra"}} {
+	for _, args := range [][]string{{"login"}, {"login", "other"}, {"login", "2", "--new-account"}, {"login", "2", "--account", "1"}, {"login", "2", "extra"}, {"login", "chatgpt", "--new-account", "--account", "id"}, {"status", "other"}, {"use"}, {"logout"}, {"logout", "extra"}} {
 		if code := runAuth(args); code != 2 {
 			t.Errorf("args %v exited %d", args, code)
 		}
@@ -367,6 +370,7 @@ func TestAuthActionableErrorsAndSuggestions(t *testing.T) {
 		{[]string{"status", "claud"}, []string{`Unknown provider "claud"`, `Did you mean "claude"?`}},
 		{[]string{"use"}, []string{"Missing account selector"}},
 		{[]string{"accounts", "extra"}, []string{`Unexpected argument "extra"`}},
+		{[]string{"logout"}, []string{"Missing provider", "chatgpt", "pearl auth --help"}},
 		{[]string{"logout", "gemni"}, []string{`Unknown provider "gemni"`, `Did you mean "gemini"?`}},
 	}
 	for _, tc := range cases {
@@ -390,6 +394,43 @@ func TestAuthActionableErrorsAndSuggestions(t *testing.T) {
 	}
 }
 
+func TestAuthLogoutRequiresExplicitProvider(t *testing.T) {
+	writeAuthTestAccounts(t)
+
+	activeConnected := func(t *testing.T) bool {
+		t.Helper()
+		accounts, err := newChatGPTClient().Accounts(context.Background())
+		if err != nil {
+			t.Fatalf("chatgpt accounts: %v", err)
+		}
+		for _, account := range accounts {
+			if account.Active {
+				return account.Connected
+			}
+		}
+		return false
+	}
+
+	stderr, code := captureTestStderr(t, func() int { return Run([]string{"auth", "logout"}) })
+	if code != 2 || !strings.Contains(stderr, "Missing provider") {
+		t.Fatalf("bare auth logout: code=%d stderr=%q", code, stderr)
+	}
+
+	// Ensure bare "auth logout" did not sign out the active ChatGPT account.
+	if !activeConnected(t) {
+		t.Fatal("bare auth logout signed out ChatGPT, want no side effects")
+	}
+
+	// Explicit "auth logout chatgpt" signs out the selected ChatGPT account.
+	stdout, code := captureTestStdout(t, func() int { return Run([]string{"auth", "logout", "chatgpt"}) })
+	if code != 0 || !strings.Contains(stdout, "Signed out of the selected ChatGPT account") {
+		t.Fatalf("auth logout chatgpt: code=%d stdout=%q", code, stdout)
+	}
+	if activeConnected(t) {
+		t.Fatal("auth logout chatgpt did not sign out ChatGPT")
+	}
+}
+
 func TestActivateChatGPTHandlesEmptyModelList(t *testing.T) {
 	writeAuthTestAccounts(t)
 	mockModelCatalogueTransport(t, func(*http.Request) (*http.Response, error) {
@@ -401,15 +442,14 @@ func TestActivateChatGPTHandlesEmptyModelList(t *testing.T) {
 	}
 }
 
-func TestAuthStatusOmitsChatGPTURLWhenDisconnectedAndMentionsSavedAccounts(t *testing.T) {
+func TestAuthStatusShowsSignInAndSavedAccountActions(t *testing.T) {
 	stubAccounts(t)
-	original := checkClaudeSignIn
-	checkClaudeSignIn = func(context.Context) bool { return false }
-	t.Cleanup(func() { checkClaudeSignIn = original })
 
-	// No ChatGPT accounts at all: omit Manage usage URL.
 	output, code := captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
-	if code != 0 || !strings.Contains(output, "ChatGPT is not connected") {
+	want := "\n○ ChatGPT       Signed out  pearl auth login chatgpt\n\n" +
+		"○ Claude Code   Signed out  pearl auth login claude\n\n" +
+		"○ Antigravity   Signed out  pearl auth login antigravity\n\n"
+	if code != 0 || !strings.HasPrefix(output, want) {
 		t.Fatalf("disconnected status: code=%d output=%q", code, output)
 	}
 	if strings.Contains(output, "Manage usage:") {
@@ -419,7 +459,7 @@ func TestAuthStatusOmitsChatGPTURLWhenDisconnectedAndMentionsSavedAccounts(t *te
 	// Saved ChatGPT accounts exist, none active: guide user to auth accounts / use.
 	writeChatGPTAccounts(t, `{"active_client_id":"","accounts":[{"client_id":"a","email":"a@example.com"},{"client_id":"b","email":"b@example.com"}]}`)
 	output, code = captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
-	if code != 0 || !strings.Contains(output, "No active ChatGPT account (2 saved accounts)") ||
+	if code != 0 || !strings.Contains(output, "None selected  2 saved accounts") ||
 		!strings.Contains(output, "pearl auth accounts") || !strings.Contains(output, "pearl auth use <number>") {
 		t.Fatalf("saved-inactive status: code=%d output=%q", code, output)
 	}
@@ -430,14 +470,73 @@ func TestAuthStatusOmitsChatGPTURLWhenDisconnectedAndMentionsSavedAccounts(t *te
 	// Single saved account uses singular phrasing.
 	writeChatGPTAccounts(t, `{"active_client_id":"","accounts":[{"client_id":"a","email":"a@example.com"}]}`)
 	output, code = captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
-	if code != 0 || !strings.Contains(output, "(1 saved account)") {
+	if code != 0 || !strings.Contains(output, "None selected  1 saved account\n") {
 		t.Fatalf("single saved-inactive status: code=%d output=%q", code, output)
 	}
 
-	// When an account is active, Manage usage URL is shown.
 	writeChatGPTAccounts(t, `{"active_client_id":"a","accounts":[{"client_id":"a","email":"a@example.com"}]}`)
 	output, code = captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
-	if code != 0 || !strings.Contains(output, "Manage usage: "+chatgpt.UsageURL) {
-		t.Fatalf("active status should show Manage usage URL:\n%s", output)
+	if code != 0 || !strings.Contains(output, "Signed out  #1 · a@example.com\n  pearl auth login 1") || strings.Contains(output, chatgpt.UsageURL) {
+		t.Fatalf("signed-out account should show numbered login:\n%s", output)
+	}
+}
+
+func TestAuthStatusShowsOnlyMatchingLimitsInProviderOrder(t *testing.T) {
+	writeAuthTestAccounts(t)
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("COLUMNS", "80")
+	mockModelCatalogueTransport(t, func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"test-model","visibility":"list"}]}`))}, nil
+	})
+	readCodexUsage = usageFor("SECOND@example.com", "plus", 25)
+	readClaudeUsage = usageFor("claude@example.com", "pro", 50)
+	readAntigravityUsage = func(context.Context) (daemon.Usage, error) {
+		return daemon.Usage{Account: "google@example.com", Windows: []daemon.UsageWindow{
+			{Label: "Gemini · 5-hour", UsedPercent: 75, ResetsAt: time.Now().Add(5 * time.Hour)},
+			{Label: "Gemini · Weekly", Unreported: true},
+			{Label: "Claude & GPT (shared) · Weekly", UsedPercent: 10},
+		}}, nil
+	}
+	output, code := captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
+	if code != 0 || strings.Contains(output, chatgpt.UsageURL) || strings.Contains(output, "\x1b") {
+		t.Fatalf("status: exit=%d output=%q", code, output)
+	}
+	rest := output
+	for _, want := range []string{
+		"● ChatGPT       Signed in  #2 · second@example.com", usageBar(75, usageBarWidth), "75% left",
+		"\n\n● Claude Code   Signed in  claude@example.com", usageBar(50, usageBarWidth), "50% left",
+		"\n\n● Antigravity   Signed in  google@example.com", "Gemini · 5-hour", "25% left", "resets in",
+		"Gemini · Weekly", "Not reported", "Claude & GPT (shared) · Weekly", "90% left", "Model    ", "Billing  Claude subscription",
+	} {
+		var found bool
+		_, rest, found = strings.Cut(rest, want)
+		if !found {
+			t.Fatalf("missing or out of order %q:\n%s", want, output)
+		}
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if len([]rune(line)) > 80 || strings.Contains(line, "Not reported") && strings.Contains(line, "%") {
+			t.Errorf("unexpected usage line: %q", line)
+		}
+	}
+	readCodexUsage = usageFor("different@example.com", "plus", 96)
+	output, code = captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
+	if code != 0 || strings.Contains(output, " 4% left") || !strings.Contains(output, "Limits unavailable:") || !strings.Contains(output, "50% left") {
+		t.Fatalf("mismatched Codex login:\n%s", output)
+	}
+}
+
+func TestAuthStatusSeparatesUsageErrorsFromSignInFailures(t *testing.T) {
+	stubAccounts(t)
+	readClaudeUsage = func(context.Context) (daemon.Usage, error) {
+		return daemon.Usage{Account: "claude@example.com"}, errors.New("temporarily unavailable")
+	}
+	readAntigravityUsage = func(context.Context) (daemon.Usage, error) {
+		return daemon.Usage{}, daemon.ErrSubscriptionInvalid
+	}
+	output, code := captureTestStdout(t, func() int { return runAuth([]string{"status"}) })
+	if code != 0 || !strings.Contains(output, "● Claude Code   Signed in  claude@example.com\n  Limits unavailable: temporarily unavailable") ||
+		!strings.Contains(output, "! Antigravity   Refresh required  pearl auth login antigravity") {
+		t.Fatalf("provider errors:\n%s", output)
 	}
 }

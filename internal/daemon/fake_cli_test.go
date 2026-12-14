@@ -203,6 +203,9 @@ func runFakeClaude(spec fakeCLISpec) {
 		if cwd, err := os.Getwd(); err == nil {
 			_ = os.WriteFile(spec.RecordPrefix+".cwd", []byte(cwd+"\n"), 0o600)
 		}
+		if pgid := fakeProcessGroupID(); pgid > 0 {
+			_ = os.WriteFile(spec.RecordPrefix+".pgid", []byte(fmt.Sprintf("%d\n", pgid)), 0o600)
+		}
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 4<<20)
@@ -265,6 +268,9 @@ func runFakeACP(binaryPath string, spec fakeCLISpec) {
 		_ = os.WriteFile(spec.RecordPrefix+".env", []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o600)
 		if cwd, err := os.Getwd(); err == nil {
 			_ = os.WriteFile(spec.RecordPrefix+".cwd", []byte(cwd+"\n"), 0o600)
+		}
+		if pgid := fakeProcessGroupID(); pgid > 0 {
+			_ = os.WriteFile(spec.RecordPrefix+".pgid", []byte(fmt.Sprintf("%d\n", pgid)), 0o600)
 		}
 	}
 	for _, arg := range os.Args[1:] {

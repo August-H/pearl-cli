@@ -365,11 +365,12 @@ func antigravityCLILogin(
 	command.Stdout = writer
 	command.Stderr = writer
 	command.WaitDelay = 5 * time.Second
-	stop, err := agent.StartProcessGroup(command)
-	if err != nil {
+	// Keep the interactive login child in the caller's foreground process group
+	// so reading the pasted code from a controlling TTY does not stop it with
+	// SIGTTIN on Unix.
+	if err := command.Start(); err != nil {
 		return fmt.Errorf("start Antigravity sign-in: %w", err)
 	}
-	defer stop()
 	if err := command.Wait(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return errors.New("sign-in timed out after 5 minutes")

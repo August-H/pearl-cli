@@ -70,13 +70,13 @@ func TestPrintUsageShowsEachLimit(t *testing.T) {
 	if lines[0] != "Claude subscription (Pro)" {
 		t.Errorf("title = %q", lines[0])
 	}
-	if !strings.Contains(lines[1], "5-hour          "+strings.Repeat("█", 10)+strings.Repeat("░", 10)+"   50% used  resets in 1h 31m") {
+	if !strings.Contains(lines[1], "5-hour          "+strings.Repeat("█", 10)+strings.Repeat("░", 10)+"   50% left  resets in 1h 31m") {
 		t.Errorf("line = %q", lines[1])
 	}
-	if !strings.Contains(lines[2], strings.Repeat("█", 20)+"  100% used  resets in 2d 1h") {
+	if !strings.Contains(lines[2], strings.Repeat("░", 20)+"    0% left  resets in 2d 1h") {
 		t.Errorf("line = %q", lines[2])
 	}
-	if !strings.HasSuffix(lines[3], "0% used") {
+	if !strings.HasSuffix(lines[3], strings.Repeat("█", 20)+"  100% left") {
 		t.Errorf("line = %q", lines[3])
 	}
 	output.Reset()
@@ -326,12 +326,12 @@ func TestUsageColorSeverityAndTransientStatus(t *testing.T) {
 		pct  float64
 		want string
 	}{
-		{0, ansiGreen},
-		{69.9, ansiGreen},
-		{70, ansiYellow},
-		{89.9, ansiYellow},
-		{90, ansiRed},
-		{100, ansiRed},
+		{100, ansiGreen},
+		{30.1, ansiGreen},
+		{30, ansiYellow},
+		{10.1, ansiYellow},
+		{10, ansiRed},
+		{0, ansiRed},
 	} {
 		if got := usageBarColor(tc.pct); got != tc.want {
 			t.Errorf("usageBarColor(%v) = %q, want %q", tc.pct, got, tc.want)
@@ -349,11 +349,11 @@ func TestUsageColorSeverityAndTransientStatus(t *testing.T) {
 	out := colored.String()
 	for _, want := range []string{
 		ansiBold + "Claude subscription (Pro)" + ansiReset,
-		ansiGreen + usageBar(30) + ansiReset,
-		ansiYellow + usageBar(75) + ansiReset,
-		ansiYellow + " 75% used" + ansiReset,
-		ansiRed + usageBar(95) + ansiReset,
-		ansiRed + " 95% used" + ansiReset,
+		ansiGreen + usageBar(70, usageBarWidth) + ansiReset,
+		ansiYellow + usageBar(25, usageBarWidth) + ansiReset,
+		ansiYellow + " 25% left" + ansiReset,
+		ansiRed + usageBar(5, usageBarWidth) + ansiReset,
+		ansiRed + "  5% left" + ansiReset,
 		ansiDim + "resets in 30m" + ansiReset,
 	} {
 		if !strings.Contains(out, want) {

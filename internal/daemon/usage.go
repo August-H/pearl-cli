@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +24,7 @@ type UsageWindow struct {
 	Label       string
 	UsedPercent float64
 	ResetsAt    time.Time
+	Unreported  bool
 }
 
 // Usage is what a subscription has left.
@@ -78,6 +78,9 @@ func ClaudeUsage(ctx context.Context) (Usage, error) {
 	}
 	response, err := claudeControlRequest(ctx, "pearl-usage", "get_usage")
 	if err != nil {
+		if isClaudeAuthError(err) {
+			return account, fmt.Errorf("%w: %s", ErrSubscriptionInvalid, err)
+		}
 		return account, err
 	}
 	usage, err := parseClaudeUsage(response)
@@ -374,8 +377,9 @@ func AntigravityUsage(ctx context.Context) (Usage, error) {
 		return Usage{}, fmt.Errorf("%w; run `pearl auth login antigravity` to check your sign-in", err)
 	}
 	account := antigravityEmail(ctx, token)
-	summary := antigravityQuotaWindows(ctx, token, project, "retrieveUserQuotaSummary", antigravitySummaryWindows)
-	models := antigravityQuotaWindows(ctx, token, project, "fetchAvailableModels", antigravityModelWindows)
+	userAgent := antigravityUserAgent(ctx)
+	summary := antigravityQuotaWindows(ctx, token, project, userAgent, "retrieveUserQuotaSummary", antigravitySummaryWindows)
+	models := antigravityQuotaWindows(ctx, token, project, userAgent, "fetchAvailableModels", antigravityModelWindows)
 	windows := combineAntigravityWindows(summary, models)
 	if len(windows) == 0 {
 		return Usage{Account: account}, errors.New("Antigravity didn't report any limits")
@@ -405,13 +409,21 @@ func antigravityEmail(ctx context.Context, accessToken string) string {
 func combineAntigravityWindows(summary, models []UsageWindow) []UsageWindow {
 	const gemini = "Gemini ·"
 	windows := append([]UsageWindow(nil), summary...)
-	hasGemini := false
+	reported := make(map[string]bool)
 	for _, window := range summary {
-		hasGemini = hasGemini || strings.HasPrefix(window.Label, gemini)
+		reported[window.Label] = true
 	}
 	for _, window := range models {
-		if len(summary) == 0 || !hasGemini && strings.HasPrefix(window.Label, gemini) {
+		if len(summary) == 0 || strings.HasPrefix(window.Label, gemini) && !reported[window.Label] {
 			windows = append(windows, window)
+			reported[window.Label] = true
+		}
+	}
+	if len(windows) > 0 {
+		for _, label := range []string{"Gemini · 5-hour", "Gemini · Weekly"} {
+			if !reported[label] {
+				windows = append(windows, UsageWindow{Label: label, Unreported: true})
+			}
 		}
 	}
 	sort.SliceStable(windows, func(left, right int) bool {
@@ -439,7 +451,7 @@ func antigravityJSON(request *http.Request, value any) error {
 // antigravityQuotaWindows asks every endpoint, because an account's quota can live
 // on either one, and keeps the higher reading of any limit they both report.
 func antigravityQuotaWindows(
-	ctx context.Context, accessToken, project, operation string,
+	ctx context.Context, accessToken, project, userAgent, operation string,
 	parse func([]byte) []antigravityWindow,
 ) []UsageWindow {
 	body := []byte("{}")
@@ -458,7 +470,7 @@ func antigravityQuotaWindows(
 			}
 			request.Header.Set("Authorization", "Bearer "+accessToken)
 			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("User-Agent", antigravityUserAgent())
+			request.Header.Set("User-Agent", userAgent)
 			var raw json.RawMessage
 			if antigravityJSON(request, &raw) == nil {
 				results[index] = parse(raw)
@@ -486,14 +498,21 @@ func antigravityQuotaWindows(
 	return windows
 }
 
-func antigravityUserAgent() string {
-	platform, architecture := runtime.GOOS, runtime.GOARCH
-	if platform == "windows" {
-		platform = "win32"
+func antigravityUserAgent(ctx context.Context) string {
+	if install, err := FindAntigravity(); err == nil && install.CLI {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		command := exec.CommandContext(ctx, install.Server, "--version")
+		command.Env = append(agent.ProviderEnvironment(), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+		command.Dir = os.TempDir()
+		command.WaitDelay = time.Second
+		output, err := command.Output()
+		version := strings.TrimSpace(string(output))
+		if err == nil && antigravityVersionPattern.MatchString(version) {
+			return "antigravity/cli/" + version + " (pearl-cli)"
+		}
 	}
-	if architecture == "amd64" {
-		architecture = "x64"
-	}
+	platform, architecture := antigravityPlatformArch()
 	return fmt.Sprintf("antigravity/hub/1.0.0 (aidev_client; os_type=%s; arch=%s; cl=963137146)", platform, architecture)
 }
 
@@ -535,12 +554,8 @@ func antigravitySummaryWindows(body []byte) []antigravityWindow {
 		return nil
 	}
 	groups := summary.Groups
-	hasBuckets := false
-	for _, entry := range groups {
-		hasBuckets = hasBuckets || len(entry.Buckets) > 0
-	}
-	if !hasBuckets {
-		groups = []group{{Buckets: summary.Buckets}}
+	if len(summary.Buckets) > 0 {
+		groups = append(groups, group{Buckets: summary.Buckets})
 	}
 	var windows []antigravityWindow
 	for _, entry := range groups {
@@ -558,10 +573,10 @@ func antigravitySummaryWindows(body []byte) []antigravityWindow {
 				family = item.BucketID
 			}
 			name := strings.TrimSpace(item.DisplayName)
-			switch item.Window {
-			case "weekly":
+			switch {
+			case item.Window == "weekly" || item.BucketID == "gemini-weekly":
 				name = "Weekly"
-			case "5h":
+			case item.Window == "5h" || item.BucketID == "gemini-5h":
 				name = "5-hour"
 			default:
 				if name == "" {
@@ -603,10 +618,14 @@ func antigravityModelWindows(body []byte) []antigravityWindow {
 		default:
 			continue
 		}
+		shortLabel := "Quota"
+		if family == "Gemini" {
+			shortLabel = "5-hour"
+		}
 		for _, entry := range []struct {
 			quota        *antigravityQuota
 			suffix, name string
-		}{{model.QuotaInfo, "quota", "Quota"}, {model.WeeklyQuotaInfo, "weekly", "Weekly"}} {
+		}{{model.QuotaInfo, "quota", shortLabel}, {model.WeeklyQuotaInfo, "weekly", "Weekly"}} {
 			if entry.quota == nil {
 				continue
 			}

@@ -225,6 +225,7 @@ type antigravityUsageServer struct {
 	summary, models string
 	status          atomic.Int32
 	project         atomic.Value
+	userAgent       atomic.Value
 }
 
 func startAntigravityUsageServer(t *testing.T, server *antigravityUsageServer) {
@@ -232,6 +233,7 @@ func startAntigravityUsageServer(t *testing.T, server *antigravityUsageServer) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv(antigravityPathEnvironment, filepath.Join(home, "missing-agy"))
 	profile, err := prepareAntigravityProfile()
 	if err != nil {
 		t.Fatal(err)
@@ -255,6 +257,7 @@ func startAntigravityUsageServer(t *testing.T, server *antigravityUsageServer) {
 		case r.Header.Get("Authorization") != "Bearer access":
 			w.WriteHeader(http.StatusUnauthorized)
 		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			server.userAgent.Store(r.UserAgent())
 			var request map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&request)
 			server.project.Store(request["project"])
@@ -271,6 +274,32 @@ func startAntigravityUsageServer(t *testing.T, server *antigravityUsageServer) {
 	antigravityTokenEndpoint = listener.URL + "/token"
 	antigravityQuotaEndpoints = []string{listener.URL}
 	t.Cleanup(func() { antigravityTokenEndpoint, antigravityQuotaEndpoints = originalToken, originalEndpoints })
+}
+
+func TestAntigravityUsageRequestsGeminiLimitsWithInstalledCLIVersion(t *testing.T) {
+	server := &antigravityUsageServer{
+		summary: `{"groups":[{"displayName":"Gemini Models","buckets":[
+			{"bucketId":"gemini-weekly","remainingFraction":0.25,"resetTime":"2026-12-18T07:00:01Z","window":"weekly"},
+			{"bucketId":"gemini-5h","remainingFraction":1,"window":"5h"}]}]}`,
+		models: `{}`,
+	}
+	startAntigravityUsageServer(t, server)
+	t.Setenv(antigravityPathEnvironment, writeFakeCLIBinary(t, t.TempDir(), "agy", fakeCLISpec{
+		Mode: "claude_simple", StdoutLines: []string{"1.6.42"},
+	}))
+	usage, err := AntigravityUsage(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := server.userAgent.Load(); got != "antigravity/cli/1.6.42 (pearl-cli)" {
+		t.Fatalf("quota user agent = %v", got)
+	}
+	if len(usage.Windows) != 2 || usage.Windows[0].Label != "Gemini · 5-hour" || usage.Windows[0].Unreported {
+		t.Fatalf("usage = %+v", usage)
+	}
+	if weekly := usage.Windows[1]; weekly.Label != "Gemini · Weekly" || weekly.UsedPercent != 75 || weekly.Unreported || weekly.ResetsAt.IsZero() {
+		t.Fatalf("weekly = %+v", weekly)
+	}
 }
 
 func TestAntigravityUsageAddsGeminiToAnOtherLabsSummary(t *testing.T) {
@@ -295,7 +324,7 @@ func TestAntigravityUsageAddsGeminiToAnOtherLabsSummary(t *testing.T) {
 	for _, window := range usage.Windows {
 		labels = append(labels, window.Label)
 	}
-	want := "Gemini · Quota|Claude & GPT (shared) · 5-hour|Claude & GPT (shared) · Weekly"
+	want := "Gemini · 5-hour|Gemini · Weekly|Claude & GPT (shared) · 5-hour|Claude & GPT (shared) · Weekly"
 	if got := strings.Join(labels, "|"); got != want {
 		t.Fatalf("labels = %s", got)
 	}
@@ -305,25 +334,34 @@ func TestAntigravityUsageAddsGeminiToAnOtherLabsSummary(t *testing.T) {
 	if usage.Windows[0].ResetsAt.IsZero() {
 		t.Error("Gemini lost its reset time")
 	}
-	if used := usage.Windows[1].UsedPercent; used != 25 {
+	if !usage.Windows[1].Unreported {
+		t.Error("missing Gemini weekly limit must not borrow the shared quota")
+	}
+	if used := usage.Windows[2].UsedPercent; used != 25 {
 		t.Errorf("5-hour used = %v", used)
 	}
 	if project := server.project.Load(); project != "proj" {
 		t.Errorf("project = %v", project)
+	}
+	if got := server.userAgent.Load().(string); !strings.HasPrefix(got, "antigravity/hub/") {
+		t.Errorf("fallback user agent = %q", got)
 	}
 }
 
 func TestAntigravityUsageKeepsGeminiFromTheSummary(t *testing.T) {
 	startAntigravityUsageServer(t, &antigravityUsageServer{
 		summary: `{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.5,"window":"5h"}]}`,
-		models:  `{"models":{"gemini-3-flash":{"quotaInfo":{"remainingFraction":0.1}}}}`,
+		models:  `{"models":{"gemini-3-flash":{"quotaInfo":{"remainingFraction":0.1},"weeklyQuotaInfo":{"remainingFraction":0.75,"resetTime":"2026-11-08T17:10:09Z"}}}}`,
 	})
 	usage, err := AntigravityUsage(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(usage.Windows) != 1 || usage.Windows[0].Label != "Gemini · 5-hour" || usage.Windows[0].UsedPercent != 50 {
+	if len(usage.Windows) != 2 || usage.Windows[0].Label != "Gemini · 5-hour" || usage.Windows[0].UsedPercent != 50 {
 		t.Fatalf("usage = %+v", usage)
+	}
+	if weekly := usage.Windows[1]; weekly.Label != "Gemini · Weekly" || weekly.UsedPercent != 25 || weekly.Unreported || weekly.ResetsAt.IsZero() {
+		t.Fatalf("weekly = %+v", weekly)
 	}
 }
 
@@ -337,7 +375,7 @@ func TestAntigravityUsageFallsBackToModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(usage.Windows) != 3 || usage.Windows[0].Label != "Gemini · Quota" || usage.Windows[1].Label != "Gemini · Weekly" || usage.Windows[2].Label != "Claude · Quota" {
+	if len(usage.Windows) != 3 || usage.Windows[0].Label != "Gemini · 5-hour" || usage.Windows[1].Label != "Gemini · Weekly" || usage.Windows[2].Label != "Claude · Quota" {
 		t.Fatalf("usage = %+v", usage)
 	}
 }
@@ -364,7 +402,7 @@ func TestAntigravityUsageMergesEndpointsByHighestUse(t *testing.T) {
 	defer func() { antigravityQuotaEndpoints = original }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	merged := antigravityQuotaWindows(ctx, "access", "", "retrieveUserQuotaSummary", antigravitySummaryWindows)
+	merged := antigravityQuotaWindows(ctx, "access", "", "test", "retrieveUserQuotaSummary", antigravitySummaryWindows)
 	if len(merged) != 1 || merged[0].UsedPercent != 80 {
 		t.Fatalf("merged = %+v", merged)
 	}
