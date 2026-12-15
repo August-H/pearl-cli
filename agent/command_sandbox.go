@@ -122,9 +122,12 @@ func PrivateCommandEnvironment(environment []string, scratch string) []string {
 // wrap returns the program and arguments that run executable inside the
 // sandbox. It returns errNoSandbox when the system has none.
 func (s commandSandbox) wrap(executable string, args []string, directory string) (string, []string, error) {
-	resolved, err := filepath.EvalSymlinks(executable)
+	if !filepath.IsAbs(executable) {
+		return "", nil, fmt.Errorf("cannot sandbox relative executable %q", executable)
+	}
+	resolved, err := workspacepath.Canonical(executable)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("resolve sandbox executable %q: %w", executable, err)
 	}
 	if !filepath.IsAbs(resolved) || workspacepath.Denied(resolved) {
 		return "", nil, fmt.Errorf("cannot sandbox executable %q", executable)
@@ -180,9 +183,9 @@ func SandboxedTerminalProcess(workspace string, extraWritable []string, network 
 		if path == "" {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(path)
+		resolved, err := workspacepath.Canonical(path)
 		if err != nil {
-			return "", nil, err
+			return "", nil, fmt.Errorf("resolve sandbox helper %q: %w", path, err)
 		}
 		info, err := os.Stat(resolved)
 		if err != nil || !info.Mode().IsRegular() || workspacepath.Denied(resolved) {
