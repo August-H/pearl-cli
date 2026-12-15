@@ -919,7 +919,7 @@ func TestAttachStreamPrinterResetsSectionBeforeToolCached(t *testing.T) {
 
 func TestAttachStreamPrinterStylesTTYSectionsAndStaysPlainWhenColorDisabled(t *testing.T) {
 	events := []store.Event{
-		{Type: "run_config", Data: `{"provider":"claude","model":"claude-opus-4-5","harness":"claude"}`},
+		{Type: "run_config", Data: `{"provider":"claude","model":"claude-opus-4-5","harness":"claude","policy":"workspace only"}`},
 		{Type: "reasoning", Data: "checking tests"},
 		{Type: "tool", Data: "read_file main.go"},
 		{Type: "tool_cached", Data: "read_file go.mod"},
@@ -942,6 +942,7 @@ func TestAttachStreamPrinterStylesTTYSectionsAndStaysPlainWhenColorDisabled(t *t
 
 	gotColor := coloredOut.String()
 	for _, want := range []string{
+		"[policy] workspace only",
 		ansiDim + "[reasoning]" + ansiReset,
 		ansiDim + "checking tests" + ansiReset,
 		ansiDim + "[tool] read_file main.go" + ansiReset,

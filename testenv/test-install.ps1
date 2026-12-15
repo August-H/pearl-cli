@@ -13,31 +13,31 @@ $Asset = 'pearl-windows-amd64.exe'
 $AssetPath = Join-Path $ServeDir $Asset
 Copy-Item -LiteralPath $Binary -Destination $AssetPath
 $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $AssetPath).Hash.ToLowerInvariant()
-"$Hash  $Asset" | Set-Content -LiteralPath "$AssetPath.sha256" -NoNewline
+[IO.File]::WriteAllText("$AssetPath.sha256", "$Hash  $Asset`n")
 
-$PortFile = Join-Path $WorkDir 'port'
-$ServerScript = Join-Path $WorkDir 'serve.py'
-@'
-import functools
-import http.server
-import pathlib
-import sys
+function curl.exe {
+    $Name = [IO.Path]::GetFileName($args[12])
+    $Limit = if ($Name -eq $Asset) { 268435456 } elseif ($Name -eq "$Asset.sha256") { 4096 } else { throw "Unexpected file: $Name" }
+    $Expected = "-q -fsSL --globoff --proto =https --proto-redir =https --tlsv1.2 --max-filesize $Limit -o $($args[11]) https://fixtures.invalid/$Name"
+    if (($args -join ' ') -cne $Expected) { throw "Unexpected curl arguments: $args" }
+    Copy-Item -LiteralPath (Join-Path $ServeDir $Name) -Destination $args[11]
+    $global:LASTEXITCODE = 0
+}
 
-directory, port_file = sys.argv[1], sys.argv[2]
-
-class QuietHandler(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, format, *args):
-        pass
-
-handler = functools.partial(QuietHandler, directory=directory)
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-pathlib.Path(port_file).write_text(str(server.server_address[1]))
-server.serve_forever()
-'@ | Set-Content -LiteralPath $ServerScript
-
-$Python = (Get-Command python -ErrorAction SilentlyContinue)
-if (-not $Python) { $Python = (Get-Command python3 -ErrorAction Stop) }
-$ServerProc = Start-Process -FilePath $Python.Source -ArgumentList @($ServerScript, $ServeDir, $PortFile) -PassThru -WindowStyle Hidden
+$Verified = Join-Path $WorkDir 'verified'
+$RejectAttestation = $false
+function gh {
+    $Repo = 'August-H/pearl-cli'
+    if (($args -join ' ') -ceq "release view --repo github.com/$Repo --json tagName --jq .tagName") {
+        $global:LASTEXITCODE = 0
+        return 'v9.8.7'
+    }
+    $Expected = "attestation verify $($args[2]) --hostname github.com --repo $Repo --signer-workflow $Repo/.github/workflows/release.yml --source-ref refs/tags/v9.8.7 --deny-self-hosted-runners"
+    if (($args -join ' ') -cne $Expected) { throw "Unexpected gh arguments: $args" }
+    if ([IO.File]::ReadAllText($args[2]) -cne [IO.File]::ReadAllText("$AssetPath.sha256")) { throw 'Wrong manifest' }
+    [IO.File]::WriteAllText($Verified, 'verified')
+    $global:LASTEXITCODE = if ($RejectAttestation) { 1 } else { 0 }
+}
 
 $PreviousBase = $env:PEARL_DOWNLOAD_BASE
 $PreviousDir = $env:PEARL_INSTALL_DIR
@@ -63,17 +63,13 @@ $InstalledBinary = $null
 $DaemonStarted = $false
 
 try {
-    for ($i = 0; $i -lt 50; $i++) {
-        if ((Test-Path -LiteralPath $PortFile) -and (Get-Item -LiteralPath $PortFile).Length -gt 0) { break }
-        Start-Sleep -Milliseconds 100
-    }
-    $Port = (Get-Content -LiteralPath $PortFile).Trim()
-    $env:PEARL_DOWNLOAD_BASE = "http://127.0.0.1:$Port"
+    $env:PEARL_DOWNLOAD_BASE = 'https://fixtures.invalid'
 
     # 1. Valid checksum installs and runs the binary.
     $InstallOk = Join-Path $WorkDir 'install-ok'
     $env:PEARL_INSTALL_DIR = $InstallOk
     & (Join-Path $RepoRoot 'install.ps1')
+    if (-not (Test-Path -LiteralPath $Verified)) { throw 'Installer skipped release verification' }
     $InstalledBinary = Join-Path $InstallOk 'pearl.exe'
     if (-not (Test-Path -LiteralPath $InstalledBinary)) {
         throw "install.ps1 did not install $InstalledBinary"
@@ -202,56 +198,37 @@ try {
         throw "Expected pearl to resolve to $InstallPrepend\pearl.exe after reorder, got $($ResolvedCmd.Source)"
     }
 
-    # 4. Checksum mismatch must fail and leave no installed binary.
-    "0000000000000000000000000000000000000000000000000000000000000000  $Asset" | Set-Content -LiteralPath "$AssetPath.sha256" -NoNewline
     $InstallBad = Join-Path $WorkDir 'install-bad'
     $env:PEARL_INSTALL_DIR = $InstallBad
-    $FailedAsExpected = $false
-    try {
-        & (Join-Path $RepoRoot 'install.ps1')
-    } catch {
-        $FailedAsExpected = $true
-    }
-    if (-not $FailedAsExpected) {
-        throw 'install.ps1 unexpectedly succeeded with a mismatched checksum'
-    }
-    if (Test-Path -LiteralPath (Join-Path $InstallBad 'pearl.exe')) {
-        throw 'install.ps1 left a binary behind after checksum failure'
-    }
-
-    # 5. Empty checksum file must fail and leave no installed binary.
-    Set-Content -LiteralPath "$AssetPath.sha256" -Value '' -NoNewline
-    $InstallEmpty = Join-Path $WorkDir 'install-empty'
-    $env:PEARL_INSTALL_DIR = $InstallEmpty
-    $FailedAsExpected = $false
-    try {
-        & (Join-Path $RepoRoot 'install.ps1')
-    } catch {
-        $FailedAsExpected = $true
-    }
-    if (-not $FailedAsExpected) {
-        throw 'install.ps1 unexpectedly succeeded with an empty checksum file'
-    }
-    if (Test-Path -LiteralPath (Join-Path $InstallEmpty 'pearl.exe')) {
-        throw 'install.ps1 left a binary behind after empty checksum failure'
+    New-Item -ItemType Directory -Path $InstallBad | Out-Null
+    $PreviousBinary = Join-Path $InstallBad 'pearl.exe'
+    [IO.File]::WriteAllText($PreviousBinary, 'previous version')
+    function Assert-Rejected([string]$Reason) {
+        try {
+            & (Join-Path $RepoRoot 'install.ps1')
+        } catch {
+            if ($_.Exception.Message -notmatch $Reason) { throw }
+            if ([IO.File]::ReadAllText($PreviousBinary) -cne 'previous version') {
+                throw "Installer replaced the old binary after $Reason"
+            }
+            return
+        }
+        throw "Expected installer to fail: $Reason"
     }
 
-    # 6. Non-loopback HTTP download URL must be rejected.
-    $env:PEARL_DOWNLOAD_BASE = 'http://example.com/releases'
-    $InstallHttp = Join-Path $WorkDir 'install-http'
-    $env:PEARL_INSTALL_DIR = $InstallHttp
-    $FailedAsExpected = $false
-    try {
-        & (Join-Path $RepoRoot 'install.ps1')
-    } catch {
-        $FailedAsExpected = $true
-    }
-    if (-not $FailedAsExpected) {
-        throw 'install.ps1 unexpectedly accepted a non-loopback http:// download URL'
-    }
-    if (Test-Path -LiteralPath (Join-Path $InstallHttp 'pearl.exe')) {
-        throw 'install.ps1 left a binary behind after rejecting http:// URL'
-    }
+    $RejectAttestation = $true
+    Assert-Rejected 'attestation verification failed'
+    $RejectAttestation = $false
+    [IO.File]::WriteAllText("$AssetPath.sha256", ('0' * 64) + "  $Asset`n")
+    Assert-Rejected 'Checksum mismatch'
+    [IO.File]::WriteAllText("$AssetPath.sha256", "$Hash  other`n")
+    Assert-Rejected 'Invalid SHA-256'
+    [IO.File]::WriteAllText("$AssetPath.sha256", "$Hash  $Asset`n`n")
+    Assert-Rejected 'Invalid SHA-256'
+    [IO.File]::WriteAllText("$AssetPath.sha256", '')
+    Assert-Rejected 'Invalid download size'
+    $env:PEARL_DOWNLOAD_BASE = 'http://127.0.0.1'
+    Assert-Rejected 'must use https'
 
     Write-Output 'Installer test passed (install.ps1)'
 } finally {
@@ -260,9 +237,6 @@ try {
             & $InstalledBinary daemon stop | Out-Null
         } catch {
         }
-    }
-    if ($ServerProc -and -not $ServerProc.HasExited) {
-        Stop-Process -Id $ServerProc.Id -Force -ErrorAction SilentlyContinue
     }
     $env:PEARL_DOWNLOAD_BASE = $PreviousBase
     $env:PEARL_INSTALL_DIR = $PreviousDir

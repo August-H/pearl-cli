@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -939,30 +938,13 @@ func askAntigravity(ctx context.Context, model, prompt string, progress orchestr
 	if !AntigravitySignedIn() {
 		return "", ErrAntigravitySignIn
 	}
-	profile, err := prepareAntigravityProfile()
-	if err != nil {
-		return "", err
-	}
-	scratch := filepath.Join(profile, "tmp")
-	permissions, err := agent.LoadCommandPermissions()
-	if err != nil {
-		return "", err
-	}
-	serverArgs := antigravityArguments(install, profile)
-	program, arguments, err := agent.SandboxedTerminalProcess(
-		scratch, []string{profile}, true, install.Server, serverArgs, scratch,
-	)
-	if err != nil {
-		if !errors.Is(err, agent.ErrNoSandbox) || !permissions.AllowUnsandboxed {
-			return "", err
-		}
-		program, arguments = install.Server, serverArgs
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	command := exec.CommandContext(ctx, program, arguments...)
-	command.Dir = scratch
-	command.Env = antigravityEnvironment(install, profile, false)
+	command, cleanup, err := antigravityJobCommand(ctx, install, "")
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
 	turn := &antigravityTurn{progress: progress}
 	var signedOut sync.Once
 	needsSignIn := false
@@ -988,7 +970,7 @@ func askAntigravity(ctx context.Context, model, prompt string, progress orchestr
 		err = client.call(ctx, "authenticate", map[string]any{"methodId": antigravityAuthMethod}, nil)
 	}
 	if err == nil {
-		err = client.call(ctx, "session/new", map[string]any{"cwd": scratch, "mcpServers": []any{}}, &setup)
+		err = client.call(ctx, "session/new", map[string]any{"cwd": command.Dir, "mcpServers": []any{}}, &setup)
 	}
 	if err == nil {
 		if model = strings.TrimSpace(model); model != "" {

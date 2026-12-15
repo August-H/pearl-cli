@@ -115,3 +115,31 @@ func resolveJobHarness(job store.Job) string {
 	}
 	return selected
 }
+
+func harnessPolicy(harness string) string {
+	if harness == store.HarnessCodex {
+		return "Codex workspace profile requested; tools offline, no escalation or fallback"
+	}
+	permissions, err := agent.LoadCommandPermissions()
+	if err != nil {
+		return "Cannot load command permissions"
+	}
+	if harness == store.HarnessClaude {
+		web := "disabled"
+		if permissions.AllowNetwork {
+			web = "enabled"
+		}
+		return "Claude file requests: workspace and read-only skills; no shell or delegation; web tools " + web
+	}
+	sandbox := "sandbox required"
+	if permissions.AllowUnsandboxed {
+		sandbox = "unsandboxed fallback allowed"
+	}
+	if harness == store.HarnessAntigravity {
+		if !permissions.AllowNetwork {
+			return "Antigravity blocked: requires allow_command_network"
+		}
+		return "Antigravity: workspace and private sign-in; tool network enabled, execution requests denied; " + sandbox
+	}
+	return fmt.Sprintf("Workspace tools; outside access: %s; command network: %t; %s", permissions.OutsideAccess, permissions.AllowNetwork, sandbox)
+}

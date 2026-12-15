@@ -1,13 +1,14 @@
 # Pearl CLI installer for Windows: downloads the latest release binary,
-# verifies its SHA-256 checksum, and installs or updates it in a user-owned
+# verifies its attested SHA-256 checksum, and installs or updates it in a user-owned
 # directory.
 #
 # Usage:
+#   gh auth login
 #   irm https://raw.githubusercontent.com/August-H/pearl-cli/main/install.ps1 | iex
 #
 # Optional environment overrides (useful for mirrors and testing):
 #   PEARL_INSTALL_DIR   target directory (default: %USERPROFILE%\bin)
-#   PEARL_DOWNLOAD_BASE asset base URL (must use https://, or http:// on loopback)
+#   PEARL_DOWNLOAD_BASE asset base URL (must use https://)
 
 & {
     $ErrorActionPreference = "Stop"
@@ -149,18 +150,28 @@ public static class PearlInstallerNativeMethods {
     }
 
     $Repo = "August-H/pearl-cli"
+    $GhHelp = "Install a current GitHub CLI (gh) and run 'gh auth login' for github.com."
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+        throw "Release verification requires gh. $GhHelp"
+    }
+    if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
+        throw "Pearl requires curl.exe for HTTPS downloads. Install curl for Windows."
+    }
+    $Tag = gh release view --repo "github.com/$Repo" --json tagName --jq .tagName
+    if ($LASTEXITCODE -ne 0 -or $Tag -isnot [string] -or $Tag -cnotmatch '\Av[0-9][a-zA-Z0-9.+-]*\z') {
+        throw "Failed to look up the latest release. $GhHelp"
+    }
     $DownloadBase = if ($env:PEARL_DOWNLOAD_BASE -and $env:PEARL_DOWNLOAD_BASE.Trim()) {
         $env:PEARL_DOWNLOAD_BASE.Trim().TrimEnd("/")
     } else {
-        "https://github.com/$Repo/releases/latest/download"
+        "https://github.com/$Repo/releases/download/$Tag"
     }
 
     $BaseUri = $null
     if (-not [Uri]::TryCreate($DownloadBase, [UriKind]::Absolute, [ref]$BaseUri)) {
         throw "Invalid download URL: $DownloadBase"
     }
-    $IsLoopback = ($BaseUri.Host -eq "localhost") -or $BaseUri.IsLoopback
-    if ($BaseUri.Scheme -ne "https" -and -not ($BaseUri.Scheme -eq "http" -and $IsLoopback)) {
+    if ($BaseUri.Scheme -ne "https") {
         throw "Download URL must use https:// (got $DownloadBase)"
     }
 
@@ -184,47 +195,42 @@ public static class PearlInstallerNativeMethods {
     }
     $Asset = "pearl-windows-amd64.exe"
 
-    # Enforce TLS 1.2+ (Windows PowerShell 5.1 can otherwise default to TLS 1.0).
-    $PreviousTls = [Net.ServicePointManager]::SecurityProtocol
-    $TlsProtocols = [Net.SecurityProtocolType]::Tls12
-    if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
-        $TlsProtocols = $TlsProtocols -bor [Net.SecurityProtocolType]::Tls13
+    function Get-ReleaseAsset([string]$Name, [int]$Limit) {
+        $Destination = Join-Path $TempDir $Name
+        curl.exe -q -fsSL --globoff --proto '=https' --proto-redir '=https' --tlsv1.2 `
+            --max-filesize $Limit -o $Destination "$DownloadBase/$Name"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not download $Name from $DownloadBase. Check https://github.com/$Repo/releases."
+        }
+        $Length = (Get-Item -LiteralPath $Destination).Length
+        if ($Length -le 0 -or $Length -gt $Limit) {
+            throw "Invalid download size for $Name; refusing to install."
+        }
     }
-    [Net.ServicePointManager]::SecurityProtocol = $TlsProtocols
 
     $TempDir = Join-Path ([IO.Path]::GetTempPath()) ("pearl-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
     try {
         $BinaryPath = Join-Path $TempDir $Asset
         $ChecksumPath = "$BinaryPath.sha256"
-        $BinaryUrl = "$DownloadBase/$Asset"
-        $ChecksumUrl = "$DownloadBase/$Asset.sha256"
+        Get-ReleaseAsset "$Asset.sha256" 4096
+        gh attestation verify $ChecksumPath --hostname github.com --repo $Repo `
+            --signer-workflow "$Repo/.github/workflows/release.yml" `
+            --source-ref "refs/tags/$Tag" --deny-self-hosted-runners
+        if ($LASTEXITCODE -ne 0) {
+            throw "Release attestation verification failed; refusing to install. $GhHelp"
+        }
 
+        $ChecksumRaw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($ChecksumPath))
+        $ChecksumMatch = [regex]::Match($ChecksumRaw, '\A([0-9a-f]{64})  ' + [regex]::Escape($Asset) + '\n\z')
+        if (-not $ChecksumMatch.Success) {
+            throw "Invalid SHA-256 checksum file for $Asset; refusing to install."
+        }
+        $Expected = $ChecksumMatch.Groups[1].Value
         Write-Host "Downloading Pearl ($Asset)..."
-        try {
-            Invoke-WebRequest -UseBasicParsing -Uri $BinaryUrl -OutFile $BinaryPath
-            Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUrl -OutFile $ChecksumPath
-        } catch {
-            throw @"
-Could not download Pearl from $DownloadBase ($($_.Exception.Message)).
-Check https://github.com/$Repo/releases for available releases,
-or build from source: go build -o pearl.exe ./cmd/pearl
-"@
-        }
-
-        $ChecksumRaw = Get-Content -LiteralPath $ChecksumPath -Raw
-        $Expected = ""
-        if ($null -ne $ChecksumRaw) {
-            $Tokens = $ChecksumRaw.Trim() -split "\s+"
-            if ($Tokens.Count -gt 0) {
-                $Expected = $Tokens[0].ToLowerInvariant()
-            }
-        }
-        if ($Expected -notmatch "^[0-9a-f]{64}$") {
-            throw "Invalid SHA-256 checksum file from $ChecksumUrl; refusing to install."
-        }
+        Get-ReleaseAsset $Asset 268435456
         $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $BinaryPath).Hash.ToLowerInvariant()
-        if ($Actual -ne $Expected) {
+        if ($Actual -cnotmatch '\A[0-9a-f]{64}\z' -or $Actual -cne $Expected) {
             throw "Checksum mismatch; refusing to install.`n  expected $Expected`n  actual   $Actual"
         }
 
@@ -517,7 +523,6 @@ or build from source: go build -o pearl.exe ./cmd/pearl
             Write-Host 'Next step: run "pearl auth login chatgpt" (or claude / antigravity), then "pearl model".'
         }
     } finally {
-        [Net.ServicePointManager]::SecurityProtocol = $PreviousTls
         Remove-Item -Recurse -Force -LiteralPath $TempDir -ErrorAction SilentlyContinue
     }
 }

@@ -181,16 +181,77 @@ func prepareAntigravityProfile() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return profile, initializeAntigravityProfile(profile)
+}
+
+func initializeAntigravityProfile(profile string) error {
 	for _, directory := range []string{profile, filepath.Join(profile, "antigravity-acp"), filepath.Join(profile, "tmp")} {
 		if err := os.MkdirAll(directory, 0o700); err != nil {
-			return "", fmt.Errorf("create Antigravity profile: %w", err)
+			return fmt.Errorf("create Antigravity profile: %w", err)
 		}
 	}
 	settings := `{"auth":{"type":"` + antigravityAuthMethod + `"}}`
 	if err := os.WriteFile(filepath.Join(profile, "antigravity-acp", "settings.json"), []byte(settings), 0o600); err != nil {
-		return "", fmt.Errorf("write Antigravity profile: %w", err)
+		return fmt.Errorf("write Antigravity profile: %w", err)
 	}
-	return profile, nil
+	return nil
+}
+
+func antigravityJobCommand(ctx context.Context, install AntigravityInstall, workspace string) (*exec.Cmd, func(), error) {
+	permissions, err := agent.LoadCommandPermissions()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !permissions.AllowNetwork {
+		return nil, nil, errors.New("Antigravity shares model network access with its tools; set allow_command_network to true only for trusted jobs")
+	}
+	source, err := AntigravityProfile()
+	if err != nil {
+		return nil, nil, err
+	}
+	root, err := os.OpenRoot(source)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	tokenPath := filepath.Join("antigravity-acp", antigravityTokenFile)
+	token, err := agent_functions.ReadFileIn(root, tokenPath, 1<<20)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read Antigravity sign-in: %w", err)
+	}
+	profile, err := os.MkdirTemp("", "pearl-antigravity-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { os.RemoveAll(profile) }
+	if workspace != "" && workspacepath.ContainsPath(workspace, profile) || workspacepath.WriteDenied(profile) {
+		cleanup()
+		return nil, nil, errors.New("Antigravity needs a private temporary directory outside the workspace and protected paths")
+	}
+	if err := initializeAntigravityProfile(profile); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if err := os.WriteFile(filepath.Join(profile, tokenPath), []byte(token), 0o600); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if workspace == "" {
+		workspace = filepath.Join(profile, "tmp")
+	}
+	serverArgs := antigravityArguments(install, profile)
+	program, arguments, err := agent.SandboxedTerminalProcess(workspace, []string{profile}, true, install.Server, serverArgs, workspace, install.Harness)
+	if err != nil {
+		if !errors.Is(err, agent.ErrNoSandbox) || !permissions.AllowUnsandboxed {
+			cleanup()
+			return nil, nil, err
+		}
+		program, arguments = install.Server, serverArgs
+	}
+	command := exec.CommandContext(ctx, program, arguments...)
+	command.Dir = workspace
+	command.Env = agent.PrivateCommandEnvironment(antigravityEnvironment(install, profile, false), profile)
+	return command, cleanup, nil
 }
 
 // AntigravitySignedIn reports whether Pearl's profile holds a saved sign-in.
@@ -447,41 +508,21 @@ func (r AntigravityRunner) Run(
 	if !AntigravitySignedIn() {
 		return "", ErrAntigravitySignIn
 	}
-	profile, err := prepareAntigravityProfile()
-	if err != nil {
-		return "", err
-	}
 	job.Harness = store.HarnessAntigravity
 	run, cancel, err := startExternalRun(ctx, job, events, state, antigravitySessionEvent)
 	if err != nil {
 		return "", err
 	}
 	defer cancel()
-	permissions, err := agent.LoadCommandPermissions()
+	command, cleanup, err := antigravityJobCommand(run.ctx, install, job.ExecutionRoot())
 	if err != nil {
 		return "", err
 	}
-	// The server runs its own commands, so the sandbox has to go around all of
-	// it. It needs the network to reach the model, and its commands inherit that.
-	// It runs them in a pseudo-terminal, so they need to be able to open one.
-	execRoot := job.ExecutionRoot()
-	serverArgs := antigravityArguments(install, profile)
-	program, arguments, err := agent.SandboxedTerminalProcess(
-		execRoot, []string{profile}, true, install.Server, serverArgs, execRoot,
-	)
-	if err != nil {
-		if !errors.Is(err, agent.ErrNoSandbox) || !permissions.AllowUnsandboxed {
-			return "", err
-		}
-		program, arguments = install.Server, serverArgs
-	}
-	command := exec.CommandContext(run.ctx, program, arguments...)
-	command.Dir = execRoot
-	command.Env = antigravityEnvironment(install, profile, false)
+	defer cleanup()
 
 	session := &antigravitySession{
 		parser: run.parser, tools: map[string]*acpToolCall{}, recorded: map[string]bool{},
-		allowNetwork: permissions.AllowNetwork,
+		allowNetwork: true,
 	}
 	runContext, cancelRun := context.WithCancel(run.ctx)
 	defer cancelRun()
@@ -994,11 +1035,7 @@ func (s *antigravitySession) request(method string, params json.RawMessage) (any
 }
 
 func writeAgentTextFile(workspace, path, content string) (string, error) {
-	canonWS, rel, ok := workspaceRelativePath(workspace, path)
-	if !ok {
-		return "", errors.New("path is outside the workspace")
-	}
-	resolved, err := workspacepath.Resolve(canonWS, rel)
+	canonWS, rel, resolved, err := resolveExternalPath(workspace, path, true, false)
 	if err != nil {
 		return "", err
 	}
@@ -1022,30 +1059,16 @@ func writeAgentTextFile(workspace, path, content string) (string, error) {
 }
 
 func readAgentTextFile(workspace, path string, line, limit *int) (string, error) {
-	var canonical string
-	var err error
-	if canonWS, rel, ok := workspaceRelativePath(workspace, path); ok {
-		canonical, err = workspacepath.Resolve(canonWS, rel)
-	} else {
-		canonical, err = workspacepath.Canonical(path)
-	}
+	rootDir, rel, _, err := resolveExternalPath(workspace, path, false, false)
 	if err != nil {
 		return "", err
 	}
-	if err := checkAgentRead(path, canonical, false); err != nil {
-		return "", err
-	}
-	volume := filepath.VolumeName(canonical) + string(filepath.Separator)
-	name, err := filepath.Rel(volume, canonical)
-	if err != nil {
-		return "", err
-	}
-	root, err := os.OpenRoot(volume)
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return "", errors.New("file not found")
 	}
 	defer root.Close()
-	text, err := agent_functions.ReadFileIn(root, name, antigravityFileMaxBytes)
+	text, err := agent_functions.ReadFileIn(root, rel, antigravityFileMaxBytes)
 	if err != nil {
 		return "", err
 	}
@@ -1158,7 +1181,8 @@ func collectPermissionPaths(value any, pathField bool, paths map[string]bool, de
 		for key, child := range input {
 			key = strings.ToLower(key)
 			isPath := strings.Contains(key, "path") || strings.Contains(key, "file") ||
-				strings.HasSuffix(key, "directory") || key == "cwd" || key == "source" || key == "destination" || key == "from" || key == "to"
+				strings.HasSuffix(key, "directory") || key == "dir" || strings.HasSuffix(key, "_dir") ||
+				strings.Contains(key, "folder") || key == "cwd" || key == "source" || key == "destination" || key == "from" || key == "to"
 			if err := collectPermissionPaths(child, isPath, paths, depth+1); err != nil {
 				return err
 			}

@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,6 +25,9 @@ import (
 
 const (
 	updateRepository     = "August-H/pearl-cli"
+	updateWorkflow       = updateRepository + "/.github/workflows/release.yml"
+	updateVerifierHelp   = "Install a current GitHub CLI (gh) and run 'gh auth login' for github.com."
+	maxChecksumBytes     = 4096
 	maxUpdateBinaryBytes = 256 << 20
 )
 
@@ -40,6 +45,10 @@ var updateHTTPClient = &http.Client{
 // applyUpdate is a package-level variable so tests can intercept the final
 // executable swap.
 var applyUpdate = selfupdate.Apply
+
+var runUpdateVerifier = func(ctx context.Context, args ...string) error {
+	return exec.CommandContext(ctx, "gh", args...).Run()
+}
 
 type updateRelease struct {
 	TagName    string        `json:"tag_name"`
@@ -60,6 +69,8 @@ func runUpdate(args []string) int {
 	force := flags.Bool("force", false, "install even when not newer or built from source")
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), "Usage: pearl update [--check] [--force]")
+		fmt.Fprintln(flags.Output())
+		fmt.Fprintln(flags.Output(), "Installation requires release attestation verification.", updateVerifierHelp)
 		fmt.Fprintln(flags.Output())
 		fmt.Fprintln(flags.Output(), "Options:")
 		flags.PrintDefaults()
@@ -134,7 +145,7 @@ func installLatestRelease(force bool) int {
 		return printError("Update", fmt.Errorf(
 			"release %s has no %s.sha256 checksum to verify against", release.TagName, executableName))
 	}
-	expectedChecksum, err := downloadExpectedChecksum(ctx, checksumURL)
+	expectedChecksum, err := downloadExpectedChecksum(ctx, checksumURL, executableName, release.TagName)
 	if err != nil {
 		return printError("Update", err)
 	}
@@ -278,7 +289,7 @@ func selectReleaseAssets(release *updateRelease, executableName string) (*update
 	return binary, checksumURL
 }
 
-func downloadExpectedChecksum(ctx context.Context, rawURL string) ([]byte, error) {
+func downloadExpectedChecksum(ctx context.Context, rawURL, asset, tag string) ([]byte, error) {
 	if strings.TrimSpace(rawURL) == "" {
 		return nil, errors.New("missing checksum URL")
 	}
@@ -297,13 +308,30 @@ func downloadExpectedChecksum(ctx context.Context, rawURL string) ([]byte, error
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, fmt.Errorf("download checksum: returned %s", response.Status)
 	}
-	content, err := io.ReadAll(io.LimitReader(response.Body, 4096))
+	content, err := io.ReadAll(io.LimitReader(response.Body, maxChecksumBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read checksum: %w", err)
 	}
-	checksum, err := parseSHA256File(string(content))
+	if len(content) > maxChecksumBytes {
+		return nil, errors.New("checksum file too large")
+	}
+	checksum, err := parseSHA256File(string(content), asset)
 	if err != nil {
 		return nil, fmt.Errorf("parse checksum: %w", err)
+	}
+	dir, err := os.MkdirTemp("", "pearl-update-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	manifest := filepath.Join(dir, asset+".sha256")
+	if err := os.WriteFile(manifest, content, 0o600); err != nil {
+		return nil, err
+	}
+	if err := runUpdateVerifier(ctx, "attestation", "verify", manifest, "--hostname", "github.com",
+		"--repo", updateRepository, "--signer-workflow", updateWorkflow,
+		"--source-ref", "refs/tags/"+tag, "--deny-self-hosted-runners"); err != nil {
+		return nil, fmt.Errorf("release attestation verification failed for %s: %w. %s", tag, err, updateVerifierHelp)
 	}
 	return checksum, nil
 }
@@ -372,21 +400,12 @@ func exeSuffix() string {
 	return ""
 }
 
-// parseSHA256File reads the "<checksum>  <filename>" format written by
-// sha256sum as well as a bare hex digest.
-func parseSHA256File(content string) ([]byte, error) {
-	fields := strings.Fields(content)
-	if len(fields) == 0 {
-		return nil, errors.New("checksum file is empty")
+func parseSHA256File(content, asset string) ([]byte, error) {
+	digest, ok := strings.CutSuffix(content, "  "+asset+"\n")
+	if !ok || len(digest) != 2*sha256.Size {
+		return nil, fmt.Errorf("expected one SHA-256 digest for %s", asset)
 	}
-	checksum, err := hex.DecodeString(strings.ToLower(fields[0]))
-	if err != nil {
-		return nil, err
-	}
-	if len(checksum) != sha256.Size {
-		return nil, fmt.Errorf("expected %d-byte SHA-256 digest, got %d bytes", sha256.Size, len(checksum))
-	}
-	return checksum, nil
+	return hex.DecodeString(digest)
 }
 
 // normalizeVersion strips a leading v and returns "dev" unchanged.

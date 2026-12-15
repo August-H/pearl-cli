@@ -3,7 +3,9 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -73,6 +75,7 @@ func TestClaudeRunnerStreamsAJobAndAnswersPermissionRequests(t *testing.T) {
 
 	args := readCodexRecord(t, record, ".args")
 	for _, want := range []string{"stream-json", "--permission-prompt-tool", "stdio", "claude-test-model", `"enabled":true`, "denyRead", "denyWrite", "PEARL_QUESTION",
+		"--tools\nRead,Write,Edit,NotebookEdit,Glob,Grep,TodoWrite\n", `"autoAllowBashIfSandboxed":false`,
 		"--strict-mcp-config", "--setting-sources\nuser\n", `"disableAllHooks":true`} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("arguments are missing %q:\n%s", want, args)
@@ -192,10 +195,23 @@ func TestClaudeToolDecisions(t *testing.T) {
 		allowed     bool
 	}{
 		{"read in workspace", "Read", map[string]any{"file_path": "a.go"}, none, true},
-		{"read elsewhere", "Read", map[string]any{"file_path": filepath.Join(other, "a.go")}, none, true},
+		{"read elsewhere denied", "Read", map[string]any{"file_path": filepath.Join(other, "a.go")}, open, false},
+		{"notebook read elsewhere denied", "NotebookRead", map[string]any{"notebook_path": filepath.Join(other, "a.ipynb")}, open, false},
+		{"glob elsewhere denied", "Glob", map[string]any{"path": other, "pattern": "*.go"}, open, false},
+		{"grep elsewhere denied", "Grep", map[string]any{"path": other, "pattern": "secret"}, open, false},
+		{"ls elsewhere denied", "LS", map[string]any{"path": other}, open, false},
+		{"glob parent traversal pattern denied", "Glob", map[string]any{"pattern": "../*.go"}, open, false},
+		{"glob absolute pattern denied", "Glob", map[string]any{"pattern": "/etc/*"}, open, false},
+		{"glob protected pattern denied", "Glob", map[string]any{"pattern": ".env*"}, open, false},
+		{"glob git pattern denied", "Glob", map[string]any{"pattern": "**/.git/**"}, open, false},
+		{"glob double-dot filename allowed", "Glob", map[string]any{"pattern": "a..b.go"}, none, true},
+		{"grep parent traversal glob denied", "Grep", map[string]any{"pattern": "x", "glob": "../*.go"}, open, false},
+		{"grep regex with slashes allowed", "Grep", map[string]any{"pattern": "/api/v1"}, none, true},
 		{"read workspace .env", "Read", map[string]any{"file_path": filepath.Join(workspace, ".env")}, none, false},
 		{"read workspace .env.local", "Read", map[string]any{"file_path": ".env.local"}, none, false},
 		{"read workspace .git/config", "Read", map[string]any{"file_path": ".git/config"}, none, false},
+		{"read workspace .claude/settings.json", "Read", map[string]any{"file_path": ".claude/settings.json"}, open, false},
+		{"read workspace .mcp.json", "Read", map[string]any{"file_path": ".mcp.json"}, open, false},
 		{"read Pearl's config", "Read", map[string]any{"file_path": filepath.Join(config, ".env")}, none, false},
 		{"grep Pearl's config", "Grep", map[string]any{"path": config}, none, false},
 		{"grep config ancestor", "Grep", map[string]any{"path": filepath.Dir(config)}, none, false},
@@ -205,23 +221,40 @@ func TestClaudeToolDecisions(t *testing.T) {
 		{"notebook in workspace", "NotebookEdit", map[string]any{"notebook_path": "a.ipynb"}, none, true},
 		{"notebook with conflicting fields", "NotebookEdit", map[string]any{"file_path": "a.ipynb", "notebook_path": filepath.Join(other, "b.ipynb")}, open, false},
 		{"read a skill", "Read", map[string]any{"file_path": filepath.Join(skills, "ship.md")}, none, true},
+		{"read nested skill", "Read", map[string]any{"file_path": filepath.Join(skills, "deploy", "SKILL.md")}, none, true},
+		{"read non-markdown in skills denied", "Read", map[string]any{"file_path": filepath.Join(skills, "notes.txt")}, open, false},
+		{"glob skills directory denied", "Glob", map[string]any{"path": skills, "pattern": "*.md"}, open, false},
+		{"grep skills directory denied", "Grep", map[string]any{"path": skills, "pattern": "deploy"}, open, false},
+		{"write a skill denied", "Write", map[string]any{"file_path": filepath.Join(skills, "ship.md")}, open, false},
 		{"edit in workspace", "Edit", map[string]any{"file_path": filepath.Join(workspace, "a.go")}, none, true},
 		{"write .git hook", "Write", map[string]any{"file_path": filepath.Join(workspace, ".git", "hooks", "post-checkout")}, open, false},
 		{"edit .git/config", "Edit", map[string]any{"file_path": ".git/config"}, open, false},
+		{"write .claude/settings.json", "Write", map[string]any{"file_path": ".claude/settings.json"}, open, false},
+		{"write .mcp.json", "Write", map[string]any{"file_path": ".mcp.json"}, open, false},
 		{"write .env", "Write", map[string]any{"file_path": ".env"}, open, false},
+		{"write workspace root denied", "Write", map[string]any{"file_path": "."}, open, false},
 		{"relative new file", "Write", map[string]any{"file_path": "sub/new.go"}, none, true},
 		{"write elsewhere", "Write", map[string]any{"file_path": filepath.Join(other, "a.go")}, open, false},
 		{"parent escape", "Write", map[string]any{"file_path": "../a.go"}, open, false},
 		{"write Pearl's config", "Write", map[string]any{"file_path": filepath.Join(config, "settings.json")}, open, false},
 		{"edit without a path", "Edit", map[string]any{}, open, false},
 		{"unsandboxed command", "Bash", map[string]any{"command": "ls"}, none, false},
-		{"unsandboxed command opted in", "Bash", map[string]any{"command": "ls"}, open, true},
+		{"unsandboxed command opted in", "Bash", map[string]any{"command": "ls"}, open, false},
 		{"network off", "SandboxNetworkAccess", map[string]any{"host": "example.com"}, none, false},
-		{"network on", "SandboxNetworkAccess", map[string]any{"host": "example.com"}, open, true},
+		{"network on", "SandboxNetworkAccess", map[string]any{"host": "example.com"}, open, false},
 		{"fetch off", "WebFetch", map[string]any{"url": "https://example.com"}, none, false},
 		{"search off", "WebSearch", map[string]any{"query": "secret"}, none, false},
 		{"search on", "WebSearch", map[string]any{"query": "golang"}, open, true},
 		{"todo list", "TodoWrite", map[string]any{}, none, true},
+		{"bash output", "BashOutput", map[string]any{}, none, false},
+		{"kill shell", "KillShell", map[string]any{}, none, false},
+		{"unmanaged Task delegation denied", "Task", map[string]any{"prompt": "do work"}, open, false},
+		{"unmanaged Agent delegation denied", "Agent", map[string]any{"prompt": "do work"}, open, false},
+		{"unmanaged TaskOutput denied", "TaskOutput", map[string]any{"task_id": "1"}, open, false},
+		{"unmanaged TaskStop denied", "TaskStop", map[string]any{"task_id": "1"}, open, false},
+		{"ambient ToolSearch denied", "ToolSearch", map[string]any{"query": "mcp"}, open, false},
+		{"ambient Skill denied", "Skill", map[string]any{"skill": "user-plugin"}, open, false},
+		{"ambient SlashCommand denied", "SlashCommand", map[string]any{"command": "/plugin"}, open, false},
 		{"question", "AskUserQuestion", map[string]any{}, open, false},
 		{"mcp tool", "mcp__server__tool", map[string]any{}, open, false},
 		{"unknown tool", "SomethingNew", map[string]any{}, open, false},
@@ -232,6 +265,22 @@ func TestClaudeToolDecisions(t *testing.T) {
 				t.Fatalf("decision = %v, want allowed=%v", err, test.allowed)
 			}
 		})
+	}
+	if runtime.GOOS != "windows" {
+		outsideFile := filepath.Join(other, "secret.txt")
+		if err := os.WriteFile(outsideFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sym := filepath.Join(workspace, "sym.txt")
+		if err := os.Symlink(outsideFile, sym); err != nil {
+			t.Fatal(err)
+		}
+		if err := claudeToolDecision("Read", map[string]any{"file_path": sym}, workspace, open); err == nil {
+			t.Fatal("Read allowed workspace symlink to outside file")
+		}
+		if err := claudeToolDecision("Write", map[string]any{"file_path": sym}, workspace, open); err == nil {
+			t.Fatal("Write allowed workspace symlink to outside file")
+		}
 	}
 	if err := claudeToolDecision("AskUserQuestion", nil, workspace, none); err == nil || !strings.Contains(err.Error(), codexQuestionMarker) {
 		t.Fatalf("question refusal should explain Pearl's marker: %v", err)

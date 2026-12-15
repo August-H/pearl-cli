@@ -3,17 +3,51 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"strings"
 	"time"
 
+	"github.com/August-H/pearl-cli/agent"
 	"github.com/August-H/pearl-cli/internal/daemon"
 )
 
 // checkClaudeSignIn is replaced in tests, which must not depend on this machine.
 var checkClaudeSignIn = daemon.ClaudeSignedIn
+
+var providerVersionTimeout = 5 * time.Second
+
+func probeProviderVersion(path string) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), providerVersionTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, path, "--version")
+	command.Dir = os.TempDir()
+	command.Env = agent.ProviderEnvironment()
+	command.WaitDelay = time.Second
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return "", false
+	}
+	stop, err := agent.StartProcessGroup(command)
+	if err != nil {
+		return "", false
+	}
+	defer stop()
+	output, readErr := io.ReadAll(io.LimitReader(stdout, 4096))
+	if len(output) == 4096 {
+		stop()
+		_ = command.Wait()
+		return "", false
+	}
+	waitErr := command.Wait()
+	if readErr != nil || waitErr != nil || ctx.Err() != nil {
+		return "", false
+	}
+	version := strings.TrimSpace(string(output))
+	return version, version != ""
+}
 
 func printCodexStatus() int {
 	path, err := daemon.FindCodex()
@@ -22,8 +56,8 @@ func printCodexStatus() int {
 		return 1
 	}
 	fmt.Println("Codex:", path)
-	if output, err := exec.Command(path, "--version").Output(); err == nil {
-		fmt.Println("Version:", strings.TrimSpace(string(output)))
+	if version, ok := probeProviderVersion(path); ok {
+		fmt.Println("Version:", version)
 	}
 	return 0
 }
@@ -35,11 +69,11 @@ func printClaudeStatus() int {
 		return 1
 	}
 	fmt.Println("Claude Code:", path)
+	if version, ok := probeProviderVersion(path); ok {
+		fmt.Println("Version:", version)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if output, err := exec.CommandContext(ctx, path, "--version").Output(); err == nil {
-		fmt.Println("Version:", strings.TrimSpace(string(output)))
-	}
 	if !checkClaudeSignIn(ctx) {
 		fmt.Println("Signed in: no. Run \"pearl auth login claude\" to sign in.")
 		return 1

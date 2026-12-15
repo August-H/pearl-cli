@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 )
 
 const mergeCheckTimeout = 120 * time.Second
+
+var ErrMergeCheckFailed = errors.New("merge check failed")
 
 // ConfiguredMergeCheckCommand returns the user-configured merge queue check
 // command from Pearl's durable user settings, if any.
@@ -28,7 +31,7 @@ func ConfiguredMergeCheckCommand() ([]string, error) {
 	return append([]string(nil), policy.MergeCheckCommand...), nil
 }
 
-// RunMergeCheck runs a post-rebase verification command inside execDir using
+// RunMergeCheck runs a configured verification command inside execDir using
 // Pearl's command sandbox and reduced environment. It never uses a shell.
 func RunMergeCheck(
 	ctx context.Context,
@@ -47,6 +50,9 @@ func RunMergeCheck(
 	if err != nil {
 		return "", err
 	}
+	if len(policy.MergeCheckCommand) == 0 || policy.MergeCheckCommand[0] != program || !slices.Equal(policy.MergeCheckCommand[1:], args) {
+		return "", errors.New("merge check does not match the configured merge_check_command")
+	}
 	if !filepath.IsAbs(program) && filepath.Base(program) != program {
 		return "", errors.New("merge check command must be an executable name or absolute path")
 	}
@@ -54,22 +60,16 @@ func RunMergeCheck(
 	if err != nil {
 		return "", err
 	}
-	wrappedProgram, wrappedArgs := executable, args
 	sandbox := newCommandSandbox(execDir, nil, policy.AllowNetwork)
-	if wrapped, wrappedArguments, wrapErr := sandbox.wrap(executable, args, execDir); wrapErr == nil {
-		wrappedProgram, wrappedArgs = wrapped, wrappedArguments
-	} else if !errors.Is(wrapErr, errNoSandbox) || !policy.AllowUnsandboxed {
-		return "", wrapErr
-	}
-
-	displayCommand := strings.TrimSpace(strings.Join(append([]string{program}, args...), " "))
+	policy.AllowUnsandboxed = false
+	displayCommand := verification.FormatCommand(program, args)
 	if events != nil {
 		_ = events(AgentEvent{Type: "verification", Data: verification.Event("running", displayCommand)})
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, mergeCheckTimeout)
 	defer cancel()
-	result, execErr := executeWorkspaceCommand(runCtx, wrappedProgram, wrappedArgs, execDir, policy.AllowedEnv)
+	result, execErr := executePolicyCommand(runCtx, sandbox, executable, args, execDir, policy)
 	if execErr != nil {
 		if events != nil {
 			_ = events(AgentEvent{Type: "verification", Data: verification.Event("failed", displayCommand)})
@@ -86,12 +86,12 @@ func RunMergeCheck(
 	}
 	if !passed {
 		if result.TimedOut {
-			return result.Output, fmt.Errorf("merge check %q timed out after %s", displayCommand, mergeCheckTimeout)
+			return result.Output, fmt.Errorf("%w: %q timed out after %s", ErrMergeCheckFailed, displayCommand, mergeCheckTimeout)
 		}
 		if result.Cancelled {
 			return result.Output, fmt.Errorf("merge check %q was cancelled", displayCommand)
 		}
-		return result.Output, fmt.Errorf("merge check %q exited with status %d", displayCommand, result.ExitCode)
+		return result.Output, fmt.Errorf("%w: %q exited with status %d", ErrMergeCheckFailed, displayCommand, result.ExitCode)
 	}
 	return result.Output, nil
 }

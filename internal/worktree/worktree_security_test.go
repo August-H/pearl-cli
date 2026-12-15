@@ -96,11 +96,11 @@ func TestMaliciousRepoConfigDriversNeverRun(t *testing.T) {
 			t.Fatalf("commit: %v", err)
 		}
 	}
-	if res, err := mgr.Integrate(ctx, wtA, IntegrateOptions{}); err != nil || res.Status != MergeStatusMerged {
+	if res, err := mgr.Integrate(ctx, wtA, IntegrateOptions{Verify: passVerify}); err != nil || res.Status != MergeStatusMerged {
 		t.Fatalf("integrate A = %+v, %v", res, err)
 	}
 	// B conflicts with A, exercising rebase, merge --squash, and reset --hard.
-	res, err := mgr.Integrate(ctx, wtB, IntegrateOptions{})
+	res, err := mgr.Integrate(ctx, wtB, IntegrateOptions{Verify: passVerify})
 	if err != nil || res.Status != MergeStatusConflict {
 		t.Fatalf("integrate B = %+v, %v", res, err)
 	}
@@ -175,7 +175,7 @@ func TestHijackedWorktreeGitFileIsRejected(t *testing.T) {
 		if _, err := mgr.CommitChanges(ctx, wt, "hijacked", false); err == nil {
 			t.Errorf("%s: CommitChanges accepted a tampered .git", name)
 		}
-		if _, err := mgr.Integrate(ctx, wt, IntegrateOptions{}); err == nil {
+		if _, err := mgr.Integrate(ctx, wt, IntegrateOptions{Verify: passVerify}); err == nil {
 			t.Errorf("%s: Integrate accepted a tampered .git", name)
 		}
 	}
@@ -205,7 +205,7 @@ func TestCommitAndIntegrateRequireTheJobBranch(t *testing.T) {
 	if _, err := mgr.CommitChanges(ctx, wt, "wrong branch", false); err == nil {
 		t.Fatal("CommitChanges ran on a different branch")
 	}
-	if _, err := mgr.Integrate(ctx, wt, IntegrateOptions{}); err == nil {
+	if _, err := mgr.Integrate(ctx, wt, IntegrateOptions{Verify: passVerify}); err == nil {
 		t.Fatal("Integrate ran on a different branch")
 	}
 	mustGit(t, ctx, wt.Root, "checkout", "-q", wt.Branch)

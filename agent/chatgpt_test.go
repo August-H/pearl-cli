@@ -175,6 +175,9 @@ func TestChatGPTHistoryRecoveryPersistsAcrossToolRounds(t *testing.T) {
 		if strings.Contains(string(body), `"call_id":"old-call"`) {
 			t.Error("reconstructed a formal tool sequence without its required reasoning")
 		}
+		if strings.Count(string(body), "Historical tool calls, already completed") != 1 {
+			t.Error("recovered context contains duplicate or missing tool history")
+		}
 		output := `[{"type":"function_call","call_id":"new-call","name":"noop","arguments":"{}"}]`
 		if calls >= 3 {
 			output = `[{"type":"message","content":[{"type":"output_text","text":"done"}]}]`
@@ -190,5 +193,28 @@ func TestChatGPTHistoryRecoveryPersistsAcrossToolRounds(t *testing.T) {
 	}
 	if strings.Contains(string(state.transcript), "rejected-state") || strings.Contains(string(state.agentContext), "rejected-state") {
 		t.Fatal("rejected state survived in durable checkpoints")
+	}
+	var transcript, active []agentMessage
+	if err := json.Unmarshal(state.transcript, &transcript); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(state.agentContext, &active); err != nil {
+		t.Fatal(err)
+	}
+	if len(transcript) < 3 || len(transcript[1].ToolCalls) != 1 || transcript[2].Role != "tool" ||
+		transcript[2].ToolCallID != oldCall.ID || transcript[2].Content != history[2].Content {
+		t.Fatalf("lost original tool provenance: %s", state.transcript)
+	}
+	if len(active) < 3 || active[2].Role != "user" || !strings.Contains(active[2].Content, "Saved tool result") {
+		t.Fatalf("missing transport history: %s", state.agentContext)
+	}
+	for _, saved := range [][]agentMessage{transcript, active} {
+		if task := outsideAccessTask(saved, "next"); task != "original task\n\nThen the user said:\ncontinue\n\nThen the user said:\nnext" {
+			t.Fatalf("reviewer task after resume = %q", task)
+		}
+	}
+	result, err = Run(context.Background(), "original task", RunOptions{JobID: "job", State: state, FollowUp: "next", WorkspaceRoot: t.TempDir(), OnlyTools: true})
+	if err != nil || result != "done" || calls != 4 || executions != 1 {
+		t.Fatalf("resume result=%q calls=%d executions=%d err=%v", result, calls, executions, err)
 	}
 }

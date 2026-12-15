@@ -56,3 +56,7 @@ func TestWorkspaceCommandDoesNotSeeCredentials(t *testing.T) {
 		t.Fatal("test environment was not set")
 	}
 }
+
+func executeWorkspaceCommand(ctx context.Context, executable string, args []string, directory string, extraEnvironment []string) (commandResult, error) {
+	return executeWithEnvironment(ctx, executable, args, directory, commandEnvironment(os.Environ(), extraEnvironment))
+}

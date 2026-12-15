@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -222,6 +223,156 @@ func TestOutsideAccessPolicyValues(t *testing.T) {
 		}
 		if policy := outsideAccessPolicy(); policy != want {
 			t.Errorf("settings %s gave policy %q, want %q", value, policy, want)
+		}
+	}
+}
+
+func TestOutsideAccessPolicyReadErrorDenies(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("PEARL_CONFIG_DIR", config)
+	if err := os.Mkdir(filepath.Join(config, "settings.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if policy := outsideAccessPolicy(); policy != OutsideAccessDeny {
+		t.Fatalf("policy with unreadable settings = %q", policy)
+	}
+}
+
+func TestOutsideApprovalBindsExactRequest(t *testing.T) {
+	ctx := context.Background()
+	target := t.TempDir()
+	access := &outsideAccess{policy: OutsideAccessAsk, workspace: t.TempDir()}
+	options := RunOptions{JobID: "job", State: &userInputCheckpoint{}}
+	request := func(id, path, level, reason string) string {
+		t.Helper()
+		call := outsideCall(id, requestOutsideAccessTool, map[string]string{"path": path, "access": level, "reason": reason})
+		_, err := access.handle(ctx, call, options)
+		var input *UserInputRequiredError
+		if !errors.As(err, &input) || !input.HumanOnly || input.ToolCallID == id {
+			t.Fatalf("approval = %+v, %v", input, err)
+		}
+		return input.ToolCallID
+	}
+	const reason = "read requested notes"
+	pending := request("same", target, "read", reason)
+	if request("same", target, "read", reason) != pending {
+		t.Fatal("same pending request did not resume")
+	}
+	for _, changed := range []string{
+		request("new", target, "read", reason), request("same", t.TempDir(), "read", reason),
+		request("same", target, "write", reason), request("same", target, "read", "different purpose"),
+	} {
+		if pending == changed {
+			t.Fatal("changed request could reuse the previous approval")
+		}
+	}
+	ordinary := outsideCall(" "+pending, requestUserInputTool, map[string]string{"question": "Continue?"})
+	if _, err := resolveUserInputTool(ctx, ordinary, options); err == nil {
+		t.Fatal("ordinary prompt could supply an approval response")
+	}
+}
+
+func TestOutsideGrantRevalidatedOnResumeAndCacheHit(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("PEARL_CONFIG_DIR", config)
+	workspace, target := t.TempDir(), workspacepath.CanonicalPath(t.TempDir())
+	call := outsideCall("grant", requestOutsideAccessTool, map[string]string{"path": target, "access": "write", "reason": "edit project notes"})
+	access := &outsideAccess{policy: OutsideAccessReview, workspace: workspace, review: func(context.Context, string, outsideRequest) (outsideDecision, error) {
+		return outsideDecision{Allow: true}, nil
+	}}
+	result, err := access.handle(context.Background(), call, RunOptions{})
+	if err != nil || !result.Success {
+		t.Fatalf("initial grant = %+v, %v", result, err)
+	}
+	content := mustJSON(t, result)
+	changed := outsideCall(call.ID, requestOutsideAccessTool, map[string]string{"path": target, "access": "read", "reason": "read project notes"})
+	if access.remember([]byte(content), &changed) {
+		t.Fatal("reused a cached grant for a different request with the same tool ID")
+	}
+	for _, policy := range []string{OutsideAccessReview, OutsideAccessAsk, OutsideAccessDeny} {
+		t.Run(policy, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(config, "settings.json"), []byte(mustJSON(t, map[string]string{"outside_access": policy})), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := policy == OutsideAccessReview
+			resumed := newOutsideAccess("", workspace, []agentMessage{toolResultMessage(call, []byte(content))}, nil)
+			if (len(resumed.writableRoots()) != 0) != want {
+				t.Fatalf("restored grants = %+v", resumed.grants)
+			}
+			cached := newOutsideAccess("", workspace, nil, nil)
+			options := RunOptions{JobID: "job", State: &userInputCheckpoint{toolResult: []byte(content)}, access: cached}
+			message, err := executeAgentTool(context.Background(), call, options, workspace, 4096)
+			if err != nil || (len(cached.writableRoots()) != 0) != want || strings.Contains(message.Content, `"success":true`) != want {
+				t.Fatalf("cache replay = %s, %+v, %v", message.Content, cached.grants, err)
+			}
+		})
+	}
+}
+
+func TestOutsideGrantDoesNotFollowReplacedRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks can require special privileges")
+	}
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	workspace := t.TempDir()
+	target := filepath.Join(workspacepath.CanonicalPath(t.TempDir()), "original")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	access := newOutsideAccess("", workspace, nil, func(context.Context, string, outsideRequest) (outsideDecision, error) {
+		return outsideDecision{Allow: true}, nil
+	})
+	call := outsideCall("grant", requestOutsideAccessTool, map[string]string{"path": target, "access": "write", "reason": "edit project notes"})
+	result, err := access.handle(context.Background(), call, RunOptions{})
+	if err != nil || !result.Success {
+		t.Fatalf("grant = %+v, %v", result, err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), target); err != nil {
+		t.Fatal(err)
+	}
+	resumed := newOutsideAccess("", workspace, []agentMessage{toolResultMessage(call, []byte(mustJSON(t, result)))}, nil)
+	for _, current := range []*outsideAccess{access, resumed} {
+		if roots := current.writableRoots(); len(roots) != 0 {
+			t.Fatalf("retargeted sandbox roots = %v", roots)
+		}
+		browse := workspaceCall("list_files", map[string]string{"relative_path": target})
+		if result := runFileTool(context.Background(), browse, workspace, 4096, current); result.Success {
+			t.Fatalf("browsed a replacement root: %+v", result)
+		}
+	}
+}
+
+func TestOutsideAccessScreensFullProtectedPaths(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	workspace, outside := t.TempDir(), workspacepath.CanonicalPath(t.TempDir())
+	access := newOutsideAccess("", workspace, nil, func(context.Context, string, outsideRequest) (outsideDecision, error) {
+		t.Fatal("protected path reached review")
+		return outsideDecision{}, nil
+	})
+	for _, name := range []string{".GiT", ".claude", ".mcp.json", ".env.test"} {
+		path := filepath.Join(outside, name, "nested")
+		call := outsideCall("grant", requestOutsideAccessTool, map[string]string{"path": path, "access": "write", "reason": "edit project notes"})
+		if result, err := access.handle(context.Background(), call, RunOptions{}); err != nil || result.Success {
+			t.Fatalf("protected path grant = %+v, %v", result, err)
+		}
+		grant := outsideGrant{Path: path, Access: "write", Policy: OutsideAccessReview}
+		grant.RequestID = grant.requestID(call)
+		content := mustJSON(t, agentToolResult{Success: true, Result: grant})
+		if access.remember([]byte(content), nil) {
+			t.Fatalf("restored protected grant: %s", path)
+		}
+		access.grants = []outsideGrant{grant}
+		if roots := access.writableRoots(); len(roots) != 0 {
+			t.Fatalf("protected sandbox roots: %v", roots)
+		}
+		for _, tool := range []string{"create_directory", "list_files", "search_files", "read_file_contents"} {
+			result := runFileTool(context.Background(), workspaceCall(tool, map[string]string{"relative_path": path, "query": "notes"}), workspace, 4096, access)
+			if result.Success || !strings.Contains(result.Error, "not allowed") {
+				t.Fatalf("%s at %s = %+v", tool, path, result)
+			}
 		}
 	}
 }
