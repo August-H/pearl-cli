@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,14 +43,11 @@ func TestCompareVersions(t *testing.T) {
 func TestParseSHA256File(t *testing.T) {
 	sum := sha256.Sum256([]byte("pearl"))
 	digest := hex.EncodeToString(sum[:])
+	const asset = "pearl-darwin-arm64"
+	const suffix = "  " + asset + "\n"
 
-	for _, content := range []string{
-		digest + "  pearl-darwin-arm64\n",
-		digest + " pearl-darwin-arm64",
-		digest + "\n",
-		strings.ToUpper(digest),
-	} {
-		got, err := parseSHA256File(content)
+	for _, content := range []string{digest + suffix, strings.ToUpper(digest) + suffix} {
+		got, err := parseSHA256File(content, asset)
 		if err != nil {
 			t.Fatalf("parseSHA256File(%q) returned %v", content, err)
 		}
@@ -55,12 +55,13 @@ func TestParseSHA256File(t *testing.T) {
 			t.Fatalf("parseSHA256File(%q) = %x, want %s", content, got, digest)
 		}
 	}
-	if _, err := parseSHA256File("not a checksum"); err == nil {
-		t.Fatal("parseSHA256File accepted invalid hex")
-	}
-	for _, bad := range []string{"", "   \n", "abcd", strings.Repeat("a", 66)} {
-		if _, err := parseSHA256File(bad); err == nil {
-			t.Fatalf("parseSHA256File(%q) accepted invalid digest length", bad)
+	for _, bad := range []string{
+		"", "   \n", digest, "abcd" + suffix, strings.Repeat("a", 66) + suffix,
+		strings.Repeat("g", 64) + suffix, digest + "  pearl-linux-amd64\n",
+		digest + suffix + digest + suffix, digest + suffix + "\x00",
+	} {
+		if _, err := parseSHA256File(bad, asset); err == nil {
+			t.Fatalf("parseSHA256File(%q) accepted invalid manifest", bad)
 		}
 	}
 }
@@ -83,7 +84,7 @@ func TestUpdateRejectsInsecureURLsAndDowngradeRedirects(t *testing.T) {
 	if err := checkUpdateRedirect(downgrade, []*http.Request{downgrade}); err == nil {
 		t.Fatal("checkUpdateRedirect allowed HTTPS->HTTP downgrade")
 	}
-	if _, err := downloadExpectedChecksum(t.Context(), ""); err == nil {
+	if _, err := downloadExpectedChecksum(t.Context(), "", "pearl", "v1.0.0"); err == nil {
 		t.Fatal("downloadExpectedChecksum accepted empty checksum URL")
 	}
 }
@@ -142,6 +143,7 @@ func TestUpdateHelpShowsFlagDescriptions(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Usage: pearl update [--check] [--force]",
+		"gh auth login",
 		"-check",
 		"report the latest release without installing it",
 		"-force",
@@ -224,11 +226,41 @@ func TestUpdateCheckExplainsMissingReleases(t *testing.T) {
 	}
 }
 
+func fakeUpdateVerifier(t *testing.T, asset, content string, result error) {
+	t.Helper()
+	previous := runUpdateVerifier
+	var manifest string
+	runUpdateVerifier = func(_ context.Context, args ...string) error {
+		if len(args) < 3 {
+			t.Fatalf("missing verification arguments: %q", args)
+		}
+		manifest = args[2]
+		want := []string{"attestation", "verify", manifest, "--hostname", "github.com",
+			"--repo", "August-H/pearl-cli", "--signer-workflow", "August-H/pearl-cli/.github/workflows/release.yml",
+			"--source-ref", "refs/tags/v99.0.0", "--deny-self-hosted-runners"}
+		if !slices.Equal(args, want) || filepath.Base(manifest) != asset+".sha256" {
+			t.Fatalf("unexpected verifier arguments: %q", args)
+		}
+		data, err := os.ReadFile(manifest)
+		if err != nil || string(data) != content {
+			t.Fatalf("verifier received %q, %v; want %q", data, err, content)
+		}
+		return result
+	}
+	t.Cleanup(func() {
+		runUpdateVerifier = previous
+		if _, err := os.Stat(manifest); manifest == "" || !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("manifest not verified or not cleaned up: %q, %v", manifest, err)
+		}
+	})
+}
+
 func TestInstallLatestReleaseDownloadsVerifiesAndApplies(t *testing.T) {
 	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
 	newBinary := []byte("fake new pearl binary")
 	sum := sha256.Sum256(newBinary)
 	executableName := "pearl-" + runtime.GOOS + "-" + runtime.GOARCH + exeSuffix()
+	manifest := hex.EncodeToString(sum[:]) + "  " + executableName + "\n"
 
 	var serverURL string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -241,7 +273,7 @@ func TestInstallLatestReleaseDownloadsVerifiesAndApplies(t *testing.T) {
 				executableName, serverURL, executableName+".sha256")
 		default:
 			if strings.HasSuffix(r.URL.Path, ".sha256") {
-				fmt.Fprint(w, hex.EncodeToString(sum[:])+"  "+executableName+"\n")
+				fmt.Fprint(w, manifest)
 				return
 			}
 			w.Write(newBinary)
@@ -269,6 +301,20 @@ func TestInstallLatestReleaseDownloadsVerifiesAndApplies(t *testing.T) {
 	version = "0.0.1"
 	defer func() { version = previousVersion }()
 
+	for _, reason := range []string{"missing gh", "rejected attestation"} {
+		t.Run(reason, func(t *testing.T) {
+			if reason == "missing gh" {
+				t.Setenv("PATH", t.TempDir())
+			} else {
+				fakeUpdateVerifier(t, executableName, manifest, errors.New("wrong signer"))
+			}
+			_, stderr, code := captureUpdateOutput(t, func() int { return runUpdate([]string{"--force"}) })
+			if code != 1 || appliedBody != nil || !strings.Contains(stderr, "attestation verification failed") || !strings.Contains(stderr, "gh auth login") {
+				t.Fatalf("forced update code=%d applied=%q stderr=%q", code, appliedBody, stderr)
+			}
+		})
+	}
+	fakeUpdateVerifier(t, executableName, manifest, nil)
 	stdout, stderr, code := captureUpdateOutput(t, func() int {
 		return installLatestRelease(false)
 	})

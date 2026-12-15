@@ -20,12 +20,22 @@ const (
 	MergeStatusCheckFailed = "check_failed"
 	MergeStatusFailed      = "failed"
 
+	CheckStatusPassed      = "passed"
+	CheckStatusFailed      = "failed"
+	CheckStatusUnavailable = "unavailable"
+	CheckStatusSkipped     = "skipped"
+
 	maxConflictExcerptBytes = 24 << 10
 	maxFileExcerptBytes     = 8 << 10
 	maxConflictReadBytes    = 1 << 20
 	maxMarkerScanBytes      = 2 << 20
 	maxHeadAdvanceRetries   = 3
 )
+
+// ErrVerificationUnavailable reports that merge verification could not run due
+// to missing or invalid configuration, an unavailable sandbox, or another
+// environment error that the agent cannot resolve by editing repository files.
+var ErrVerificationUnavailable = errors.New("merge verification unavailable")
 
 // ConflictDetails captures the files and conflict markers produced when a
 // worktree branch cannot be rebased cleanly onto the base branch.
@@ -37,16 +47,18 @@ type ConflictDetails struct {
 
 // MergeResult reports the outcome of a single serialized merge-queue attempt.
 type MergeResult struct {
-	Status       string
-	TargetBranch string
-	TargetCommit string
-	MergedCommit string
-	Rebased      bool
-	DirtyMain    bool
-	Conflict     *ConflictDetails
-	CheckCommand string
-	CheckOutput  string
-	Error        string
+	Status         string
+	TargetBranch   string
+	TargetCommit   string
+	MergedCommit   string
+	VerifiedCommit string
+	Rebased        bool
+	DirtyMain      bool
+	Conflict       *ConflictDetails
+	CheckStatus    string
+	CheckCommand   string
+	CheckOutput    string
+	Error          string
 }
 
 // IntegrateOptions hooks the merge queue into Pearl's daemon lifecycle.
@@ -57,7 +69,7 @@ type IntegrateOptions struct {
 	OnQueued func()
 	// OnMerging runs once the job holds the merge queue lock and begins rebasing.
 	OnMerging func(baseLabel string)
-	// Verify runs post-rebase typechecks/tests inside execDir before fast-forwarding.
+	// Verify runs required pre-merge verification inside execDir before fast-forwarding.
 	Verify func(ctx context.Context, execDir string, rebased bool) (command, output string, err error)
 }
 
@@ -68,6 +80,36 @@ type UnresolvedMarkersError struct {
 
 func (e *UnresolvedMarkersError) Error() string {
 	return "unresolved Git conflict markers remain in: " + strings.Join(e.Files, ", ")
+}
+
+// MarkerScanIssue describes a modified worktree path that could not be safely
+// inspected for leftover Git conflict markers.
+type MarkerScanIssue struct {
+	Path string
+	Err  error
+}
+
+// MarkerScanError reports that conflict-marker inspection could not complete
+// cleanly, distinguishing an incomplete inspection from a clean scan without
+// relaxing safe-read restrictions.
+type MarkerScanError struct {
+	Issues []MarkerScanIssue
+	Err    error
+}
+
+func (e *MarkerScanError) Error() string {
+	if e.Err != nil {
+		return "conflict marker scan failed: " + e.Err.Error()
+	}
+	parts := make([]string, 0, len(e.Issues))
+	for _, issue := range e.Issues {
+		parts = append(parts, fmt.Sprintf("%s (%v)", issue.Path, issue.Err))
+	}
+	return "conflict marker scan incomplete; could not safely inspect: " + strings.Join(parts, ", ")
+}
+
+func (e *MarkerScanError) Unwrap() error {
+	return e.Err
 }
 
 // CommitChanges stages and commits any uncommitted changes in the worktree so
@@ -84,7 +126,11 @@ func (m *Manager) CommitChanges(
 		return "", err
 	}
 	if checkMarkers {
-		if leftover, scanErr := findConflictMarkersInWorktree(ctx, runner); scanErr == nil && len(leftover) > 0 {
+		leftover, scanErr := findConflictMarkersInWorktree(ctx, runner)
+		if scanErr != nil {
+			return "", scanErr
+		}
+		if len(leftover) > 0 {
 			return "", &UnresolvedMarkersError{Files: leftover}
 		}
 	}
@@ -159,6 +205,7 @@ func (m *Manager) Integrate(
 				Status:       MergeStatusNoChanges,
 				TargetBranch: targetBranch,
 				TargetCommit: targetCommit,
+				CheckStatus:  CheckStatusSkipped,
 			}, nil
 		}
 
@@ -194,38 +241,77 @@ func (m *Manager) Integrate(
 			return MergeResult{}, fmt.Errorf("unexpected commit id %q", verifiedCommit)
 		}
 
-		if opts.Verify != nil {
-			cmd, output, verifyErr := opts.Verify(ctx, wt.ExecDir, rebased)
-			if verifyErr != nil {
-				return MergeResult{
-					Status:       MergeStatusCheckFailed,
-					TargetBranch: targetBranch,
-					TargetCommit: targetCommit,
-					Rebased:      rebased,
-					CheckCommand: cmd,
-					CheckOutput:  output,
-					Error:        verifyErr.Error(),
-				}, nil
+		if opts.Verify == nil {
+			return MergeResult{
+				Status:       MergeStatusFailed,
+				TargetBranch: targetBranch,
+				TargetCommit: targetCommit,
+				Rebased:      rebased,
+				CheckStatus:  CheckStatusUnavailable,
+				Error:        "merge verification is required before fast-forwarding, but no verifier is configured",
+			}, nil
+		}
+
+		cmd, output, verifyErr := opts.Verify(ctx, wt.ExecDir, rebased)
+		trimmedCmd := strings.TrimSpace(cmd)
+		if verifyErr != nil {
+			if ctx.Err() != nil {
+				return MergeResult{}, verifyErr
 			}
-			// Verification runs project code; re-check that it did not move HEAD,
-			// switch branches, or tamper with the worktree's .git file.
-			after, err := worktreeRunner(ctx, wt)
-			if err != nil {
-				return MergeResult{}, fmt.Errorf("worktree changed during verification: %w", err)
-			}
-			headOut, err := after.output(ctx, "rev-parse", "--verify", "HEAD")
-			if err != nil {
-				return MergeResult{}, fmt.Errorf("read branch commit after verification: %w", err)
-			}
-			if strings.TrimSpace(headOut) != verifiedCommit {
+			if errors.Is(verifyErr, ErrVerificationUnavailable) {
 				return MergeResult{
 					Status:       MergeStatusFailed,
 					TargetBranch: targetBranch,
 					TargetCommit: targetCommit,
 					Rebased:      rebased,
-					Error:        fmt.Sprintf("branch %s moved from %s to %s during verification; refusing to merge unverified commits", wt.Branch, shortSHA(verifiedCommit), shortSHA(strings.TrimSpace(headOut))),
+					CheckStatus:  CheckStatusUnavailable,
+					CheckCommand: trimmedCmd,
+					CheckOutput:  output,
+					Error:        verifyErr.Error(),
 				}, nil
 			}
+			return MergeResult{
+				Status:       MergeStatusCheckFailed,
+				TargetBranch: targetBranch,
+				TargetCommit: targetCommit,
+				Rebased:      rebased,
+				CheckStatus:  CheckStatusFailed,
+				CheckCommand: trimmedCmd,
+				CheckOutput:  output,
+				Error:        verifyErr.Error(),
+			}, nil
+		}
+		if trimmedCmd == "" {
+			return MergeResult{
+				Status:       MergeStatusFailed,
+				TargetBranch: targetBranch,
+				TargetCommit: targetCommit,
+				Rebased:      rebased,
+				CheckStatus:  CheckStatusSkipped,
+				Error:        "merge verification check did not run; refusing to fast-forward unverified commit",
+			}, nil
+		}
+		// Verification runs project code; re-check that it did not move HEAD,
+		// switch branches, or tamper with the worktree's .git file.
+		after, err := worktreeRunner(ctx, wt)
+		if err != nil {
+			return MergeResult{}, fmt.Errorf("worktree changed during verification: %w", err)
+		}
+		headOut, err := after.output(ctx, "rev-parse", "--verify", "HEAD")
+		if err != nil {
+			return MergeResult{}, fmt.Errorf("read branch commit after verification: %w", err)
+		}
+		if strings.TrimSpace(headOut) != verifiedCommit {
+			return MergeResult{
+				Status:       MergeStatusFailed,
+				TargetBranch: targetBranch,
+				TargetCommit: targetCommit,
+				Rebased:      rebased,
+				CheckStatus:  CheckStatusFailed,
+				CheckCommand: trimmedCmd,
+				CheckOutput:  output,
+				Error:        fmt.Sprintf("branch %s moved from %s to %s during verification; refusing to merge unverified commits", wt.Branch, shortSHA(verifiedCommit), shortSHA(strings.TrimSpace(headOut))),
+			}, nil
 		}
 
 		if opts.WaitForMainWorkspace != nil {
@@ -263,21 +349,29 @@ func (m *Manager) Integrate(
 				continue
 			}
 			return MergeResult{
-				Status:       MergeStatusFailed,
-				TargetBranch: targetBranch,
-				TargetCommit: targetCommit,
-				Rebased:      rebased,
-				DirtyMain:    true,
-				Error:        fmt.Sprintf("cannot fast-forward %s into %s: %v", wt.Branch, baseLabel, ffErr),
+				Status:         MergeStatusFailed,
+				TargetBranch:   targetBranch,
+				TargetCommit:   targetCommit,
+				VerifiedCommit: verifiedCommit,
+				Rebased:        rebased,
+				DirtyMain:      true,
+				CheckStatus:    CheckStatusPassed,
+				CheckCommand:   trimmedCmd,
+				CheckOutput:    output,
+				Error:          fmt.Sprintf("cannot fast-forward %s into %s: %v", wt.Branch, baseLabel, ffErr),
 			}, nil
 		}
 
 		return MergeResult{
-			Status:       MergeStatusMerged,
-			TargetBranch: targetBranch,
-			TargetCommit: targetCommit,
-			MergedCommit: mergedCommit,
-			Rebased:      rebased,
+			Status:         MergeStatusMerged,
+			TargetBranch:   targetBranch,
+			TargetCommit:   targetCommit,
+			MergedCommit:   mergedCommit,
+			VerifiedCommit: verifiedCommit,
+			Rebased:        rebased,
+			CheckStatus:    CheckStatusPassed,
+			CheckCommand:   trimmedCmd,
+			CheckOutput:    output,
 		}, nil
 	}
 
@@ -402,16 +496,17 @@ func readConflictExcerpts(wtRoot string, files []string) string {
 }
 
 func findConflictMarkersInWorktree(ctx context.Context, runner gitRunner) ([]string, error) {
-	out, err := runner.output(ctx, "status", "--porcelain", "-z")
+	out, err := runner.output(ctx, "status", "--porcelain", "-z", "-uall")
 	if err != nil {
-		return nil, err
+		return nil, &MarkerScanError{Err: fmt.Errorf("list modified worktree files: %w", err)}
 	}
 	root, err := os.OpenRoot(runner.dir)
 	if err != nil {
-		return nil, err
+		return nil, &MarkerScanError{Err: fmt.Errorf("open worktree root: %w", err)}
 	}
 	defer root.Close()
 	var leftover []string
+	var issues []MarkerScanIssue
 	entries := strings.Split(out, "\x00")
 	for i := 0; i < len(entries); i++ {
 		entry := entries[i]
@@ -424,16 +519,20 @@ func findConflictMarkersInWorktree(ctx context.Context, runner gitRunner) ([]str
 		if strings.ContainsAny(code, "RC") && i+1 < len(entries) {
 			i++
 		}
-		if code == " D" || code == "D " {
+		if code == "D " || code[1] == 'D' {
 			continue
 		}
 		content, readErr := readWorktreeFile(root, runner.dir, path, maxMarkerScanBytes)
 		if readErr != nil {
+			issues = append(issues, MarkerScanIssue{Path: path, Err: readErr})
 			continue
 		}
 		if hasConflictMarkers(content) {
 			leftover = append(leftover, path)
 		}
+	}
+	if len(issues) > 0 {
+		return leftover, &MarkerScanError{Issues: issues}
 	}
 	return leftover, nil
 }
@@ -518,11 +617,11 @@ func FormatConflictResolutionPrompt(wt Worktree, baseLabel string, conflict *Con
 	return b.String()
 }
 
-// FormatCheckFailurePrompt formats a post-rebase typecheck/test failure for the
-// agent so it can fix the regression on its rebased branch and re-queue.
+// FormatCheckFailurePrompt formats a pre-merge verification failure for the
+// agent so it can fix the failure on its branch and re-queue.
 func FormatCheckFailurePrompt(wt Worktree, baseLabel, command, output string, errText string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Your branch %s was rebased onto %s, but the post-rebase verification check failed before merge.\n", wt.Branch, baseLabel)
+	fmt.Fprintf(&b, "The pre-merge verification check for branch %s (targeting %s) failed before merge.\n", wt.Branch, baseLabel)
 	if command != "" {
 		fmt.Fprintf(&b, "Command: %s\n", command)
 	}
@@ -537,13 +636,23 @@ func FormatCheckFailurePrompt(wt Worktree, baseLabel, command, output string, er
 		b.WriteString(trimmed)
 		b.WriteString("\n")
 	}
-	b.WriteString("\nYour worktree already contains the rebased code. Please fix the failure, re-run the tests to confirm they pass, and summarize the fix. Pearl will automatically commit and re-queue your branch for merge.")
+	b.WriteString("\nYour worktree is up to date with the target base commit. Please fix the failure, re-run the checks to confirm they pass, and summarize the fix. Pearl will automatically commit and re-queue your branch for merge.")
 	return b.String()
 }
 
 // IsUnresolvedMarkers reports whether err indicates leftover conflict markers.
 func IsUnresolvedMarkers(err error) (*UnresolvedMarkersError, bool) {
 	var target *UnresolvedMarkersError
+	if errors.As(err, &target) {
+		return target, true
+	}
+	return nil, false
+}
+
+// IsMarkerScanError reports whether err indicates an incomplete or failed
+// conflict-marker scan.
+func IsMarkerScanError(err error) (*MarkerScanError, bool) {
+	var target *MarkerScanError
 	if errors.As(err, &target) {
 		return target, true
 	}

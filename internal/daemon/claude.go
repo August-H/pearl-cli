@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -64,7 +65,7 @@ func (r ClaudeRunner) Run(
 	if err != nil {
 		return "", err
 	}
-	arguments, err := claudeArguments(run.settings.ClaudeModel, run.sessionID)
+	arguments, err := claudeArguments(run.settings.ClaudeModel, run.sessionID, permissions.AllowNetwork)
 	if err != nil {
 		return "", err
 	}
@@ -140,26 +141,35 @@ func claudeIsolationArguments(settings string) []string {
 	return []string{"--setting-sources", "user", "--strict-mcp-config", "--settings", settings}
 }
 
-// claudeArguments asks for the CLI's streaming interface. Permission requests
-// come back over stdio so Pearl can answer them, and Bash runs in Claude Code's
-// own sandbox with Pearl's protected paths unreadable.
-func claudeArguments(model, sessionID string) ([]string, error) {
+func claudeArguments(model, sessionID string, network bool) ([]string, error) {
 	if err := validateProviderArguments(model, sessionID); err != nil {
 		return nil, err
 	}
-	sandbox, err := json.Marshal(map[string]any{"disableAllHooks": true, "sandbox": map[string]any{
-		"enabled":                  true,
-		"autoAllowBashIfSandboxed": true,
-		"allowUnsandboxedCommands": false,
-		"filesystem":               map[string]any{"denyRead": workspacepath.DeniedRoots(), "denyWrite": workspacepath.DeniedWriteRoots()},
-	}})
+	tools := "Read,Write,Edit,NotebookEdit,Glob,Grep,TodoWrite"
+	if network {
+		tools += ",WebFetch,WebSearch"
+	}
+	var deny []string
+	for _, pattern := range []string{"**/.git/**", "**/.git", "**/.claude/**", "**/.mcp.json", "**/.env*"} {
+		deny = append(deny, "Read("+pattern+")", "Edit("+pattern+")")
+	}
+	sandbox, err := json.Marshal(map[string]any{
+		"disableAllHooks": true,
+		"permissions":     map[string]any{"deny": deny},
+		"sandbox": map[string]any{
+			"enabled":                  true,
+			"autoAllowBashIfSandboxed": false,
+			"allowUnsandboxedCommands": false,
+			"filesystem":               map[string]any{"denyRead": workspacepath.DeniedRoots(), "denyWrite": workspacepath.DeniedWriteRoots()},
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
 	skills, _ := agent.LoadSkills()
 	arguments := []string{
 		"-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
-		"--permission-prompt-tool", "stdio", "--permission-mode", "default",
+		"--tools", tools, "--permission-prompt-tool", "stdio", "--permission-mode", "default",
 		"--append-system-prompt", codexDeveloperInstructions(skills),
 	}
 	arguments = append(arguments, claudeIsolationArguments(string(sandbox))...)
@@ -188,6 +198,15 @@ func claudeToolDecision(tool string, input map[string]any, workspace string, per
 		if err != nil {
 			return err
 		}
+		if tool == "Glob" {
+			if err := claudeSearchPattern(input, "pattern"); err != nil {
+				return err
+			}
+		} else if tool == "Grep" {
+			if err := claudeSearchPattern(input, "glob"); err != nil {
+				return err
+			}
+		}
 		return agentMayRead(workspace, path, recursive)
 	case "Edit", "MultiEdit", "Write", "NotebookEdit":
 		key := "file_path"
@@ -199,24 +218,51 @@ func claudeToolDecision(tool string, input map[string]any, workspace string, per
 			return err
 		}
 		return agentMayWrite(workspace, path)
-	case "Bash":
-		// Sandboxed commands are allowed without asking, so one that reaches
-		// Pearl can't be sandboxed on this system.
-		if permissions.AllowUnsandboxed {
-			return nil
-		}
-		return errors.New("this command can't run in a sandbox here. Set allow_unsandboxed_commands in Pearl's settings to allow it")
-	case "SandboxNetworkAccess", "WebFetch", "WebSearch":
+	case "WebFetch", "WebSearch":
 		if permissions.AllowNetwork {
 			return nil
 		}
 		return errors.New("network access is off for Pearl jobs. Set allow_command_network in Pearl's settings to allow it")
-	case "TodoWrite", "Task", "Agent", "TaskOutput", "TaskStop", "BashOutput", "KillShell", "ToolSearch", "Skill":
+	case "TodoWrite":
 		return nil
+	case "Task", "Agent", "TaskOutput", "TaskStop":
+		return fmt.Errorf("Pearl doesn't allow unmanaged subagent delegation (%s) in unattended jobs", tool)
+	case "ToolSearch", "Skill":
+		return fmt.Errorf("Pearl doesn't allow %s in unattended jobs because ambient server and plugin tools are disabled", tool)
 	case "AskUserQuestion":
 		return errors.New("nobody can answer during this turn. End your turn with a final message that starts with " + codexQuestionMarker + " and your question")
 	}
 	return fmt.Errorf("Pearl doesn't allow %s in unattended jobs", tool)
+}
+
+func claudeSearchPattern(input map[string]any, key string) error {
+	raw, present := input[key]
+	if !present {
+		return nil
+	}
+	pattern, ok := raw.(string)
+	if !ok {
+		return fmt.Errorf("invalid %s", key)
+	}
+	trimmed := strings.TrimSpace(pattern)
+	if trimmed == "" {
+		return nil
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) || strings.HasPrefix(trimmed, "~") {
+		return errors.New("search pattern must stay inside the workspace")
+	}
+	if workspacepath.HasProtectedSegment(trimmed) {
+		return errors.New("Pearl doesn't let agents search protected files (.git, .claude, .mcp.json, .env)")
+	}
+	for _, part := range strings.Split(strings.ReplaceAll(trimmed, `\`, "/"), "/") {
+		if part == ".." {
+			return errors.New("search pattern must stay inside the workspace")
+		}
+		if workspacepath.Protected(part) {
+			return errors.New("Pearl doesn't let agents search protected files (.git, .claude, .mcp.json, .env)")
+		}
+	}
+	return nil
 }
 
 func claudeToolPath(input map[string]any, key string, optional bool) (string, error) {

@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/August-H/pearl-cli/internal/verification"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/August-H/pearl-cli/internal/verification"
 )
 
 const commandOutputLimit = 64 << 10
@@ -102,13 +103,7 @@ func runWorkspaceCommandWithEvents(ctx context.Context, call agentToolCall, root
 	if err != nil {
 		return fail(err)
 	}
-	program, arguments := executable, input.Args
 	sandbox := newCommandSandbox(root, access.writableRoots(), policy.AllowNetwork)
-	if wrapped, wrappedArguments, err := sandbox.wrap(executable, input.Args, directory); err == nil {
-		program, arguments = wrapped, wrappedArguments
-	} else if !errors.Is(err, errNoSandbox) || !policy.AllowUnsandboxed {
-		return fail(err)
-	}
 	if input.TimeoutSeconds <= 0 {
 		input.TimeoutSeconds = 60
 	}
@@ -118,15 +113,18 @@ func runWorkspaceCommandWithEvents(ctx context.Context, call agentToolCall, root
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(input.TimeoutSeconds)*time.Second)
 	defer cancel()
 	if events != nil && verification.Command(input.Command, input.Args) {
-		if err := events(AgentEvent{Type: "verification", Data: verification.Event("running", strings.Join(append([]string{input.Command}, input.Args...), " "))}); err != nil {
+		if err := events(AgentEvent{Type: "verification", Data: verification.Event("running", verification.FormatCommand(input.Command, input.Args))}); err != nil {
 			return fail(err)
 		}
 	}
-	result, err := executeWorkspaceCommand(ctx, program, arguments, directory, policy.AllowedEnv)
+	result, err := executePolicyCommand(ctx, sandbox, executable, input.Args, directory, policy)
 	if err != nil {
+		if events != nil && verification.Command(input.Command, input.Args) {
+			_ = events(AgentEvent{Type: "verification", Data: verification.Event("failed", verification.FormatCommand(input.Command, input.Args))})
+		}
 		return fail(err)
 	}
-	return agentToolResult{Success: result.ExitCode == 0 && !result.TimedOut, Result: result}
+	return agentToolResult{Success: result.ExitCode == 0 && !result.TimedOut && !result.Cancelled, Result: result}
 }
 
 // commandEnvironmentNames lists what build and test tools need from the
@@ -184,11 +182,11 @@ func ProviderEnvironment(names ...string) []string {
 	return commandEnvironment(os.Environ(), names)
 }
 
-func executeWorkspaceCommand(ctx context.Context, executable string, args []string, directory string, extraEnvironment []string) (commandResult, error) {
+func executeWithEnvironment(ctx context.Context, executable string, args []string, directory string, environment []string) (commandResult, error) {
 	command := exec.CommandContext(ctx, executable, args...)
 	command.Dir = directory
 	command.WaitDelay = 2 * time.Second
-	command.Env = commandEnvironment(os.Environ(), extraEnvironment)
+	command.Env = environment
 	output := &boundedCommandOutput{}
 	command.Stdout, command.Stderr = output, output
 	cleanup, err := startCommandProcess(command)

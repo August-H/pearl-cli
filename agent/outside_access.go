@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 const (
 	requestOutsideAccessTool = "request_outside_access"
+	outsideApprovalPrefix    = "outside-approval-"
 
 	OutsideAccessReview = "review"
 	OutsideAccessAsk    = "ask"
@@ -27,6 +29,14 @@ type outsideGrant struct {
 	Path      string `json:"path"`
 	Access    string `json:"access"`
 	Directory bool   `json:"directory"`
+	Policy    string `json:"policy"`
+	RequestID string `json:"request_id"`
+}
+
+func (grant outsideGrant) requestID(call agentToolCall) string {
+	grant.RequestID = ""
+	request, _ := json.Marshal([]any{call, grant})
+	return fmt.Sprintf("%s%x", outsideApprovalPrefix, sha256.Sum256(request))
 }
 
 type outsideRequest struct {
@@ -110,10 +120,20 @@ func approvedByUser(answer string) bool {
 // review. A value Pearl doesn't recognize means deny, so a typo in a stricter
 // setting can't quietly weaken it.
 func outsideAccessPolicy() string {
-	for _, path := range pearlConfigFiles("settings.json", false) {
+	paths := pearlConfigFiles("settings.json", false)
+	if len(paths) == 0 {
+		return OutsideAccessDeny
+	}
+	for _, path := range paths {
 		data, err := os.ReadFile(path)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+				return OutsideAccessDeny
+			}
 			continue
+		}
+		if err != nil {
+			return OutsideAccessDeny
 		}
 		var settings struct {
 			OutsideAccess string `json:"outside_access"`
@@ -139,32 +159,67 @@ func newOutsideAccess(task, workspace string, transcript []agentMessage,
 	}
 	for _, message := range transcript {
 		if message.Role == "tool" && message.Name == requestOutsideAccessTool {
-			access.remember([]byte(message.Content))
+			access.remember([]byte(message.Content), nil)
 		}
 	}
 	return access
 }
 
 // remember restores a grant from a saved request_outside_access result.
-func (a *outsideAccess) remember(content []byte) {
+func (a *outsideAccess) remember(content []byte, call *agentToolCall) bool {
 	if a == nil {
-		return
+		return false
 	}
 	var result struct {
 		Success bool         `json:"success"`
 		Result  outsideGrant `json:"result"`
 	}
-	if json.Unmarshal(content, &result) != nil || !result.Success || result.Result.Path == "" {
-		return
+	if json.Unmarshal(content, &result) != nil {
+		return false
+	}
+	if !result.Success {
+		return true
+	}
+	grant := result.Result
+	if !a.validGrant(grant) || call != nil && grant.RequestID != grant.requestID(*call) {
+		return false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, grant := range a.grants {
-		if grant == result.Result {
-			return
+	for _, existing := range a.grants {
+		if existing == grant {
+			return true
 		}
 	}
-	a.grants = append(a.grants, result.Result)
+	a.grants = append(a.grants, grant)
+	return true
+}
+
+func (a *outsideAccess) validGrant(grant outsideGrant) bool {
+	if a.policy != OutsideAccessReview && a.policy != OutsideAccessAsk || grant.Policy != a.policy || grant.RequestID == "" ||
+		grant.Access != "read" && grant.Access != "write" || !filepath.IsAbs(grant.Path) ||
+		workspacepath.CanonicalPath(grant.Path) != grant.Path || workspacepath.ContainsPath(a.workspace, grant.Path) {
+		return false
+	}
+	info, err := checkOutsidePath(grant.Path, grant.Access)
+	return err == nil && grant.Directory == (info != nil && info.IsDir())
+}
+
+func checkOutsidePath(target, access string) (os.FileInfo, error) {
+	if workspacepath.HasProtectedSegment(target) || workspacepath.Denied(target) {
+		return nil, errors.New("the path is protected and is never allowed")
+	}
+	if access == "write" && workspacepath.WriteDenied(target) {
+		return nil, errors.New("it holds user executables, which agents may never overwrite")
+	}
+	info, err := os.Stat(target)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if (info == nil || info.IsDir()) && workspacepath.CheckJobDirectory(target) != nil {
+		return nil, errors.New("the path is too broad; ask for a specific project folder or file")
+	}
+	return info, nil
 }
 
 // outsideAccessTask is what the reviewer sees as the task: every user
@@ -172,7 +227,7 @@ func (a *outsideAccess) remember(content []byte) {
 func outsideAccessTask(transcript []agentMessage, followUp string) string {
 	var parts []string
 	for _, message := range transcript {
-		if message.Role == "user" && strings.TrimSpace(message.Content) != "" {
+		if message.Role == "user" && message.Name == "" && strings.TrimSpace(message.Content) != "" {
 			parts = append(parts, strings.TrimSpace(message.Content))
 		}
 	}
@@ -202,6 +257,9 @@ func openAgentPath(access *outsideAccess, workspaceRoot, requested string, write
 	}
 	if filepath.IsAbs(requested) {
 		target := workspacepath.CanonicalPath(requested)
+		if workspacepath.HasProtectedSegment(requested) || workspacepath.HasProtectedSegment(target) {
+			return nil, "", fmt.Errorf("access to %s is not allowed", requested)
+		}
 		if workspacepath.ContainsPath(workspace, target) {
 			relative, err := filepath.Rel(workspace, target)
 			if err != nil {
@@ -233,7 +291,7 @@ func (a *outsideAccess) open(target string, write bool) (*os.Root, string, error
 	if a == nil {
 		return nil, "", errors.New("path must be relative to the workspace")
 	}
-	if workspacepath.Denied(target) {
+	if workspacepath.HasProtectedSegment(target) || workspacepath.Denied(target) {
 		return nil, "", fmt.Errorf("access to %s is never allowed", target)
 	}
 	if write && workspacepath.WriteDenied(target) {
@@ -244,8 +302,10 @@ func (a *outsideAccess) open(target string, write bool) (*os.Root, string, error
 	a.mu.Unlock()
 	readOnly := false
 	for _, grant := range grants {
-		if grant.Directory && workspacepath.ContainsPath(grant.Path, target) ||
-			!grant.Directory && workspacepath.CanonicalPath(grant.Path) == target {
+		if grant.Directory && workspacepath.ContainsPath(grant.Path, target) || !grant.Directory && grant.Path == target {
+			if !a.validGrant(grant) {
+				continue
+			}
 			if write && grant.Access != "write" {
 				readOnly = true
 				continue
@@ -253,12 +313,11 @@ func (a *outsideAccess) open(target string, write bool) (*os.Root, string, error
 			if !grant.Directory {
 				return openWithin(filepath.Dir(target), filepath.Base(target))
 			}
-			base := workspacepath.CanonicalPath(grant.Path)
-			relative, err := filepath.Rel(base, target)
+			relative, err := filepath.Rel(grant.Path, target)
 			if err != nil {
 				return nil, "", err
 			}
-			return openWithin(base, relative)
+			return openWithin(grant.Path, relative)
 		}
 	}
 	if readOnly {
@@ -276,11 +335,8 @@ func (a *outsideAccess) writableRoots() []string {
 	defer a.mu.Unlock()
 	var roots []string
 	for _, grant := range a.grants {
-		if grant.Access == "write" {
-			path := workspacepath.CanonicalPath(grant.Path)
-			if !workspacepath.WriteDenied(path) {
-				roots = append(roots, path)
-			}
+		if grant.Access == "write" && a.validGrant(grant) {
+			roots = append(roots, grant.Path)
 		}
 	}
 	return roots
@@ -345,23 +401,15 @@ func (a *outsideAccess) handle(ctx context.Context, call agentToolCall, options 
 	if workspacepath.ContainsPath(a.workspace, target) {
 		return fail("%s is inside the workspace already; use a relative path", target)
 	}
-	if workspacepath.Denied(target) {
-		return a.decided(options, input.Access, target, false, "it holds credentials or Pearl's own files, which are never allowed")
+	if workspacepath.HasProtectedSegment(input.Path) {
+		return a.decided(options, input.Access, target, false, "the path is protected and is never allowed")
 	}
-	if input.Access == "write" && workspacepath.WriteDenied(target) {
-		return a.decided(options, input.Access, target, false, "it holds user executables, which agents may never overwrite")
+	info, err := checkOutsidePath(target, input.Access)
+	if err != nil {
+		return a.decided(options, input.Access, target, false, err.Error())
 	}
-	if err := workspacepath.CheckJobDirectory(target); err != nil {
-		info, statErr := os.Stat(target)
-		if statErr != nil || info.IsDir() {
-			return a.decided(options, input.Access, target, false, "the path is too broad; ask for a specific project folder or file")
-		}
-	}
-
-	info, statErr := os.Stat(target)
-	directory := statErr == nil && info.IsDir()
-	facts := describeOutsidePath(target, info, statErr)
-	request := outsideRequest{Path: target, Access: input.Access, Reason: input.Reason, Facts: facts}
+	grant := outsideGrant{Path: target, Access: input.Access, Directory: info != nil && info.IsDir(), Policy: a.policy}
+	grant.RequestID = grant.requestID(call)
 
 	switch a.policy {
 	case OutsideAccessDeny:
@@ -370,40 +418,48 @@ func (a *outsideAccess) handle(ctx context.Context, call agentToolCall, options 
 		if options.State == nil || options.JobID == "" || call.ID == "" {
 			return a.decided(options, input.Access, target, false, "nobody is available to approve it")
 		}
-		answer, found, err := options.State.LoadUserInputResponse(ctx, options.JobID, call.ID)
+		answer, found, err := options.State.LoadUserInputResponse(ctx, options.JobID, grant.RequestID)
 		if err != nil {
 			return agentToolResult{}, fmt.Errorf("load approval: %w", err)
 		}
 		if !found {
+			scope := "single path"
+			if grant.Directory {
+				scope = "directory and its contents"
+			}
 			return agentToolResult{}, &UserInputRequiredError{
-				ToolCallID: call.ID,
-				Question: fmt.Sprintf("Allow %s access to %s?\nReason: %s\nAnswer yes or no.",
-					input.Access, target, input.Reason),
+				ToolCallID: grant.RequestID,
+				HumanOnly:  true,
+				Question: fmt.Sprintf("Allow %s access to %q (%s)?\nReason: %q\nAnswer yes or no.",
+					input.Access, target, scope, input.Reason),
 			}
 		}
 		allow := approvedByUser(answer)
 		reason := "you answered " + strings.TrimSpace(answer)
-		return a.grant(options, input.Access, target, directory, allow, reason)
+		return a.grant(options, grant, allow, reason)
 	}
 	if a.review == nil {
 		return a.decided(options, input.Access, target, false, "no reviewer is available")
 	}
+	request := outsideRequest{Path: target, Access: input.Access, Reason: input.Reason, Facts: describeOutsidePath(target, info)}
 	decision, err := a.review(ctx, a.task, request)
 	if err != nil {
 		return a.decided(options, input.Access, target, false, "the review failed: "+err.Error())
 	}
-	return a.grant(options, input.Access, target, directory, decision.Allow, decision.Reason)
+	return a.grant(options, grant, decision.Allow, decision.Reason)
 }
 
-func (a *outsideAccess) grant(options RunOptions, access, target string, directory, allow bool, reason string) (agentToolResult, error) {
+func (a *outsideAccess) grant(options RunOptions, grant outsideGrant, allow bool, reason string) (agentToolResult, error) {
 	if !allow {
-		return a.decided(options, access, target, false, reason)
+		return a.decided(options, grant.Access, grant.Path, false, reason)
 	}
-	grant := outsideGrant{Path: target, Access: access, Directory: directory}
+	if !a.validGrant(grant) {
+		return a.decided(options, grant.Access, grant.Path, false, "the requested path changed during approval")
+	}
 	a.mu.Lock()
 	a.grants = append(a.grants, grant)
 	a.mu.Unlock()
-	if _, err := a.decided(options, access, target, true, reason); err != nil {
+	if _, err := a.decided(options, grant.Access, grant.Path, true, reason); err != nil {
 		return agentToolResult{}, err
 	}
 	return agentToolResult{Success: true, Result: grant}, nil
@@ -431,9 +487,9 @@ func (a *outsideAccess) decided(options RunOptions, access, target string, allow
 	return agentToolResult{Error: message}, nil
 }
 
-func describeOutsidePath(target string, info os.FileInfo, statErr error) string {
+func describeOutsidePath(target string, info os.FileInfo) string {
 	switch {
-	case statErr != nil:
+	case info == nil:
 		return "Nothing exists at this path yet."
 	case !info.IsDir():
 		return fmt.Sprintf("A file of %d bytes.", info.Size())

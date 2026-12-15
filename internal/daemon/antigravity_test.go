@@ -18,9 +18,8 @@ import (
 // fakeACPServer answers Pearl's requests in order. It reads one request at a
 // time and replies with the same id, after sending anything scripted for that
 // method. The server also records what it was asked.
-func fakeACPServer(t *testing.T, promptActions []acpPromptAction, sessionNewStderr string, sessionNewSleep int) (AntigravityInstall, string) {
+func fakeACPServer(t *testing.T, directory string, promptActions []acpPromptAction, sessionNewStderr string, sessionNewSleep int) (AntigravityInstall, string) {
 	t.Helper()
-	directory := t.TempDir()
 	record := filepath.Join(directory, "record")
 	serverName, harnessName := "agy_acp_server.par", "localharness_external"
 	if runtime.GOOS == "windows" {
@@ -68,7 +67,7 @@ func acpUpdate(body string) acpPromptAction {
 func TestAntigravityRunnerRunsAJob(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "must-not-reach-the-server")
 	t.Setenv("ANTHROPIC_API_KEY", "must-not-reach-the-server")
-	profile := setUpAntigravity(t, `{"model":"m","antigravity_model":"gemini-chosen","max_depth":5,"allow_unsandboxed_commands":true}`, true)
+	profile := setUpAntigravity(t, `{"model":"m","antigravity_model":"gemini-chosen","max_depth":5,"allow_unsandboxed_commands":true,"allow_command_network":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
 	filePath := filepath.Join(job.WorkspaceRoot, "a.go")
 	steps := []acpPromptAction{
@@ -79,7 +78,7 @@ func TestAntigravityRunnerRunsAJob(t *testing.T) {
 		acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All "}}`),
 		acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}`),
 	}
-	install, record := fakeACPServer(t, steps, "", 0)
+	install, record := fakeACPServer(t, job.WorkspaceRoot, steps, "", 0)
 	seen := map[string]string{}
 	sink := func(event agent.AgentEvent) error {
 		seen[event.Type] += event.Data + "\n"
@@ -102,10 +101,17 @@ func TestAntigravityRunnerRunsAJob(t *testing.T) {
 		t.Fatalf("the model wasn't selected:\n%s", requests)
 	}
 	environment := readCodexRecord(t, record, ".env")
-	if strings.Contains(environment, "must-not-reach-the-server") {
+	if strings.Contains(environment, "must-not-reach-the-server") || strings.Contains(environment, profile) {
 		t.Fatal("unrelated credentials reached the server")
 	}
-	wantEnv := []string{"GEMINI_HOME=" + profile, "AGY_ACP_FORCE_FILE_STORAGE=1", "ANTIGRAVITY_HARNESS_PATH=" + install.Harness}
+	for _, entry := range strings.Split(environment, "\n") {
+		if path, ok := strings.CutPrefix(entry, "GEMINI_HOME="); ok {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("job profile was not removed")
+			}
+		}
+	}
+	wantEnv := []string{"GEMINI_HOME=", "pearl-antigravity-", "AGY_ACP_FORCE_FILE_STORAGE=1", "ANTIGRAVITY_HARNESS_PATH=" + install.Harness}
 	if runtime.GOOS != "windows" {
 		wantEnv = append(wantEnv, "BROWSER=true")
 	}
@@ -129,10 +135,23 @@ func TestAntigravityRunnerRunsAJob(t *testing.T) {
 	}
 }
 
-func TestAntigravityRunnerNeedsASignIn(t *testing.T) {
-	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, false)
+func TestAntigravityRequiresNetworkOptIn(t *testing.T) {
+	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
-	install, record := fakeACPServer(t, nil, "", 0)
+	install, record := fakeACPServer(t, job.WorkspaceRoot, nil, "", 0)
+	_, err := (AntigravityRunner{Install: &install}).Run(t.Context(), job, nil, state)
+	if err == nil || !strings.Contains(err.Error(), "allow_command_network") {
+		t.Fatalf("missing network refusal: %v", err)
+	}
+	if _, err := os.Stat(record + ".args"); !os.IsNotExist(err) {
+		t.Fatal("server was launched")
+	}
+}
+
+func TestAntigravityRunnerNeedsASignIn(t *testing.T) {
+	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true,"allow_command_network":true}`, false)
+	state, job := openClaudeJob(t, store.HarnessAntigravity)
+	install, record := fakeACPServer(t, job.WorkspaceRoot, nil, "", 0)
 	_, err := (AntigravityRunner{Install: &install}).Run(context.Background(), job, nil, state)
 	if !errors.Is(err, ErrAntigravitySignIn) {
 		t.Fatalf("err = %v", err)
@@ -143,10 +162,10 @@ func TestAntigravityRunnerNeedsASignIn(t *testing.T) {
 }
 
 func TestAntigravityJobEndsWhenTheSignInStopsWorking(t *testing.T) {
-	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
+	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true,"allow_command_network":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
 	// session/new blocks on a browser login, as the real server does.
-	install, _ := fakeACPServer(t, nil, antigravityAuthLinkPrefix+"https://accounts.google.com/x", 600)
+	install, _ := fakeACPServer(t, job.WorkspaceRoot, nil, antigravityAuthLinkPrefix+"https://accounts.google.com/x", 600)
 	_, err := (AntigravityRunner{Install: &install}).Run(context.Background(), job, nil, state)
 	if !errors.Is(err, ErrAntigravitySignIn) {
 		t.Fatalf("err = %v", err)
@@ -154,13 +173,13 @@ func TestAntigravityJobEndsWhenTheSignInStopsWorking(t *testing.T) {
 }
 
 func TestAntigravityQuestionPausesTheJob(t *testing.T) {
-	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
+	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true,"allow_command_network":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
 	steps := []acpPromptAction{{
 		Print:     `{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"session-a","toolCall":{"toolCallId":"interaction_1","title":"Which database?"},"options":[{"optionId":"a","name":"Postgres","kind":"allow_once"},{"optionId":"b","name":"SQLite","kind":"allow_once"}]}}`,
 		ReadReply: 2,
 	}}
-	install, _ := fakeACPServer(t, steps, "", 0)
+	install, _ := fakeACPServer(t, job.WorkspaceRoot, steps, "", 0)
 	_, err := (AntigravityRunner{Install: &install}).Run(context.Background(), job, nil, state)
 	var inputRequired *agent.UserInputRequiredError
 	if !errors.As(err, &inputRequired) {
@@ -181,13 +200,13 @@ func TestAntigravityQuestionPausesTheJob(t *testing.T) {
 }
 
 func TestAntigravityResumesItsSession(t *testing.T) {
-	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
+	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true,"allow_command_network":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
 	ctx := context.Background()
 	if _, err := state.AppendEvent(ctx, job.ID, antigravitySessionEvent, "session-saved"); err != nil {
 		t.Fatal(err)
 	}
-	install, record := fakeACPServer(t, []acpPromptAction{
+	install, record := fakeACPServer(t, job.WorkspaceRoot, []acpPromptAction{
 		acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"resumed"}}`),
 	}, "", 0)
 	answer, err := (AntigravityRunner{Install: &install}).Run(ctx, job, nil, state)
@@ -211,6 +230,18 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	skillsDir, err := agent.EnsureSkillsDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	skillFile := filepath.Join(skillsDir, "ship.md")
+	if err := os.WriteFile(skillFile, []byte("# Ship\nsteps"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillNonMD := filepath.Join(skillsDir, "notes.txt")
+	if err := os.WriteFile(skillNonMD, []byte("not-a-skill"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	location := func(kind, path string) acpToolCall {
 		tool := acpToolCall{Kind: kind}
 		tool.Locations = append(tool.Locations, struct {
@@ -225,8 +256,21 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 	}{
 		{"edit inside", location("edit", filepath.Join(workspace, "a.go")), true},
 		{"edit outside", location("edit", filepath.Join(other, "a.go")), false},
+		{"edit .claude denied", location("edit", filepath.Join(workspace, ".claude", "settings.json")), false},
+		{"edit .mcp.json denied", location("edit", filepath.Join(workspace, ".mcp.json")), false},
 		{"delete outside", location("delete", filepath.Join(other, "a.go")), false},
-		{"read outside", location("read", filepath.Join(other, "a.go")), true},
+		{"delete workspace root denied", location("delete", workspace), false},
+		{"read inside", location("read", filepath.Join(workspace, "a.go")), true},
+		{"read outside denied", location("read", filepath.Join(other, "a.go")), false},
+		{"search inside", location("search", workspace), true},
+		{"search outside denied", location("search", other), false},
+		{"search outside dir key denied", acpToolCall{Kind: "search", RawInput: map[string]any{"search_dir": other}}, false},
+		{"read Pearl skill allowed", location("read", skillFile), true},
+		{"search Pearl skills denied", location("search", skillsDir), false},
+		{"read non-markdown in skills denied", location("read", skillNonMD), false},
+		{"edit Pearl skill denied", location("edit", skillFile), false},
+		{"read workspace .claude denied", location("read", filepath.Join(workspace, ".claude", "settings.json")), false},
+		{"read workspace .mcp.json denied", location("read", filepath.Join(workspace, ".mcp.json")), false},
 		{"read Pearl's config", location("read", filepath.Join(config, ".env")), false},
 		{"path in tool input", acpToolCall{Kind: "edit", RawInput: map[string]any{"TargetFile": filepath.Join(other, "a")}}, false},
 		{"command without a path", acpToolCall{Kind: "execute", RawInput: map[string]any{"CommandLine": "go test"}}, false},
@@ -270,6 +314,16 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 	if failure != nil || result.(map[string]string)["content"] != "two\nthree" {
 		t.Fatalf("large line limit = %v, %v", result, failure)
 	}
+	result, failure = request("fs/read_text_file", map[string]any{"path": skillFile})
+	if failure != nil || result.(map[string]string)["content"] != "# Ship\nsteps" {
+		t.Fatalf("skill read = %v, %v", result, failure)
+	}
+	if _, failure := request("fs/read_text_file", map[string]any{"path": skillNonMD}); failure == nil {
+		t.Fatal("read non-markdown file from skills folder")
+	}
+	if _, failure := request("fs/write_text_file", map[string]any{"path": skillFile, "content": "tampered"}); failure == nil {
+		t.Fatal("wrote into Pearl skills folder")
+	}
 	private := filepath.Join(config, "settings.json")
 	if err := os.WriteFile(private, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
@@ -290,12 +344,18 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 	if _, failure := request("fs/read_text_file", map[string]any{"path": filepath.Join(config, ".env")}); failure == nil {
 		t.Fatal("read Pearl's API key file")
 	}
-	// Protected paths (.git, .env*) are blocked even inside the workspace.
-	if _, failure := request("fs/write_text_file", map[string]any{"path": filepath.Join(workspace, ".git", "hooks", "post-checkout"), "content": "#!/bin/sh\n"}); failure == nil {
-		t.Fatal("wrote into .git/hooks")
-	}
-	if _, failure := request("fs/write_text_file", map[string]any{"path": filepath.Join(workspace, ".env"), "content": "SECRET=1"}); failure == nil {
-		t.Fatal("wrote workspace .env")
+	for _, protected := range []string{
+		filepath.Join(workspace, ".git", "hooks", "post-checkout"),
+		filepath.Join(workspace, ".claude", "settings.json"),
+		filepath.Join(workspace, ".mcp.json"),
+		filepath.Join(workspace, ".env"),
+	} {
+		if _, failure := request("fs/write_text_file", map[string]any{"path": protected, "content": "x"}); failure == nil {
+			t.Fatalf("fs/write_text_file wrote protected path %s", protected)
+		}
+		if _, err := writeAgentTextFile(workspace, protected, "x"); err == nil {
+			t.Fatalf("writeAgentTextFile wrote protected path %s", protected)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(workspace, ".env.local"), []byte("SECRET=1"), 0o600); err != nil {
 		t.Fatal(err)
@@ -303,13 +363,21 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 	if _, failure := request("fs/read_text_file", map[string]any{"path": filepath.Join(workspace, ".env.local")}); failure == nil {
 		t.Fatal("read workspace .env.local")
 	}
-	// Symlinks inside the workspace cannot escape for reads or writes.
+	if err := os.WriteFile(filepath.Join(workspace, ".mcp.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, failure := request("fs/read_text_file", map[string]any{"path": filepath.Join(workspace, ".mcp.json")}); failure == nil {
+		t.Fatal("read workspace .mcp.json")
+	}
 	outsideSecret := filepath.Join(other, "secret.txt")
 	if err := os.WriteFile(outsideSecret, []byte("outside-secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if text, err := readAgentTextFile(workspace, outsideSecret, nil, nil); err != nil || text != "outside-secret" {
-		t.Fatalf("ordinary outside read = %q, %v", text, err)
+	if _, err := readAgentTextFile(workspace, outsideSecret, nil, nil); err == nil {
+		t.Fatal("readAgentTextFile allowed an ordinary outside read")
+	}
+	if _, failure := request("fs/read_text_file", map[string]any{"path": outsideSecret}); failure == nil {
+		t.Fatal("fs/read_text_file allowed an ordinary outside read")
 	}
 	if runtime.GOOS != "windows" {
 		alias := filepath.Join(other, "alias")
@@ -318,6 +386,20 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 		}
 		if _, failure := request("fs/read_text_file", map[string]any{"path": filepath.Join(alias, "settings.json")}); failure == nil {
 			t.Fatal("read denied file through outside directory alias")
+		}
+		skillsAlias := filepath.Join(other, "skills-alias")
+		if err := os.Symlink(skillsDir, skillsAlias); err != nil {
+			t.Fatal(err)
+		}
+		if _, failure := request("fs/read_text_file", map[string]any{"path": filepath.Join(skillsAlias, "ship.md")}); failure == nil {
+			t.Fatal("read skill through outside directory alias")
+		}
+		skillLink := filepath.Join(skillsDir, "escape.md")
+		if err := os.Symlink(outsideSecret, skillLink); err != nil {
+			t.Fatal(err)
+		}
+		if _, failure := request("fs/read_text_file", map[string]any{"path": skillLink}); failure == nil {
+			t.Fatal("read outside file through skill symlink")
 		}
 		symPath := filepath.Join(workspace, "sym.txt")
 		if err := os.Symlink(outsideSecret, symPath); err != nil {
@@ -328,6 +410,16 @@ func TestAntigravityPermissionsAndFiles(t *testing.T) {
 		}
 		if _, failure := request("fs/read_text_file", map[string]any{"path": symPath}); failure == nil {
 			t.Fatal("read through workspace symlink")
+		}
+		if err := antigravityPermissionDenied(location("read", symPath), workspace, false); err == nil {
+			t.Fatal("permission handler allowed read through workspace symlink")
+		}
+		insideSym := filepath.Join(workspace, "inside-sym.txt")
+		if err := os.Symlink(path, insideSym); err != nil {
+			t.Fatal(err)
+		}
+		if _, failure := request("fs/read_text_file", map[string]any{"path": insideSym}); failure == nil {
+			t.Fatal("read through intra-workspace symlink")
 		}
 		// Hard link inside workspace cannot read or clobber outside file.
 		hardPath := filepath.Join(workspace, "hard.txt")
@@ -504,7 +596,7 @@ func TestAntigravityLoginPrintsTheLinkAndSavesTheSignIn(t *testing.T) {
 // These updates are shaped like the real server's, which a simpler fake hid:
 // "content" is a list in tool calls, and a failed tool's output is a plain string.
 func TestAntigravityHandlesTheRealServersToolUpdates(t *testing.T) {
-	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
+	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true,"allow_command_network":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
 	file := filepath.Join(job.WorkspaceRoot, "n.txt")
 	fileJSON := mustJSONString(t, file)
@@ -519,7 +611,7 @@ func TestAntigravityHandlesTheRealServersToolUpdates(t *testing.T) {
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"never-announced","status":"completed"}`),
 		acpUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}`),
 	}
-	install, _ := fakeACPServer(t, steps, "", 0)
+	install, _ := fakeACPServer(t, job.WorkspaceRoot, steps, "", 0)
 	var tools []string
 	sink := func(event agent.AgentEvent) error {
 		if event.Type == "tool" {
@@ -582,7 +674,7 @@ func TestAntigravityReleasesFinishedToolsAndIgnoresLateUpdates(t *testing.T) {
 }
 
 func TestAntigravityRecordsWhatReallyHappened(t *testing.T) {
-	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
+	setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true,"allow_command_network":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
 	file := filepath.Join(job.WorkspaceRoot, "f.txt")
 	fileJSON := mustJSONString(t, file)
@@ -596,7 +688,7 @@ func TestAntigravityRecordsWhatReallyHappened(t *testing.T) {
 		},
 		acpUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"failed","rawOutput":"Denied by user"}`),
 	}
-	install, _ := fakeACPServer(t, steps, "", 0)
+	install, _ := fakeACPServer(t, job.WorkspaceRoot, steps, "", 0)
 	seen := map[string]string{}
 	sink := func(event agent.AgentEvent) error {
 		seen[event.Type] += event.Data + "\n"

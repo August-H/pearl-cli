@@ -29,6 +29,10 @@ func initTestRepo(t *testing.T) string {
 	return repo
 }
 
+func passVerify(_ context.Context, _ string, _ bool) (string, string, error) {
+	return "test-check", "ok", nil
+}
+
 func mustGit(t *testing.T, ctx context.Context, dir string, args ...string) string {
 	t.Helper()
 	out, err := gitOutput(ctx, dir, args...)
@@ -105,9 +109,17 @@ func TestPrepareRebaseFastForwardAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resA, err := mgr.Integrate(ctx, wtA, IntegrateOptions{})
-	if err != nil || resA.Status != MergeStatusMerged || resA.Rebased {
-		t.Fatalf("resA = %+v, err=%v", resA, err)
+	var sawARebased bool
+	var verifiedA bool
+	resA, err := mgr.Integrate(ctx, wtA, IntegrateOptions{
+		Verify: func(_ context.Context, _ string, rebased bool) (string, string, error) {
+			verifiedA = true
+			sawARebased = rebased
+			return "check", "ok", nil
+		},
+	})
+	if err != nil || resA.Status != MergeStatusMerged || resA.Rebased || !verifiedA || sawARebased || resA.CheckStatus != CheckStatusPassed || resA.VerifiedCommit != resA.MergedCommit {
+		t.Fatalf("resA = %+v, verifiedA=%v, sawARebased=%v, err=%v", resA, verifiedA, sawARebased, err)
 	}
 	if err := mgr.Cleanup(ctx, repo, wtA.Root, wtA.Branch); err != nil {
 		t.Fatal(err)
@@ -125,7 +137,7 @@ func TestPrepareRebaseFastForwardAndCleanup(t *testing.T) {
 			return "check", "ok", nil
 		},
 	})
-	if err != nil || resB.Status != MergeStatusMerged || !resB.Rebased || !sawRebased {
+	if err != nil || resB.Status != MergeStatusMerged || !resB.Rebased || !sawRebased || resB.CheckStatus != CheckStatusPassed || resB.VerifiedCommit != resB.MergedCommit {
 		t.Fatalf("resB = %+v, sawRebased=%v, err=%v", resB, sawRebased, err)
 	}
 	if err := mgr.Cleanup(ctx, repo, wtB.Root, wtB.Branch); err != nil {
@@ -250,13 +262,13 @@ func TestConflictPreparationResolutionAndRequeue(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resA, err := mgr.Integrate(ctx, wtA, IntegrateOptions{})
-	if err != nil || resA.Status != MergeStatusMerged {
+	resA, err := mgr.Integrate(ctx, wtA, IntegrateOptions{Verify: passVerify})
+	if err != nil || resA.Status != MergeStatusMerged || resA.CheckStatus != CheckStatusPassed {
 		t.Fatalf("resA = %+v, err=%v", resA, err)
 	}
 	_ = mgr.Cleanup(ctx, repo, wtA.Root, wtA.Branch)
 
-	resB, err := mgr.Integrate(ctx, wtB, IntegrateOptions{})
+	resB, err := mgr.Integrate(ctx, wtB, IntegrateOptions{Verify: passVerify})
 	if err != nil || resB.Status != MergeStatusConflict {
 		t.Fatalf("resB = %+v, err=%v; want MergeStatusConflict", resB, err)
 	}
@@ -281,8 +293,8 @@ func TestConflictPreparationResolutionAndRequeue(t *testing.T) {
 	if _, err := mgr.CommitChanges(ctx, wtB, "resolved conflict", true); err != nil {
 		t.Fatalf("commit after resolution: %v", err)
 	}
-	resB2, err := mgr.Integrate(ctx, wtB, IntegrateOptions{})
-	if err != nil || resB2.Status != MergeStatusMerged {
+	resB2, err := mgr.Integrate(ctx, wtB, IntegrateOptions{Verify: passVerify})
+	if err != nil || resB2.Status != MergeStatusMerged || resB2.CheckStatus != CheckStatusPassed {
 		t.Fatalf("re-queued integration = %+v, err=%v", resB2, err)
 	}
 	_ = mgr.Cleanup(ctx, repo, wtB.Root, wtB.Branch)
@@ -317,11 +329,11 @@ func TestDirtyMainCheckoutIsProtected(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := mgr.Integrate(ctx, wt, IntegrateOptions{})
+	res, err := mgr.Integrate(ctx, wt, IntegrateOptions{Verify: passVerify})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Status != MergeStatusFailed || !res.DirtyMain {
+	if res.Status != MergeStatusFailed || !res.DirtyMain || res.CheckStatus != CheckStatusPassed {
 		t.Fatalf("res = %+v, want DirtyMain failure", res)
 	}
 	// User's local edit must remain untouched.
@@ -349,7 +361,7 @@ func TestPostRebaseCheckFailureAndNoChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	resNoOp, err := mgr.Integrate(ctx, wtReadOnly, IntegrateOptions{})
-	if err != nil || resNoOp.Status != MergeStatusNoChanges {
+	if err != nil || resNoOp.Status != MergeStatusNoChanges || resNoOp.CheckStatus != CheckStatusSkipped {
 		t.Fatalf("resNoOp = %+v, err=%v", resNoOp, err)
 	}
 	_ = mgr.Cleanup(ctx, repo, wtReadOnly.Root, wtReadOnly.Branch)
@@ -370,7 +382,7 @@ func TestPostRebaseCheckFailureAndNoChanges(t *testing.T) {
 			return "go test ./...", "FAIL: TestBroken", errors.New("exit status 1")
 		},
 	})
-	if err != nil || resFail.Status != MergeStatusCheckFailed || resFail.CheckCommand != "go test ./..." {
+	if err != nil || resFail.Status != MergeStatusCheckFailed || resFail.CheckStatus != CheckStatusFailed || resFail.CheckCommand != "go test ./..." {
 		t.Fatalf("resFail = %+v, err=%v", resFail, err)
 	}
 	if _, err := os.Stat(filepath.Join(repo, "broken.txt")); !os.IsNotExist(err) {
@@ -405,7 +417,7 @@ func TestWorktreeDoesNotExecuteRepoHooks(t *testing.T) {
 	if _, err := mgr.CommitChanges(ctx, wt, "safe change", false); err != nil {
 		t.Fatal(err)
 	}
-	res, err := mgr.Integrate(ctx, wt, IntegrateOptions{})
+	res, err := mgr.Integrate(ctx, wt, IntegrateOptions{Verify: passVerify})
 	if err != nil || res.Status != MergeStatusMerged {
 		t.Fatalf("Integrate = %+v, err=%v", res, err)
 	}

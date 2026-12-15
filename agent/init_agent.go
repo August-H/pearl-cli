@@ -62,6 +62,7 @@ const requestUserInputTool = "request_user_input"
 type UserInputRequiredError struct {
 	ToolCallID string
 	Question   string
+	HumanOnly  bool
 }
 
 func (e *UserInputRequiredError) Error() string {
@@ -235,13 +236,14 @@ func Run(ctx context.Context, prompt string, options RunOptions) (string, error)
 		}
 		if len(transcript) > 0 {
 			loadedTranscript = true
+			transcriptMessages = nil
 			if err := json.Unmarshal(transcript, &transcriptMessages); err != nil {
 				return "", fmt.Errorf("decode agent transcript: %w", err)
 			}
 			if len(transcriptMessages) == 0 {
 				transcriptMessages = []agentMessage{{Role: "user", Content: prompt}}
 			}
-			messages = append([]agentMessage(nil), transcriptMessages...)
+			messages = nil
 			if contextState, ok := options.State.(ContextCheckpointStore); ok {
 				agentContext, err := contextState.LoadAgentContext(ctx, options.JobID)
 				if err != nil {
@@ -251,10 +253,10 @@ func Run(ctx context.Context, prompt string, options RunOptions) (string, error)
 					if err := json.Unmarshal(agentContext, &messages); err != nil {
 						return "", fmt.Errorf("decode agent context: %w", err)
 					}
-					if len(messages) == 0 {
-						messages = append([]agentMessage(nil), transcriptMessages...)
-					}
 				}
+			}
+			if len(messages) == 0 {
+				messages = append([]agentMessage(nil), transcriptMessages...)
 			}
 		} else if err := saveAgentState(ctx, options, transcriptMessages, messages); err != nil {
 			return "", err
@@ -380,7 +382,7 @@ func Run(ctx context.Context, prompt string, options RunOptions) (string, error)
 			return "", err
 		}
 		if assistantMessage.ResponsesRebuilt {
-			clearResponsesHistory(messages)
+			rebuildResponsesHistory(messages)
 			clearResponsesHistory(transcriptMessages)
 		}
 		if options.Events != nil && assistantMessage.Model != "" && assistantMessage.Model != routedModel {
@@ -761,8 +763,8 @@ func executeAgentTool(
 			return agentMessage{}, fmt.Errorf("load tool result: %w", err)
 		}
 		if found {
-			if call.Function.Name == requestOutsideAccessTool {
-				options.access.remember(cached)
+			if call.Function.Name == requestOutsideAccessTool && !options.OnlyTools && !options.access.remember(cached, &call) {
+				cached = []byte(`{"success":false,"error":"Saved outside access is no longer valid; request access again."}`)
 			}
 			if options.Events != nil {
 				if err := options.Events(AgentEvent{Type: "tool_cached", Data: call.Function.Name}); err != nil {
@@ -837,7 +839,7 @@ func executeAgentTool(
 				if command.ExitCode == 0 && !command.TimedOut && !command.Cancelled {
 					status = "passed"
 				}
-				if err := options.Events(AgentEvent{Type: "verification", Data: verification.Event(status, strings.Join(append([]string{input.Command}, input.Args...), " "))}); err != nil {
+				if err := options.Events(AgentEvent{Type: "verification", Data: verification.Event(status, verification.FormatCommand(input.Command, input.Args))}); err != nil {
 					return agentMessage{}, err
 				}
 			}
@@ -878,6 +880,9 @@ func resolveUserInputTool(
 	}
 	if call.ID == "" {
 		return agentToolResult{}, errors.New("request_user_input tool call is missing an ID")
+	}
+	if id := strings.TrimSpace(call.ID); strings.HasPrefix(id, outsideApprovalPrefix) || strings.HasPrefix(id, "followup-") {
+		return agentToolResult{}, errors.New("request_user_input tool call has a reserved ID")
 	}
 	if options.State == nil || options.JobID == "" {
 		return agentToolResult{Error: "interactive user input is unavailable for this run"}, nil

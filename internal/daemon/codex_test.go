@@ -155,7 +155,8 @@ func TestCodexRunnerRunsAndRecordsTheRun(t *testing.T) {
 		"exec --json", `model_provider="chatgpt"`,
 		`model_providers.chatgpt.base_url="http://127.0.0.1:`,
 		`model_providers.chatgpt.env_key="` + codexAPIKeyEnvironment + `"`,
-		`approval_policy="on-request"`, `approvals_reviewer="auto_review"`, "auto_review.extra_policy=",
+		`approval_policy="never"`, `permissions.pearl.network.enabled=false`, `":minimal"="read"`,
+		`"**/.env*"="deny"`, `".git"="deny"`, `web_search="disabled"`, `shell_environment_policy.exclude=["PEARL_CODEX_API_KEY"]`,
 		"-m gpt-test",
 	} {
 		if !strings.Contains(joined, expected) {
@@ -455,16 +456,22 @@ func TestFindCodexFollowsLinksSoItCanRestartItself(t *testing.T) {
 }
 
 func TestCodexSandboxKeepsCodexsSignInBlocked(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Codex can't apply per-path rules on Windows")
-	}
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("PEARL_CONFIG_DIR", filepath.Join(home, "pearl"))
-	arguments := strings.Join(codexPermissionArguments(), " ")
+	skills, err := agent.EnsureSkillsDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	skill := agent.Skill{Path: filepath.Join(skills, "ship.md")}
+	arguments := strings.Join(codexPermissionArguments(skill), " ")
+	if !strings.Contains(arguments, codexTOMLString(skill.Path)+`="read"`) || strings.Contains(arguments, codexTOMLString(skills)+`="read"`) {
+		t.Errorf("expected only the selected skill file to be readable: %s", arguments)
+	}
 	folder := codexTOMLString(filepath.Join(home, ".codex"))
 	if !strings.Contains(arguments, folder+`="deny"`) || strings.Contains(arguments, folder+`="read"`) {
 		t.Errorf("~/.codex must stay blocked: %s", arguments)
@@ -473,6 +480,7 @@ func TestCodexSandboxKeepsCodexsSignInBlocked(t *testing.T) {
 
 func TestCodexEnvironmentFiltersSecrets(t *testing.T) {
 	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	writeCodexTestConfig(t, `{"allowed_command_env":["GH_TOKEN"]}`)
 	t.Setenv("OPENAI_API_KEY", "secret-openai")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret-aws")
 	t.Setenv("GH_TOKEN", "secret-gh")

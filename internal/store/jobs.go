@@ -1153,7 +1153,9 @@ func (s *Store) AppendEvent(ctx context.Context, jobID, eventType, data string) 
 			if err := json.Unmarshal([]byte(data), &check); err != nil {
 				return 0, err
 			}
-			if check.Status != "not_run" && check.Status != "running" && check.Status != "passed" && check.Status != "failed" {
+			switch check.Status {
+			case "not_run", "running", "passed", "failed", "unavailable", "skipped":
+			default:
 				return 0, errors.New("invalid verification status")
 			}
 			_, err = transaction.ExecContext(ctx, "UPDATE jobs SET verification = ?, verification_command = ? WHERE id = ?", check.Status, check.Command, jobID)

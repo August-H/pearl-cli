@@ -1,5 +1,12 @@
 # pearl-cli Security Audit — December 2026
 
+## Follow-up: command isolation, permissions and distribution
+
+- Built-in commands and merge checks now use private scratch storage, default-off networking including loopback, and narrower filesystem policies. Linux masks existing protected workspace entries and sockets at launch; this is not a continuous name filter or a guarantee against concurrent changes.
+- Codex receives a restricted permission profile. Claude jobs have an explicit tool list without Bash or delegation. Claude and Antigravity file callbacks reject ordinary outside paths. Antigravity requires network opt-in and uses a disposable profile containing its sign-in. The server and its subprocesses must be trusted with that copy.
+- Built-in human approvals are bound to the pending request. Tool records remain distinct from user input across history rebuilding. The merge queue requires an explicit sandboxed check before every fast-forward and stops on incomplete conflict-marker inspections.
+- The release workflow builds with read-only permissions, then attests the checksum manifests and publishes from a separate job. Repository maintainers must enable GitHub artifact attestations and protect release tags and workflow changes. Installers and self-update require a matching GitHub-hosted workflow, tag and checksum. Existing unsigned assets do not qualify.
+
 ## Follow-up: provider and daemon hardening
 
 The findings and counts below are the original audit snapshot, not a count of open issues. This follow-up covers these controls:
@@ -8,7 +15,7 @@ The findings and counts below are the original audit snapshot, not a count of op
 - **File access (L1-08, L1-09, L2-02, L2-05, L2-06):** Pearl creates private skill directories and reads skills through bounded, link-rejecting file operations. Antigravity file reads use the checked canonical path. Recursive search requests cannot cover protected credential directories. Claude file requests must identify the expected target unambiguously.
 - **Permissions (L2-07):** Pearl declines explicit Antigravity execution and unknown-tool approval requests. Network requests require `allow_command_network`. File approvals check nested targets. These checks apply when the provider asks for permission; they do not isolate the provider's own network connection or replace an OS sandbox.
 - **Input limits (L2-14):** Provider stdout messages are limited to 16 MiB per line. The daemon limits request bodies to 2 MiB, requires a single JSON value for JSON endpoints, and sets read and idle timeouts.
-- **Linux isolation (L1-02, partial):** Bubblewrap starts a new session, isolates IPC, and drops capabilities. This does not isolate all host Unix sockets. The macOS sandbox policy and release signing are outside this follow-up.
+- **Linux isolation (L1-02, partial):** Bubblewrap starts a new session, isolates IPC, and drops capabilities. This does not isolate all host Unix sockets.
 
 ## Original findings
 
@@ -99,7 +106,7 @@ L1-10 (outside-access policy fails open on read errors), L1-11 (`OnlyTools` runs
 
 - All SQL is parameterized.
 - OAuth uses PKCE S256 and 256-bit state and nonce, with RS256 JWKS verification.
-- Outbound clients do not follow redirects.
+- The ChatGPT transport refuses redirects. Update and Antigravity downloads permit bounded HTTPS redirects.
 - `os.Root`-based file tools reject hard links and write atomically.
 - No shell is invoked for `run_command`.
 - Repo-local `settings.json` is never trusted.

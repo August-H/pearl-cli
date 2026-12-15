@@ -15,7 +15,8 @@ var bubblewrapWorks = sync.OnceValue(func() string {
 	// User namespaces can be turned off, so check that bwrap really runs.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if exec.CommandContext(ctx, path, "--ro-bind", "/", "/", "--unshare-net", "true").Run() != nil {
+	args, err := bubblewrapArguments(commandSandbox{}, "/bin/true", nil, "/")
+	if err != nil || exec.CommandContext(ctx, path, args...).Run() != nil {
 		return ""
 	}
 	return path
@@ -26,5 +27,6 @@ func sandboxCommand(s commandSandbox, executable string, args []string, director
 	if bwrap == "" {
 		return "", nil, errNoSandbox
 	}
-	return bwrap, bubblewrapArguments(s, executable, args, directory), nil
+	arguments, err := bubblewrapArguments(s, executable, args, directory)
+	return bwrap, arguments, err
 }

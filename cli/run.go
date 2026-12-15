@@ -463,10 +463,14 @@ func (p *attachStreamPrinter) handle(event store.Event) error {
 			Provider string `json:"provider"`
 			Model    string `json:"model"`
 			Harness  string `json:"harness"`
+			Policy   string `json:"policy"`
 		}
 		if json.Unmarshal([]byte(event.Data), &config) == nil {
 			line := fmt.Sprintf("[run] %s · %s · Harness: %s",
 				billingLabel(config.Provider), modelLabel(config.Model), harnessLabel(config.Harness))
+			if config.Policy != "" {
+				line += "\n[policy] " + dashboardText(config.Policy)
+			}
 			fmt.Fprintf(p.out, "\n%s\n", p.paint(ansiDim, line))
 			p.currentSection = ""
 		}

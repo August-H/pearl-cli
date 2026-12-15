@@ -398,9 +398,9 @@ printf '{}' > "$GEMINI_HOME/antigravity-acp/%s"
 }
 
 func TestAntigravityCLIRunnerArgsAndAuthError(t *testing.T) {
-	profile := setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true}`, true)
+	profile := setUpAntigravity(t, `{"model":"m","max_depth":5,"allow_unsandboxed_commands":true,"allow_command_network":true}`, true)
 	state, job := openClaudeJob(t, store.HarnessAntigravity)
-	directory := t.TempDir()
+	directory := job.WorkspaceRoot
 	record := filepath.Join(directory, "record")
 	cliBin := writeFakeCLIBinary(t, directory, antigravityCLIBinaryName(runtime.GOOS), fakeCLISpec{
 		Mode:         "acp",
@@ -413,13 +413,13 @@ func TestAntigravityCLIRunnerArgsAndAuthError(t *testing.T) {
 		t.Fatalf("err = %v, want ErrAntigravitySignIn", err)
 	}
 	args := readCodexRecord(t, record, ".args")
-	for _, want := range []string{"acp", "--gemini-dir", profile, "--app-data-dir", "antigravity-acp"} {
+	for _, want := range []string{"acp", "--gemini-dir", "pearl-antigravity-", "--app-data-dir", "antigravity-acp"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("CLI runner args missing %q:\n%s", want, args)
 		}
 	}
 	env := readCodexRecord(t, record, ".env")
-	if !strings.Contains(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+	if strings.Contains(env, profile) || !strings.Contains(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
 		t.Fatalf("CLI runner env missing AGY_CLI_DISABLE_AUTO_UPDATE=true")
 	}
 	if strings.Contains(env, "ANTIGRAVITY_HARNESS_PATH=") {

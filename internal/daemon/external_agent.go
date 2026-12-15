@@ -190,8 +190,8 @@ func agentPath(workspace, path string) string {
 }
 
 // workspaceRelativePath returns target's path relative to workspace without
-// following symlinks inside workspace. It returns ok=false when target is
-// outside workspace.
+// following symlinks inside workspace or accepting outside symlink aliases to
+// workspace. It returns ok=false when target is outside workspace.
 func workspaceRelativePath(workspace, target string) (string, string, bool) {
 	canonWS, err := workspacepath.Canonical(workspace)
 	if err != nil {
@@ -206,69 +206,86 @@ func workspaceRelativePath(workspace, target string) (string, string, bool) {
 			return canonWS, filepath.Clean(rel), true
 		}
 	}
-	cur := absTarget
-	var tail []string
-	for {
-		if resolved, err := workspacepath.Canonical(cur); err == nil && resolved == canonWS {
-			if len(tail) == 0 {
-				return canonWS, ".", true
+	var matched string
+	for ancestor := absTarget; ; ancestor = filepath.Dir(ancestor) {
+		if info, err := os.Lstat(ancestor); err == nil && !workspacepath.IsLink(info) {
+			if resolved, err := workspacepath.Canonical(ancestor); err == nil && resolved == canonWS {
+				matched = ancestor
 			}
-			for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
-				tail[i], tail[j] = tail[j], tail[i]
-			}
-			rel := filepath.Join(tail...)
-			if filepath.IsLocal(rel) {
-				return canonWS, filepath.Clean(rel), true
-			}
-			return "", "", false
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
+		if filepath.Dir(ancestor) == ancestor {
 			break
 		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+	}
+	if matched == "" {
+		return "", "", false
+	}
+	relative, err := filepath.Rel(matched, absTarget)
+	return canonWS, relative, err == nil && filepath.IsLocal(relative)
+}
+
+func resolveSkillRead(path, canonical string) (root, relative string, ok bool) {
+	directory, err := agent.SkillsDirectory()
+	if err != nil || !strings.EqualFold(filepath.Ext(path), ".md") || !strings.EqualFold(filepath.Ext(canonical), ".md") {
+		return "", "", false
+	}
+	config := filepath.Dir(directory)
+	info, err := os.Lstat(config)
+	if err != nil || !info.IsDir() || workspacepath.IsLink(info) {
+		return "", "", false
+	}
+	root = filepath.Join(workspacepath.CanonicalPath(config), "skills")
+	for _, base := range []string{directory, root} {
+		relative, err := filepath.Rel(base, path)
+		if err != nil || !filepath.IsLocal(relative) || relative == "." {
+			continue
+		}
+		resolved, err := workspacepath.Resolve(config, filepath.Join("skills", relative))
+		if err == nil && !workspacepath.HasProtectedSegment(resolved) && workspacepath.Contains(root, resolved) && workspacepath.Contains(root, canonical) {
+			return root, relative, true
+		}
 	}
 	return "", "", false
 }
 
-func checkAgentRead(path, canonical string, recursive bool) error {
-	if workspacepath.HasProtectedSegment(path) || workspacepath.HasProtectedSegment(canonical) {
-		return fmt.Errorf("Pearl doesn't let agents read %s because access to .git and .env files is not allowed", path)
+func resolveExternalPath(workspace, path string, write, recursive bool) (root, relative, resolved string, err error) {
+	if strings.TrimSpace(path) == "" {
+		return "", "", "", errors.New("empty path")
 	}
-	if directory, err := agent.SkillsDirectory(); err == nil && !recursive {
-		skills := filepath.Join(workspacepath.CanonicalPath(filepath.Dir(directory)), "skills")
-		if workspacepath.Contains(skills, canonical) && strings.EqualFold(filepath.Ext(canonical), ".md") {
-			return nil
+	path = agentPath(workspace, path)
+	canonical := workspacepath.CanonicalPath(path)
+	if workspacepath.HasProtectedSegment(path) || workspacepath.HasProtectedSegment(canonical) {
+		return "", "", "", fmt.Errorf("Pearl doesn't let agents access protected paths: %s", path)
+	}
+	if !write && !recursive {
+		if skills, rel, ok := resolveSkillRead(path, canonical); ok {
+			return skills, rel, canonical, nil
 		}
 	}
-	if workspacepath.DeniedCanonical(canonical, recursive) {
-		return fmt.Errorf("Pearl doesn't let agents read %s because it may hold credentials", path)
+	if workspacepath.DeniedCanonical(canonical, recursive) || write && workspacepath.WriteDenied(canonical) {
+		return "", "", "", fmt.Errorf("Pearl doesn't let agents access %s because it may hold credentials or executables", path)
 	}
-	return nil
+	root, relative, ok := workspaceRelativePath(workspace, path)
+	if !ok || write && relative == "." || !workspacepath.ContainsPath(root, path) {
+		return "", "", "", errors.New("Pearl only permits access to files inside the workspace: " + workspace)
+	}
+	resolved, err = workspacepath.Resolve(root, relative)
+	if err != nil {
+		return "", "", "", err
+	}
+	if workspacepath.HasProtectedSegment(resolved) || !workspacepath.ContainsPath(root, resolved) ||
+		workspacepath.DeniedCanonical(resolved, recursive) || write && workspacepath.WriteDenied(resolved) {
+		return "", "", "", fmt.Errorf("Pearl doesn't let agents access %s", path)
+	}
+	return root, relative, resolved, nil
 }
 
 func agentMayRead(workspace, path string, recursive bool) error {
-	path = agentPath(workspace, path)
-	return checkAgentRead(path, workspacepath.CanonicalPath(path), recursive)
+	_, _, _, err := resolveExternalPath(workspace, path, false, recursive)
+	return err
 }
 
-// agentMayWrite allows writes only inside the job's workspace, excluding
-// protected paths (.git, .env*), symlinks, credentials, and user binary dirs.
 func agentMayWrite(workspace, path string) error {
-	path = agentPath(workspace, path)
-	if workspacepath.WriteDenied(path) {
-		return fmt.Errorf("Pearl doesn't let agents change %s because it may hold credentials or executables", path)
-	}
-	canonWS, rel, ok := workspaceRelativePath(workspace, path)
-	if !ok {
-		return errors.New("Pearl only lets this job change files inside its workspace: " + workspace)
-	}
-	if _, err := workspacepath.Resolve(canonWS, rel); err != nil {
-		return err
-	}
-	if !workspacepath.ContainsPath(canonWS, path) {
-		return errors.New("Pearl only lets this job change files inside its workspace: " + workspace)
-	}
-	return nil
+	_, _, _, err := resolveExternalPath(workspace, path, true, false)
+	return err
 }

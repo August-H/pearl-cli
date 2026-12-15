@@ -79,9 +79,10 @@ type Manager struct {
 	worktrees *worktree.Manager
 	wake      chan struct{}
 
-	// MergeCheck optionally overrides post-rebase verification inside the
-	// serialized merge queue. When nil, Pearl uses merge_check_command from
-	// user settings or re-runs the job's recorded test command after rebase.
+	// MergeCheck optionally overrides pre-merge verification inside the
+	// serialized merge queue. When nil, Pearl requires and runs the explicit
+	// user-configured merge_check_command from Pearl's user settings before
+	// every fast-forward merge.
 	MergeCheck func(ctx context.Context, job store.Job, execDir string, rebased bool, events agent.EventSink) (command, output string, err error)
 
 	mu      sync.Mutex
@@ -211,7 +212,7 @@ func (m *Manager) runJob(parent context.Context, job store.Job) {
 	if settings, err := agent.LoadAgentSettings(); err == nil {
 		harness := resolveJobHarness(job)
 		provider, model := harnessBilling(harness, settings.WithModel(job.AssignedProvider, job.AssignedModel))
-		data, _ := json.Marshal(map[string]string{"provider": provider, "model": model, "harness": harness})
+		data, _ := json.Marshal(map[string]string{"provider": provider, "model": model, "harness": harness, "policy": harnessPolicy(harness)})
 		if err := events(agent.AgentEvent{Type: "run_config", Data: string(data)}); err != nil {
 			m.finishJob(job.ID, store.JobFailed, "", err.Error())
 			return
@@ -283,7 +284,11 @@ func (m *Manager) runJob(parent context.Context, job store.Job) {
 	var inputRequired *agent.UserInputRequiredError
 	if captureErr == nil && errors.As(err, &inputRequired) {
 		inputContext, inputCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		pauseErr := m.store.PauseForInput(
+		pause := m.store.PauseForInput
+		if inputRequired.HumanOnly {
+			pause = m.store.PauseForHumanInput
+		}
+		pauseErr := pause(
 			inputContext, job.ID, inputRequired.ToolCallID, inputRequired.Question,
 		)
 		inputCancel()
@@ -434,6 +439,9 @@ func (m *Manager) integrateWorktreeJob(
 			return "", false, mergeErr
 		}
 
+		if mergeResult.Status == worktree.MergeStatusFailed && mergeResult.CheckStatus != "" {
+			_ = events(agent.AgentEvent{Type: "verification", Data: verification.Event(mergeResult.CheckStatus, mergeResult.CheckCommand)})
+		}
 		baseLabel := mergeResult.TargetBranch
 		if baseLabel == "" {
 			baseLabel = mergeResult.TargetCommit
@@ -494,7 +502,7 @@ func (m *Manager) integrateWorktreeJob(
 			if attempt < maxMergeResolutionAttempts {
 				_ = events(agent.AgentEvent{
 					Type: "merge",
-					Data: fmt.Sprintf("Post-rebase verification failed (%s); asking agent to fix on %s (attempt %d/%d)",
+					Data: fmt.Sprintf("Pre-merge verification failed (%s); asking agent to fix on %s (attempt %d/%d)",
 						mergeResult.CheckCommand, wt.Branch, attempt+1, maxMergeResolutionAttempts),
 				})
 				saveMergeState(store.MergeResolving, "", mergeResult.Error)
@@ -512,9 +520,9 @@ func (m *Manager) integrateWorktreeJob(
 			saveMergeState(store.MergeFailed, "", mergeResult.Error)
 			_ = events(agent.AgentEvent{
 				Type: "merge",
-				Data: fmt.Sprintf("Post-rebase check failed after %d attempts; branch %s preserved", maxMergeResolutionAttempts, wt.Branch),
+				Data: fmt.Sprintf("Pre-merge check failed after %d attempts; branch %s preserved", maxMergeResolutionAttempts, wt.Branch),
 			})
-			return "", false, fmt.Errorf("post-rebase check %q failed after %d attempts (branch %s preserved): %s",
+			return "", false, fmt.Errorf("pre-merge check %q failed after %d attempts (branch %s preserved): %s",
 				mergeResult.CheckCommand, maxMergeResolutionAttempts, wt.Branch, mergeResult.Error)
 
 		default:
@@ -562,34 +570,67 @@ func (m *Manager) runMergeCheck(
 	events agent.EventSink,
 ) (command, output string, err error) {
 	if m.MergeCheck != nil {
-		return m.MergeCheck(ctx, job, execDir, rebased, events)
+		cmd, out, checkErr := m.MergeCheck(ctx, job, execDir, rebased, events)
+		if checkErr != nil {
+			if ctx.Err() != nil {
+				return cmd, out, ctx.Err()
+			}
+			if errors.Is(checkErr, agent.ErrNoSandbox) && !errors.Is(checkErr, worktree.ErrVerificationUnavailable) {
+				return cmd, out, fmt.Errorf(
+					"%w: merge verification requires an OS command sandbox, which is unavailable on this host (%w)",
+					worktree.ErrVerificationUnavailable, checkErr,
+				)
+			}
+			return cmd, out, checkErr
+		}
+		if strings.TrimSpace(cmd) == "" {
+			return "", out, fmt.Errorf("%w: merge check override returned no verification command", worktree.ErrVerificationUnavailable)
+		}
+		return cmd, out, nil
 	}
+
 	configured, cfgErr := agent.ConfiguredMergeCheckCommand()
-	if cfgErr == nil && len(configured) > 0 {
-		display := strings.Join(configured, " ")
-		output, err = agent.RunMergeCheck(ctx, execDir, configured[0], configured[1:], events)
-		return display, output, err
+	if cfgErr != nil {
+		return "", "", fmt.Errorf(
+			"%w: could not load merge_check_command from Pearl user settings: %w (fix Pearl's user settings.json and retry)",
+			worktree.ErrVerificationUnavailable, cfgErr,
+		)
 	}
-	if !rebased {
-		return "", "", nil
+	if len(configured) == 0 || strings.TrimSpace(configured[0]) == "" {
+		return "", "", fmt.Errorf(
+			"%w: merge_check_command is not configured in Pearl user settings; set merge_check_command (for example [\"go\", \"test\", \"./...\"]) in Pearl's user settings.json to verify worktree branches before fast-forward merging",
+			worktree.ErrVerificationUnavailable,
+		)
 	}
-	readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	latest, loadErr := m.store.GetJob(readCtx, job.ID)
-	cancel()
-	if loadErr != nil || strings.TrimSpace(latest.VerificationCommand) == "" {
-		return "", "", nil
+
+	display := verification.FormatCommand(configured[0], configured[1:])
+	output, err = agent.RunMergeCheck(ctx, execDir, configured[0], configured[1:], events)
+	if err != nil {
+		return display, output, classifyMergeCheckError(ctx, display, err)
 	}
-	program, args, ok := verification.ParseCommand(latest.VerificationCommand)
-	if !ok {
-		return "", "", nil
+	return display, output, nil
+}
+
+func classifyMergeCheckError(ctx context.Context, display string, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	output, err = agent.RunMergeCheck(ctx, execDir, program, args, events)
+	if errors.Is(err, worktree.ErrVerificationUnavailable) {
+		return err
+	}
 	if errors.Is(err, agent.ErrNoSandbox) {
-		// Automatic post-rebase re-verification shouldn't break merges on hosts
-		// without a command sandbox unless merge_check_command was explicitly set.
-		return latest.VerificationCommand, "", nil
+		return fmt.Errorf(
+			"%w: merge verification requires an OS command sandbox, which is unavailable on this host (%w)",
+			worktree.ErrVerificationUnavailable, err,
+		)
 	}
-	return latest.VerificationCommand, output, err
+	if errors.Is(err, agent.ErrMergeCheckFailed) {
+		return err
+	}
+	return fmt.Errorf(
+		"%w: configured merge_check_command %q could not run: %w (check merge_check_command in Pearl's user settings.json)",
+		worktree.ErrVerificationUnavailable, display, err,
+	)
 }
 
 func (m *Manager) waitForMainWorkspace(ctx context.Context, repoRoot string) error {

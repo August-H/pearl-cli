@@ -4,10 +4,12 @@ Pearl is a background agent task manager for the terminal. Queue coding jobs, cl
 
 ## Install
 
+Binary installs and `pearl update` require a current [GitHub CLI](https://cli.github.com/) authenticated to github.com (`gh auth login`). Installers also require curl (`curl.exe` on Windows). Pearl verifies GitHub's attestation for the platform checksum against the official repository, release workflow and tag, then checks the binary before replacement. Unattested releases are rejected, even with `--force`. Until the first attested release, build from source. These checks cover release assets, not the installer script itself; run only a script you trust.
+
 **macOS & Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/August-H/pearl-cli/main/install.sh | sh
+curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/August-H/pearl-cli/main/install.sh | sh
 ```
 
 **Windows (PowerShell):**
@@ -78,7 +80,7 @@ pearl autonomous --latest              # reattach to the last session
 pearl autonomous --resume <session-id> # reattach to a specific session
 ```
 
-In Git repositories, each subagent runs in an isolated Git worktree (`pearl/<job-id>`) and integrates through a serialized merge queue that rebases, runs tests, and fast-forward merges. Press `Esc` to detach without stopping the session.
+In Git repositories each subagent works in a separate Git worktree (`pearl/<job-id>`). **Configure a trusted `merge_check_command` before starting** if you want automatic integration. The queue rebases when needed and requires a fresh successful check of the candidate commit before every fast-forward. Missing configuration, an unavailable sandbox or an unsuccessful check prevents integration and preserves the branch. Press `Esc` to detach without stopping the session.
 
 ## Commands
 
@@ -131,7 +133,21 @@ Key `settings.json` options (restart daemon after edits):
 
 - `max_concurrency` — daemon-wide parallel job cap (default `1` on first run).
 - `max_tokens` / `max_cost_usd` — global usage caps (`0` disables); `session_max_tokens`, `session_max_cost_usd`, and `max_session_jobs` bound autonomous sessions.
-- `approved_workspace_roots` — restrict jobs to specific directory trees.
-- `allowed_commands` — executables Pearl's built-in loop may run (disabled by default). Commands run in an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) with no network and a stripped environment (`allow_command_network`, `allow_unsandboxed_commands`, `allowed_command_env` to customize).
-- `merge_check_command` — command array run after rebase before fast-forward merging autonomous worktrees.
-- `outside_access` — how workspace-escape requests are handled: `review` (default), `ask`, or `deny`.
+- `approved_workspace_roots` — restrict where jobs may start. An empty list adds no project allowlist.
+- `allowed_commands` — executables the built-in loop may run (none by default). `allowed_command_env` adds environment names for these commands and merge checks, not provider CLIs.
+- `merge_check_command` — a separate executable and argument array in user settings, e.g. `"merge_check_command": ["go", "test", "./..."]`. Use a trusted absolute executable path or a name on a trusted PATH. Pearl does not replay model-reported checks. This setting applies across projects; prefer an independent checker when repository code is not trusted.
+- `outside_access` — built-in file requests only: `review` (default, model review), `ask` (human approval for that request only), or `deny`. Old grants without matching policy metadata require fresh approval.
+
+### Execution boundaries
+
+Built-in commands and merge checks use `sandbox-exec` on macOS or Bubblewrap (`bwrap`) on Linux. They get a disposable home, temporary directory and caches, workspace access, and selected system/toolchain reads. Built-in commands also get approved writable paths. Host networking, including loopback, is off unless `allow_command_network` is true. Use vendored dependencies for offline checks. `allow_unsandboxed_commands` permits built-in commands and Antigravity to run without isolation when the OS sandbox is unavailable. It **never** applies to merge checks; automatic integration is unavailable on Windows.
+
+The run stream shows the requested policy. External providers are trusted programs with their own sign-in and model connection. Pearl's built-in command allowlist does not control them.
+
+| Runner | Tool policy |
+| --- | --- |
+| Codex | Requests a workspace profile with protected paths, read access to loaded skills, private temporary storage, no command networking, web search, delegation or approval escalation. Requires a CLI supporting permission profiles. |
+| Claude Code | Requests file tools and task tracking only, plus web tools if networking is enabled. No Bash or native delegation. Pearl restricts file approval requests to the workspace and individual read-only Markdown skills. |
+| Antigravity | Jobs and planning require `allow_command_network: true` because the server and its tools share networking. The server receives a temporary copy of its own sign-in, not the persistent profile. Changes to that copy are discarded; session resumption or token rotation may require signing in again. Pearl denies explicit execution requests and applies the same file callback rules as for Claude. |
+
+Provider enforcement varies by version and OS. A worktree is not a process sandbox. For untrusted repositories, use a disposable VM without host credentials, independent network restrictions and independent CI.

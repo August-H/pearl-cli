@@ -127,7 +127,16 @@ func TestAutonomousGitRepoRunsSubagentsInParallelWorktreesAndMerges(t *testing.T
 		},
 	}
 
-	fixture := startAutonomousInDir(t, repo, 2, script, child, nil)
+	var checkMu sync.Mutex
+	checkedJobs := map[string]bool{}
+	mergeCheck := func(_ context.Context, job store.Job, _ string, _ bool, _ agent.EventSink) (string, string, error) {
+		checkMu.Lock()
+		checkedJobs[job.ID] = true
+		checkMu.Unlock()
+		return "test-check", "ok", nil
+	}
+
+	fixture := startAutonomousInDir(t, repo, 2, script, child, mergeCheck)
 	details := fixture.waitForStatus(t, store.AutonomousCompleted)
 	if details.Session.Summary != "both merged" {
 		t.Fatalf("summary = %q", details.Session.Summary)
@@ -139,6 +148,9 @@ func TestAutonomousGitRepoRunsSubagentsInParallelWorktreesAndMerges(t *testing.T
 		t.Fatalf("peak concurrent subagents = %d, want 2", child.peak)
 	}
 	for _, job := range details.Jobs {
+		if !checkedJobs[job.ID] {
+			t.Errorf("expected merge verification check to run for job %s", job.ID)
+		}
 		if job.Status != store.JobCompleted || job.MergeStatus != store.MergeMerged || job.MergeCommit == "" {
 			t.Errorf("job %s state = status:%s merge:%s commit:%s err:%s",
 				job.ID, job.Status, job.MergeStatus, job.MergeCommit, job.Error)
@@ -220,13 +232,25 @@ func TestDaemonWorktreeConflictAutoResolutionAndRequeue(t *testing.T) {
 		},
 	}
 
-	fixture := startAutonomousInDir(t, repo, 2, script, child, nil)
+	var checkCalls int
+	var checkMu sync.Mutex
+	mergeCheck := func(_ context.Context, _ store.Job, _ string, _ bool, _ agent.EventSink) (string, string, error) {
+		checkMu.Lock()
+		checkCalls++
+		checkMu.Unlock()
+		return "test-check", "ok", nil
+	}
+
+	fixture := startAutonomousInDir(t, repo, 2, script, child, mergeCheck)
 	details := fixture.waitForStatus(t, store.AutonomousCompleted)
 	if details.Session.Summary != "resolved and merged" {
 		t.Fatalf("summary = %q", details.Session.Summary)
 	}
 	if !resolvedConflict {
 		t.Fatal("expected automatic conflict resolution follow-up to run")
+	}
+	if checkCalls < 2 {
+		t.Fatalf("expected merge verification to run for both merged branches, got %d", checkCalls)
 	}
 	got, err := os.ReadFile(filepath.Join(repo, "shared.txt"))
 	if err != nil {
@@ -373,7 +397,11 @@ func TestDaemonWorktreePreservesBranchWhenConflictRetriesExhausted(t *testing.T)
 		},
 	}
 
-	fixture := startAutonomousInDir(t, repo, 2, script, child, nil)
+	mergeCheck := func(_ context.Context, _ store.Job, _ string, _ bool, _ agent.EventSink) (string, string, error) {
+		return "test-check", "ok", nil
+	}
+
+	fixture := startAutonomousInDir(t, repo, 2, script, child, mergeCheck)
 	details := fixture.waitForStatus(t, store.AutonomousCompleted)
 	var failedJob store.Job
 	for _, job := range details.Jobs {

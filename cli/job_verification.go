@@ -7,7 +7,7 @@ import (
 
 func jobVerificationLabel(job store.Job) string {
 	switch job.Verification {
-	case "passed", "failed", "running":
+	case "passed", "failed", "running", "unavailable", "skipped":
 		return job.Verification
 	}
 	return "not run"
@@ -17,7 +17,7 @@ func jobVerificationColor(status string) string {
 	switch status {
 	case "passed":
 		return ansiGreen
-	case "failed":
+	case "failed", "unavailable":
 		return ansiRed
 	case "running":
 		return ansiYellow

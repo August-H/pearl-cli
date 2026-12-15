@@ -263,6 +263,14 @@ func runFakeCodexAppServer(spec fakeCLISpec) {
 }
 
 func runFakeACP(binaryPath string, spec fakeCLISpec) {
+	if profile := os.Getenv("GEMINI_HOME"); strings.HasPrefix(filepath.Base(profile), "pearl-antigravity-") {
+		for _, name := range []string{antigravityTokenFile, "settings.json"} {
+			data, err := os.ReadFile(filepath.Join(profile, "antigravity-acp", name))
+			if err != nil || !json.Valid(data) {
+				exitFakeCLI(spec.CoverDir, 2)
+			}
+		}
+	}
 	if spec.RecordPrefix != "" {
 		_ = os.WriteFile(spec.RecordPrefix+".args", []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0o600)
 		_ = os.WriteFile(spec.RecordPrefix+".env", []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o600)
