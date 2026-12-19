@@ -95,6 +95,7 @@ pearl attach|cancel|retry <job-id>
 pearl archive [--all]
 
 # Folders & skills
+pearl folder [list] [--search <text>] [--json]
 pearl folder create <name> [--workspace <path>]
 pearl folder [edit|remove <name>]
 pearl skills [list|path]               # manage reusable Markdown skill files
@@ -114,7 +115,9 @@ pearl daemon install|uninstall|start|stop|restart|run
 pearl update [--check]
 ```
 
-Pass `--workspace <path>` before a command to target another directory, and `--json` on `version`, `status`, `daemon status`, `jobs`, `jobs view`, or `archive` for scripting. Run `pearl help` or `<command> --help` for full flags.
+Pass `--workspace <path>` before a command to target another directory, and `--json` on `version`, `status`, `daemon status`, `jobs`, `jobs view`, `folder list`, or `archive` for scripting. Run `pearl help` or `<command> --help` for full flags.
+
+`pearl folder list --search docs` finds saved folders across all workspaces whose name or directory contains `docs`, ignoring case. Add `--json` to get an array with `name`, the full `workspace_root`, `created_at`, and the number of unarchived jobs in `job_count`. An empty result is `[]`. JSON queries require a running daemon.
 
 ## Daemon service
 

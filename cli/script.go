@@ -27,8 +27,16 @@ func runJSONCommand(args []string) int {
 		return write(map[string]string{"version": version, "commit": commit, "date": date}, nil)
 	}
 	valid := false
+	var folderSearch string
 	if len(args) > 0 {
 		switch args[0] {
+		case "folder", "folders":
+			var err error
+			folderSearch, err = parseFolderList(args[1:])
+			if err != nil {
+				return write(nil, err)
+			}
+			valid = true
 		case "status":
 			valid = len(args) == 1
 		case "daemon":
@@ -42,7 +50,7 @@ func runJSONCommand(args []string) int {
 		}
 	}
 	if !valid {
-		return write(nil, fmt.Errorf("--json supports version, status, daemon status, jobs [view <id>], and archive"))
+		return write(nil, fmt.Errorf("--json supports version, status, daemon status, jobs [view <id>], folder list, and archive"))
 	}
 	client, err := newDaemonClient()
 	if err != nil {
@@ -51,6 +59,8 @@ func runJSONCommand(args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	switch args[0] {
+	case "folder", "folders":
+		return write(folderListRows(ctx, client, folderSearch))
 	case "status", "daemon":
 		value, err := client.status(ctx)
 		return write(value, err)
