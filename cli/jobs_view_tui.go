@@ -104,11 +104,42 @@ func (s *jobViewState) effectiveWidth() int {
 
 func (s *jobViewState) hasCollapsedSections() bool {
 	for _, section := range s.sections {
-		if !section.Expanded {
+		if !section.Expanded && len(section.Lines) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// Only scan closed sections on Enter. A large transcript can stay folded and
+// out of the per-keystroke search until the user finishes typing.
+func (s *jobViewState) revealSearchMatches() {
+	if s.query == "" || !s.hasCollapsedSections() {
+		return
+	}
+	width := s.effectiveWidth()
+	matches := jobViewLineMatcher(s.query)
+	changed := false
+sections:
+	for i := range s.sections {
+		section := &s.sections[i]
+		if section.Expanded {
+			continue
+		}
+		for _, raw := range section.Lines {
+			for line := range jobViewWrappedLines(jobViewExpandTabs(raw), width-2) {
+				if matches(line, true) {
+					section.Expanded = true
+					changed = true
+					continue sections
+				}
+			}
+		}
+	}
+	if changed {
+		s.recomputeMatches(width)
+		s.jumpToFirstMatchFromScroll()
+	}
 }
 
 func (s *jobViewState) layoutMatchesCache(width int) bool {
@@ -256,6 +287,13 @@ func (s *jobViewState) scrollToMatch() {
 		return
 	}
 	line := s.matchLines[s.matchIndex]
+	for i, header := range s.cache.headers {
+		if header > line {
+			break
+		}
+		s.selected = i
+	}
+	s.keepSelected = false
 	if s.bodyHeight <= 0 {
 		s.scroll = line
 		return
@@ -465,6 +503,7 @@ func (s *jobViewState) handle(character rune, action string) (bool, bool) {
 			return false, true
 		case '\r', '\n':
 			s.searching = false
+			s.revealSearchMatches()
 			return false, true
 		case 8, 127:
 			runes := []rune(s.query)
@@ -970,25 +1009,27 @@ func buildJobViewFrame(
 func jobViewFooter(quitLabel string, search jobViewSearchState, matchCount int) (string, string) {
 	if search.Searching {
 		status := ""
+		enter := "Enter lock"
+		if search.HasHidden {
+			enter = "Enter search all"
+		}
 		if search.Query != "" {
 			if matchCount > 0 {
 				index := max(0, min(search.MatchIndex, matchCount-1))
 				status = fmt.Sprintf(" (%d/%d)", index+1, matchCount)
 			} else if search.HasHidden {
-				status = " (no matches · a expand all)"
+				status = " (0 visible)"
 			} else {
 				status = " (no matches)"
 			}
 		}
-		return fmt.Sprintf("/%s█%s · Enter lock · Esc clear", search.Query, status), ansiCyan
+		return fmt.Sprintf("/%s█%s · %s · Esc clear", search.Query, status, enter), ansiCyan
 	}
 	if search.Query != "" {
 		status := "no matches"
 		if matchCount > 0 {
 			index := max(0, min(search.MatchIndex, matchCount-1))
 			status = fmt.Sprintf("%d/%d", index+1, matchCount)
-		} else if search.HasHidden {
-			status = "no matches · a expand all"
 		}
 		return fmt.Sprintf("/%s (%s) · n/N jump · Esc clear · / search", search.Query, status), ansiCyan
 	}
@@ -1191,6 +1232,29 @@ type jobViewBody struct {
 	matches []int
 }
 
+// Match the same displayed text for folded sections and visible search hits.
+func jobViewLineMatcher(query string) func(string, bool) bool {
+	needle := jobViewLowerRunes(query)
+	var asciiNeedle []byte
+	if isASCIIString(query) {
+		asciiNeedle = []byte(strings.ToLower(query))
+	}
+	var plain []rune
+	return func(text string, indent bool) bool {
+		if asciiNeedle != nil && isASCIIString(text) {
+			return asciiContainsFold(text, indent, asciiNeedle)
+		}
+		plain = plain[:0]
+		if indent {
+			plain = append(plain, ' ', ' ')
+		}
+		for _, character := range text {
+			plain = append(plain, unicode.ToLower(character))
+		}
+		return jobViewContainsFold(plain, needle)
+	}
+}
+
 func layoutJobViewBody(
 	sections []jobViewSection,
 	width, selected, scroll, height int,
@@ -1204,47 +1268,18 @@ func layoutJobViewBody(
 		body.lines = make([]string, 0, min(height, 256))
 	}
 	hasQuery := query != ""
-	var needle []rune
-	var asciiNeedle []byte
-	isASCIIQuery := false
+	var matches func(string, bool) bool
 	if hasQuery {
-		if isASCIIString(query) {
-			isASCIIQuery = true
-			asciiNeedle = make([]byte, len(query))
-			for i := 0; i < len(query); i++ {
-				c := query[i]
-				if c >= 'A' && c <= 'Z' {
-					c += 'a' - 'A'
-				}
-				asciiNeedle[i] = c
-			}
-		}
-		needle = jobViewLowerRunes(query)
+		matches = jobViewLineMatcher(query)
 	}
-	var plain []rune
 	var scratch []byte
 	wrapWidth := max(1, width-2)
 
 	recordLine := func(text string, indent bool) (visible bool) {
 		index := body.total
 		body.total++
-		if hasQuery {
-			if isASCIIQuery && isASCIIString(text) {
-				if asciiContainsFold(text, indent, asciiNeedle) {
-					body.matches = append(body.matches, index)
-				}
-			} else {
-				plain = plain[:0]
-				if indent {
-					plain = append(plain, ' ', ' ')
-				}
-				for _, character := range text {
-					plain = append(plain, unicode.ToLower(character))
-				}
-				if jobViewContainsFold(plain, needle) {
-					body.matches = append(body.matches, index)
-				}
-			}
+		if hasQuery && matches(text, indent) {
+			body.matches = append(body.matches, index)
 		}
 		return index >= scroll && index-scroll < height
 	}
