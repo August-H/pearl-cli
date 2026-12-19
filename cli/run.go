@@ -360,7 +360,7 @@ func runJob(args []string) int {
 	}
 	fmt.Println("Job:", job.ID)
 	if *detach {
-		fmt.Printf("Attach: pearl attach %s\n", dashboardEscapeCommandArgument(job.ID))
+		fmt.Printf("Attach: %s\n", shellJobHint("attach", job.ID))
 		return 0
 	}
 	return attachWithClientAfter(client, job.ID, eventSequence)
@@ -565,10 +565,9 @@ func attachWithClientContext(
 		return 1
 	}
 	if detached && (job.Status == store.JobRunning || job.Status == store.JobQueued) {
-		commandID := dashboardEscapeCommandArgument(job.ID)
 		fmt.Fprintf(out,
-			"Detached. Job %s is still %s in the background.\n  Reattach: pearl attach %s\n  Cancel:   pearl cancel %s\n",
-			job.ID, job.Status, commandID, commandID,
+			"Detached. Job %s is still %s in the background.\n  Reattach: %s\n  Cancel:   %s\n",
+			job.ID, job.Status, shellJobHint("attach", job.ID), shellJobHint("cancel", job.ID),
 		)
 		return 0
 	}
@@ -577,7 +576,7 @@ func attachWithClientContext(
 		return 0
 	}
 	if job.Status == store.JobWaitingInput {
-		fmt.Fprintf(out, "Job is paused. Open the answer editor with:\n  pearl respond %s\n", job.ID)
+		fmt.Fprintf(out, "Job is paused. Open the answer editor with:\n  %s\n", shellJobHint("respond", job.ID))
 		return 0
 	}
 	if job.Error != "" {

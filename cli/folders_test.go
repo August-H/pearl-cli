@@ -63,7 +63,7 @@ func TestJobsListStateOpensFoldersAndCreatesJobsInThem(t *testing.T) {
 	})
 	now := time.Now()
 	if result, done, _ := state.handle(' ', "", now); !done ||
-		result.Preload != "job --folder docs " {
+		result.Preload != "job --folder "+shellEscapeArgument("docs")+" " {
 		t.Fatalf("Space on a folder = %+v, %v", result, done)
 	}
 	if _, done, redraw := state.handle('\r', "", now); done || !redraw || state.openFolder != "docs" {
@@ -72,7 +72,8 @@ func TestJobsListStateOpensFoldersAndCreatesJobsInThem(t *testing.T) {
 	if result, done, _ := state.handle('\r', "", now); !done || result.JobID != "docs-one" {
 		t.Fatalf("Enter on a folder job = %+v", result)
 	}
-	if result, done, _ := state.handle('n', "", now); !done || result.Preload != "job --folder docs " {
+	if result, done, _ := state.handle('n', "", now); !done ||
+		result.Preload != "job --folder "+shellEscapeArgument("docs")+" " {
 		t.Fatalf("n inside a folder = %+v", result)
 	}
 	state.handle(0, "next", now)

@@ -420,15 +420,15 @@ func (s *jobsListState) handle(character rune, action string, now time.Time) (jo
 			return jobsListResult{}, false, false
 		}
 		if entry.isFolder() {
-			return jobsListResult{Preload: jobsListFolderJobCommand(entry.folder.Name)}, true, false
+			return jobsListResult{Preload: jobsListShellFolderJobCommand(entry.folder.Name)}, true, false
 		}
-		if command := jobsListPreloadCommand(*entry.job); command != "" {
+		if command := jobsListShellPreloadCommand(*entry.job); command != "" {
 			return jobsListResult{Preload: command}, true, false
 		}
 		return jobsListResult{}, false, false
 	case "new_job":
 		if s.mode.allowActions && s.openFolder != "" {
-			return jobsListResult{Preload: jobsListFolderJobCommand(s.openFolder)}, true, false
+			return jobsListResult{Preload: jobsListShellFolderJobCommand(s.openFolder)}, true, false
 		}
 		return jobsListResult{}, false, false
 	case "new_folder":
@@ -924,12 +924,21 @@ func jobsListAction(job store.Job) string {
 }
 
 func jobsListPreloadCommand(job store.Job) string {
+	return jobsListPreloadCommandWithEscape(job, dashboardEscapeCommandArgument)
+}
+
+// jobsListShellPreloadCommand builds a preload line safe for TIOCSTI /
+// WriteConsoleInputW injection into the user's interactive shell.
+func jobsListShellPreloadCommand(job store.Job) string {
+	return jobsListPreloadCommandWithEscape(job, shellEscapeArgument)
+}
+
+func jobsListPreloadCommandWithEscape(job store.Job, escape func(string) string) string {
 	action := jobsListAction(job)
 	if action == "" {
 		return ""
 	}
-	command := action + " " + dashboardEscapeCommandArgument(job.ID)
-	return command
+	return action + " " + escape(job.ID)
 }
 
 func jobCanRun(job store.Job) bool {

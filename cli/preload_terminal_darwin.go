@@ -10,6 +10,9 @@ import (
 )
 
 func preloadTerminalInput(terminal *os.File, value string) error {
+	if err := validatePreloadInput(value); err != nil {
+		return err
+	}
 	if terminal == nil {
 		return fmt.Errorf("terminal input is unavailable")
 	}

@@ -426,7 +426,17 @@ func jobsListEntriesFooter(
 }
 
 func jobsListFolderJobCommand(folder string) string {
-	return "job --folder " + dashboardEscapeCommandArgument(folder) + " "
+	return jobsListFolderJobCommandWithEscape(folder, dashboardEscapeCommandArgument)
+}
+
+// jobsListShellFolderJobCommand builds a folder job preload line safe for
+// injection into the user's interactive shell.
+func jobsListShellFolderJobCommand(folder string) string {
+	return jobsListFolderJobCommandWithEscape(folder, shellEscapeArgument)
+}
+
+func jobsListFolderJobCommandWithEscape(folder string, escape func(string) string) string {
+	return "job --folder " + escape(folder) + " "
 }
 
 // moveFolderJobs mirrors store.SetFolderWorkspace on a local copy of the board.
