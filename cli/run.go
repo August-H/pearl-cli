@@ -71,7 +71,7 @@ Usage:
   pearl help [command]                                     Show this help or a command's help
 
 Inspection commands support --json: version, status, daemon status, jobs,
-jobs view, archive, and autonomous --status. Use <command> --help for command help.`
+jobs view, and archive. Use <command> --help for command help.`
 
 func Run(args []string) int {
 	if len(args) >= 1 && args[0] == "--workspace" {
@@ -88,11 +88,11 @@ func Run(args []string) int {
 		defer os.Chdir(original)
 		args = args[2:]
 	}
-	if commandHelp(args) {
-		return 0
-	}
 	if len(args) >= 2 && args[0] == "--json" && args[1] == "autonomous" {
 		return runAutonomous(append([]string{"--json"}, args[2:]...))
+	}
+	if commandHelp(args) {
+		return 0
 	}
 	if len(args) > 0 && (args[0] == "--json" || args[0] == "jobs" || args[0] == "archive" || args[0] == "status" || args[0] == "version" || (len(args) > 1 && args[0] == "daemon" && args[1] == "status")) {
 		if jsonOutput, rest := extractJSONFlag(args); jsonOutput {
