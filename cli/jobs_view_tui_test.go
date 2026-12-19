@@ -425,6 +425,87 @@ func TestJobViewColorizesDiffsToolsChangedFilesOverviewAndTranscript(t *testing.
 	}
 }
 
+func TestJobViewSearchRevealsMatchingSectionsOnEnter(t *testing.T) {
+	transcript := make([]string, 150)
+	transcript[137] = "  result:\tΒETA"
+	sections := []jobViewSection{
+		{Title: "Overview", Expanded: true, Lines: []string{"completed"}},
+		{Title: "Diffs", Lines: []string{"+βeta change"}},
+		{Title: "Tool activity", Lines: []string{"read_file"}},
+		{Title: "Transcript", Lines: transcript},
+	}
+	state := newJobViewState(store.Job{}, sections, "Esc back")
+	state.screen(64, 10, false)
+	for _, ch := range "/βeta" {
+		state.handle(ch, "")
+	}
+	preview := state.screen(64, 10, false)
+	if len(preview.MatchLines) != 0 || sections[1].Expanded || sections[3].Expanded ||
+		!strings.Contains(preview.Frame, "0 visible") || !strings.Contains(preview.Frame, "Enter search all") {
+		t.Fatalf("unexpected search preview:\n%s", preview.Frame)
+	}
+
+	state.handle('\r', "")
+	first := state.screen(64, 10, true)
+	if !sections[0].Expanded || !sections[1].Expanded || sections[2].Expanded || !sections[3].Expanded {
+		t.Fatalf("unexpected expansion: %v", state.cache.expanded)
+	}
+	if state.searching || state.selected != 1 || !strings.Contains(first.Frame, "/βeta (1/2)") ||
+		!strings.Contains(first.Frame, jobViewHighlightOn+"βeta"+jobViewHighlightOff) {
+		t.Fatalf("expected first diff hit:\n%s", first.Frame)
+	}
+	state.handle('n', "")
+	second := state.screen(64, 10, false)
+	if state.selected != 3 || !strings.Contains(second.Frame, "result:    ΒETA") ||
+		!strings.Contains(second.Frame, "/βeta (2/2)") {
+		t.Fatalf("expected offscreen transcript hit:\n%s", second.Frame)
+	}
+	state.handle('N', "")
+	state.handle(escapeKey, "")
+	state.handle(' ', "")
+	if sections[1].Expanded || !sections[0].Expanded || !sections[3].Expanded {
+		t.Fatal("toggle after clearing search should close the matched diff only")
+	}
+}
+
+func TestJobViewSearchIncludesHiddenHitsAlongsideVisibleHits(t *testing.T) {
+	sections := []jobViewSection{
+		{Title: "Overview", Expanded: true, Lines: []string{"test failed"}},
+		{Title: "Prompt", Summary: "test", Lines: []string{"unrelated"}},
+		{Title: "Transcript", Lines: []string{"TEST output"}},
+	}
+	state := newJobViewState(store.Job{}, sections, "")
+	state.screen(80, 10, false)
+	for _, ch := range "/test\n" {
+		state.handle(ch, "")
+	}
+	screen := state.screen(80, 10, false)
+	if sections[1].Expanded || !sections[2].Expanded || !slices.Equal(screen.MatchLines, []int{1, 2, 4}) {
+		t.Fatalf("expected visible and hidden hits without expanding a header-only match:\n%s", screen.Frame)
+	}
+}
+
+func TestJobViewSearchLeavesUnmatchedSectionsClosed(t *testing.T) {
+	for _, keys := range []string{"/\r", "/missing\r", "/needle"} {
+		sections := []jobViewSection{{Title: "Transcript", Lines: []string{"needle"}}}
+		state := newJobViewState(store.Job{}, sections, "")
+		state.screen(80, 10, false)
+		for _, ch := range keys {
+			state.handle(ch, "")
+		}
+		if state.searching {
+			state.handle(escapeKey, "")
+		}
+		frame := state.screen(80, 10, false).Frame
+		if sections[0].Expanded || strings.Contains(frame, "expand all") {
+			t.Fatalf("unexpected expansion or hint after %q:\n%s", keys, frame)
+		}
+		if keys == "/missing\r" && !strings.Contains(frame, "no matches") {
+			t.Fatalf("missing final search status:\n%s", frame)
+		}
+	}
+}
+
 func TestJobViewSearchHighlightsAndJumpsMatches(t *testing.T) {
 	lines := make([]string, 30)
 	for i := range lines {
