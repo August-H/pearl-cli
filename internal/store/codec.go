@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -234,15 +236,33 @@ func readStringSlice(data []byte, backing string, pos *int) (string, error) {
 	return s, nil
 }
 
+var snapshotWriters sync.Pool
+
+// Preserve the PS1 layout while streaming file contents from the original
+// snapshot. Staging only metadata gives us the exact zstd content size, so
+// DecodeAll can allocate its immutable backing store once.
 func encodeSnapshot(snapshot *workspacechanges.Snapshot) ([]byte, error) {
 	if snapshot == nil {
 		return nil, nil
 	}
-	est := 16 + len(snapshot.Notes)*32 + len(snapshot.Files)*96
-	for path, f := range snapshot.Files {
-		est += len(path) + len(f.Hash) + len(f.Text) + len(f.Omitted)
+	type textSpan struct {
+		offset int
+		text   string
 	}
-	buf := make([]byte, 0, est)
+	metadataBytes := 24 + len(snapshot.Files)*48
+	for _, note := range snapshot.Notes {
+		metadataBytes += len(note) + 2
+	}
+	var textBytes, textCount int
+	for path, f := range snapshot.Files {
+		metadataBytes += len(path) + len(f.Hash) + len(f.Omitted)
+		if f.Text != "" {
+			textCount++
+			textBytes += len(f.Text)
+		}
+	}
+	texts := make([]textSpan, 0, textCount)
+	buf := make([]byte, 0, metadataBytes)
 	buf = appendUvarint(buf, uint64(len(snapshot.Notes)))
 	for _, note := range snapshot.Notes {
 		buf = appendString(buf, note)
@@ -254,7 +274,10 @@ func encodeSnapshot(snapshot *workspacechanges.Snapshot) ([]byte, error) {
 		for path, f := range snapshot.Files {
 			buf = appendString(buf, path)
 			buf = appendString(buf, f.Hash)
-			buf = appendString(buf, f.Text)
+			buf = appendUvarint(buf, uint64(len(f.Text)))
+			if f.Text != "" {
+				texts = append(texts, textSpan{len(buf), f.Text})
+			}
 			buf = appendUvarint(buf, uint64(f.Mode))
 			buf = binary.AppendVarint(buf, f.Size)
 			var flags byte
@@ -265,12 +288,47 @@ func encodeSnapshot(snapshot *workspacechanges.Snapshot) ([]byte, error) {
 			buf = appendString(buf, f.Omitted)
 		}
 	}
-	if err := initZstd(); err != nil {
-		return json.Marshal(snapshot)
+
+	enc, _ := snapshotWriters.Get().(*zstd.Encoder)
+	if enc == nil {
+		var err error
+		enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(256<<10), zstd.WithLowerEncoderMem(true))
+		if err != nil {
+			return nil, err
+		}
 	}
-	out := make([]byte, 4, 4+len(buf)/4)
-	copy(out, snapshotBinaryMagic[:])
-	return zstdEnc.EncodeAll(buf, out), nil
+	var out bytes.Buffer
+	out.Write(snapshotBinaryMagic[:])
+	size := len(buf) + textBytes
+	enc.ResetContentSize(&out, int64(size))
+	start, written := 0, 0
+	for _, span := range texts {
+		if _, err := enc.Write(buf[start:span.offset]); err != nil {
+			return nil, err
+		}
+		// Write copies into the encoder's bounded block buffer and does not
+		// mutate or retain its input.
+		if _, err := enc.Write(unsafe.Slice(unsafe.StringData(span.text), len(span.text))); err != nil {
+			return nil, err
+		}
+		written += span.offset - start + len(span.text)
+		start = span.offset
+		// If even the first eighth is nearly incompressible, avoid repeated
+		// large output copies as bytes.Buffer doubles its capacity.
+		if written >= size/8 && out.Len() >= written-written/8 && out.Cap() < size {
+			out.Grow(len(snapshotBinaryMagic) + enc.MaxEncodedSize(size) - out.Len())
+		}
+	}
+	if _, err := enc.Write(buf[start:]); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	enc.Reset(nil) // Never leave a job's compressed buffer in the pool.
+	snapshotWriters.Put(enc)
+	return out.Bytes(), nil
 }
 
 func decodeSnapshot(data []byte) (*workspacechanges.Snapshot, error) {
@@ -290,18 +348,24 @@ func decodeSnapshot(data []byte) (*workspacechanges.Snapshot, error) {
 	}
 	backing := bytesToImmutableString(raw)
 	pos := 0
+	snap := &workspacechanges.Snapshot{}
 	noteCount, err := readUvarint(raw, &pos)
 	if err != nil {
 		return nil, err
 	}
-	snap := &workspacechanges.Snapshot{}
+	if noteCount > uint64(len(raw)-pos) {
+		return nil, errors.New("corrupt binary snapshot note count")
+	}
 	if noteCount > 0 {
 		snap.Notes = make([]string, noteCount)
 		for i := range snap.Notes {
-			snap.Notes[i], err = readStringSlice(raw, backing, &pos)
+			note, err := readStringSlice(raw, backing, &pos)
 			if err != nil {
 				return nil, err
 			}
+			// Compare carries notes into reports. Keeping a substring here
+			// would pin the entire workspace once the baseline is discarded.
+			snap.Notes[i] = strings.Clone(note)
 		}
 	}
 	filesTag, err := readUvarint(raw, &pos)
@@ -309,6 +373,10 @@ func decodeSnapshot(data []byte) (*workspacechanges.Snapshot, error) {
 		return nil, err
 	}
 	if filesTag > 0 {
+		// Even an empty PS1 record needs four lengths, a mode, a size and a flag.
+		if filesTag-1 > uint64((len(raw)-pos)/7) {
+			return nil, errors.New("corrupt binary snapshot file count")
+		}
 		fileCount := int(filesTag - 1)
 		snap.Files = make(map[string]workspacechanges.File, fileCount)
 		for range fileCount {

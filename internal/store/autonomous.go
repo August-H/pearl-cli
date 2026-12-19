@@ -170,6 +170,49 @@ func (s *Store) ListOpenAutonomousSessions(
 	return sessions, rows.Err()
 }
 
+// AutonomousState is all the scheduler needs between turns. In particular,
+// neither polling nor checking for unanswered questions needs the reports.
+type AutonomousState struct {
+	ID, Status string
+}
+
+func (s *Store) OpenAutonomousSessionStates(ctx context.Context) ([]AutonomousState, error) {
+	return s.autonomousStates(ctx, `
+SELECT id, status FROM autonomous_sessions
+WHERE status IN ('running', 'reviewing', 'waiting_input') ORDER BY created_at`)
+}
+
+func (s *Store) AutonomousJobStates(ctx context.Context, sessionID string) ([]AutonomousState, error) {
+	return s.autonomousStates(ctx, `
+SELECT id, status FROM jobs
+WHERE id IN (SELECT job_id FROM autonomous_jobs WHERE session_id = ?) ORDER BY created_at`, sessionID)
+}
+
+func (s *Store) autonomousStates(ctx context.Context, query string, args ...any) ([]AutonomousState, error) {
+	// As with job details, transfer the rows in one SQLite call. Only these
+	// two small fields share the backing string, regardless of report size.
+	var packed string
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*), COALESCE(group_concat(concat(
+    octet_length(id), ':', id, octet_length(status), ':', status
+), ''), '') FROM (`+query+`)`, args...).Scan(&count, &packed)
+	if err != nil {
+		return nil, err
+	}
+	states := make([]AutonomousState, count)
+	pos := 0
+	for i := range states {
+		if states[i].ID, err = readPackedField(packed, &pos); err != nil {
+			return nil, err
+		}
+		if states[i].Status, err = readPackedField(packed, &pos); err != nil {
+			return nil, err
+		}
+	}
+	return states, nil
+}
+
 func (s *Store) AutonomousDetails(
 	ctx context.Context,
 	id string,

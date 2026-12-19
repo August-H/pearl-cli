@@ -545,7 +545,7 @@ func (r AntigravityRunner) Run(
 	runErr := session.run(runContext, run)
 	stop()
 	_ = client.wait() // Its exit status means nothing once Pearl has stopped it.
-	run.saveTranscript(state)
+	run.parser.saveTranscript(run.sessionID != "")
 
 	signedOut := false
 	select {
@@ -1072,19 +1072,32 @@ func readAgentTextFile(workspace, path string, line, limit *int) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if line == nil && limit == nil {
+	// Find the requested range without allocating a string header for
+	// every line in a potentially multi-megabyte file.
+	if line != nil {
+		for n := 1; n < *line; n++ {
+			_, rest, found := strings.Cut(text, "\n")
+			if !found {
+				return "", nil
+			}
+			text = rest
+		}
+	}
+	if limit == nil || *limit < 0 {
 		return text, nil
 	}
-	lines := strings.Split(text, "\n")
-	start := 0
-	if line != nil && *line > 1 {
-		start = min(*line-1, len(lines))
+	if *limit == 0 {
+		return "", nil
 	}
-	end := len(lines)
-	if limit != nil && *limit >= 0 {
-		end = start + min(*limit, len(lines)-start)
+	end := 0
+	for range *limit {
+		next := strings.IndexByte(text[end:], '\n')
+		if next == -1 {
+			return text, nil
+		}
+		end += next + 1
 	}
-	return strings.Join(lines[start:end], "\n"), nil
+	return text[:end-1], nil
 }
 
 type acpPermissionRequest struct {
@@ -1322,7 +1335,7 @@ func (c *acpClient) wait() error {
 
 func (c *acpClient) readLogs(stderr io.Reader, onLog func(string)) {
 	scanner := bufio.NewScanner(stderr)
-	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	scanner.Buffer(make([]byte, providerReadBufferBytes), 1<<20)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if onLog != nil {
@@ -1331,7 +1344,8 @@ func (c *acpClient) readLogs(stderr io.Reader, onLog func(string)) {
 		// Keep errors for reporting. Never keep a sign-in link.
 		if !strings.Contains(line, antigravityAuthLinkPrefix) {
 			c.lock.Lock()
-			_, _ = c.stderr.Write([]byte(line + "\n"))
+			_, _ = c.stderr.Write(scanner.Bytes())
+			_, _ = c.stderr.Write([]byte{'\n'})
 			c.lock.Unlock()
 		}
 	}
@@ -1351,7 +1365,7 @@ func (c *acpClient) errorDetail() string {
 }
 
 func (c *acpClient) readMessages(stdout io.Reader, onLog func(string)) {
-	reader := bufio.NewReaderSize(stdout, 64<<10)
+	reader := bufio.NewReaderSize(stdout, providerReadBufferBytes)
 	var failure error
 	for {
 		line, err := readProviderLine(reader)
@@ -1434,14 +1448,9 @@ func (c *acpClient) dispatch(message acpMessage) error {
 }
 
 func (c *acpClient) write(value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
 	c.writeLock.Lock()
 	defer c.writeLock.Unlock()
-	_, err = c.stdin.Write(append(data, '\n'))
-	return err
+	return json.NewEncoder(c.stdin).Encode(value)
 }
 
 func (c *acpClient) notify(method string, params any) error {

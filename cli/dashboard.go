@@ -832,13 +832,22 @@ func dashboardLoop(
 		}
 		visibleInbox := inbox
 		inputLock.Unlock()
-		body, composer := visibleInbox.parts(
+		body, composer := visibleInbox.panels(
 			boardJobs, time.Now(), width, height, color, visibleLoadErr, visibleCommand, visibleNotice.text,
 			visibleSuggestion, visibleCommandView,
 		)
+		var rows *dashboardRows
+		if visibleCommandView.hasOutput() {
+			rows = dashboardCommandRows(body, visibleCommandView, width, height, color)
+		}
 		inputLock.Lock()
 		inboxNavigation.bodyHeight = max(2, visibleInbox.visibleRows)
-		frame := bodyScroll.fit(body, composer, width, height, color)
+		var frame string
+		if rows != nil {
+			frame = bodyScroll.fitRows(rows.total, rows.window, composer, width, height, color)
+		} else {
+			frame = bodyScroll.fit(body, composer, width, height, color)
+		}
 		inputLock.Unlock()
 		frameRenderer.writeTo(output, frame, width, height)
 	}
@@ -1863,37 +1872,46 @@ func (scroll *dashboardBodyScroll) apply(action string) bool {
 
 // fit returns a screenful: the scrolled part of the body above the input box.
 func (scroll *dashboardBodyScroll) fit(body, composer string, width, height int, color bool) string {
-	trimmedComposer := strings.TrimSuffix(composer, "\n")
 	trimmedBody := strings.TrimSuffix(body, "\n")
-	composerCount := strings.Count(trimmedComposer, "\n") + 1
-	bodyCount := strings.Count(trimmedBody, "\n") + 1
-	visible := height - composerCount
-	// With no real height, or no room left for the body, keep the input box.
+	total := strings.Count(trimmedBody, "\n") + 1
+	return scroll.fitRows(total, func(start, end int) string {
+		if start == end {
+			return ""
+		}
+		if start == 0 && end == total {
+			if strings.HasSuffix(body, "\n") || height <= 0 {
+				return body
+			}
+			return body + "\n"
+		}
+		lines := strings.Split(trimmedBody, "\n")
+		return strings.Join(lines[start:end], "\n") + "\n"
+	}, composer, width, height, color)
+}
+
+// fitRows asks for just the visible range. Each row ends in a newline.
+func (scroll *dashboardBodyScroll) fitRows(total int, window func(int, int) string, composer string, width, height int, color bool) string {
+	trimmedComposer := strings.TrimSuffix(composer, "\n")
+	visible := height - strings.Count(trimmedComposer, "\n") - 1
 	if height <= 0 || visible < 2 {
 		*scroll = dashboardBodyScroll{}
-		return dashboardFitHeight(body+composer, height)
-	}
-	if bodyCount <= visible {
-		*scroll = dashboardBodyScroll{total: bodyCount, visible: visible}
-		pad := visible - bodyCount
-		var out strings.Builder
-		out.Grow(len(trimmedBody) + pad + 1 + len(trimmedComposer))
-		out.WriteString(trimmedBody)
-		for range pad + 1 {
-			out.WriteByte('\n')
+		start := 0
+		if height > 0 {
+			start = max(0, total-max(0, visible))
 		}
-		out.WriteString(trimmedComposer)
-		return out.String()
+		return dashboardFitHeight(window(start, total)+composer, height)
 	}
-	composerLines := strings.Split(trimmedComposer, "\n")
-	bodyLines := strings.Split(trimmedBody, "\n")
+	if total <= visible {
+		*scroll = dashboardBodyScroll{total: total, visible: visible}
+		return window(0, total) + strings.Repeat("\n", visible-total) + trimmedComposer
+	}
 	// One line says there's more.
 	visible--
 	// While scrolled up, stay on the same lines as new ones arrive below.
-	if scroll.offset > 0 && len(bodyLines) > scroll.total {
-		scroll.offset += len(bodyLines) - scroll.total
+	if scroll.offset > 0 && total > scroll.total {
+		scroll.offset += total - scroll.total
 	}
-	scroll.total, scroll.visible = len(bodyLines), visible
+	scroll.total, scroll.visible = total, visible
 	scroll.offset = min(max(0, scroll.offset), scroll.total-visible)
 	end := scroll.total - scroll.offset
 	start := end - visible
@@ -1906,11 +1924,7 @@ func (scroll *dashboardBodyScroll) fit(body, composer string, width, height int,
 	}
 	position = append(position, "scroll or PgUp/PgDn")
 	hint := dashboardPaint(color, ansiDim, dashboardTruncate("  "+strings.Join(position, " · "), width))
-	lines := make([]string, 0, height)
-	lines = append(lines, bodyLines[start:end]...)
-	lines = append(lines, hint)
-	lines = append(lines, composerLines...)
-	return strings.Join(lines, "\n")
+	return window(start, end) + hint + "\n" + trimmedComposer
 }
 
 func dashboardTerminalFrame(frame string) string {
@@ -3034,6 +3048,16 @@ func renderDashboardParts(
 func (inbox *dashboardInbox) parts(jobs []store.Job, now time.Time, width, height int, color bool, loadErr error,
 	commandText, notice string, selectedSuggestion int, commandView dashboardCommandView,
 ) (string, string) {
+	body, composer := inbox.panels(jobs, now, width, height, color, loadErr, commandText, notice, selectedSuggestion, commandView)
+	if !commandView.hasOutput() {
+		return body, composer
+	}
+	return body + "\n" + renderDashboardCommandOutput(commandView, max(1, width), color) + "\n", composer
+}
+
+func (inbox *dashboardInbox) panels(jobs []store.Job, now time.Time, width, height int, color bool, loadErr error,
+	commandText, notice string, selectedSuggestion int, commandView dashboardCommandView,
+) (string, string) {
 	width = max(1, width)
 	composer := subscriptionWarningLines(commandView.subscriptions, width, color) + renderDashboardComposerWithView(
 		jobs, commandText, dashboardNotice{text: notice, level: commandView.noticeLevel}, width, color, selectedSuggestion,
@@ -3050,17 +3074,7 @@ func (inbox *dashboardInbox) parts(jobs []store.Job, now time.Time, width, heigh
 	} else {
 		body = renderDashboardEmpty(jobs, now, width, color, loadErr, !hasOutput)
 	}
-	if !hasOutput {
-		return body, composer
-	}
-	cmdOut := renderDashboardCommandOutput(commandView, width, color)
-	var frame strings.Builder
-	frame.Grow(len(body) + len(cmdOut) + 2)
-	frame.WriteString(body)
-	frame.WriteByte('\n')
-	frame.WriteString(cmdOut)
-	frame.WriteByte('\n')
-	return frame.String(), composer
+	return body, composer
 }
 
 func renderDashboardEmpty(jobs []store.Job, now time.Time, width int, color bool, loadErr error, showHint bool) string {
@@ -3121,43 +3135,60 @@ func renderDashboardEmpty(jobs []store.Job, now time.Time, width int, color bool
 	fmt.Fprintln(&frame)
 	return frame.String()
 }
-func renderDashboardCommandOutput(
-	view dashboardCommandView,
-	width int,
-	color bool,
-) string {
+
+func dashboardCommandRows(body string, view dashboardCommandView, width, height int, color bool) *dashboardRows {
+	return newDashboardRows(height, func(rows *dashboardRows) {
+		for line := range strings.SplitSeq(body, "\n") {
+			rows.line(line)
+			if rows.done() {
+				return
+			}
+		}
+		writeDashboardCommandOutput(rows.line, view, width, color)
+		rows.line("")
+	})
+}
+
+func renderDashboardCommandOutput(view dashboardCommandView, width int, color bool) string {
 	var output strings.Builder
+	writeDashboardCommandOutput(func(line string) {
+		output.WriteString(line)
+		output.WriteByte('\n')
+	}, view, width, color)
+	return output.String()
+}
+
+func writeDashboardCommandOutput(line func(string), view dashboardCommandView, width int, color bool) {
 	wrote := false
 	for _, entry := range view.entries {
 		if entry.command == "" {
 			continue
 		}
 		if wrote {
-			output.WriteByte('\n')
+			line("")
 		}
-		output.WriteString(renderDashboardCommandEntry(entry, width, color))
+		writeDashboardCommandEntry(line, entry, width, color)
 		wrote = true
 	}
 	if view.command != "" {
 		if wrote {
-			output.WriteByte('\n')
+			line("")
 		}
-		output.WriteString(renderDashboardCommandEntry(dashboardCommandEntry{
+		writeDashboardCommandEntry(line, dashboardCommandEntry{
 			command:  view.command,
 			output:   view.output,
 			running:  view.running,
 			exitCode: view.exitCode,
-		}, width, color))
+		}, width, color)
 	}
-	return output.String()
 }
 
-func renderDashboardCommandEntry(
+func writeDashboardCommandEntry(
+	emit func(string),
 	entry dashboardCommandEntry,
 	width int,
 	color bool,
-) string {
-	var output bytes.Buffer
+) {
 	command := "$ pearl " + dashboardOutputText(entry.command)
 	status := "running"
 	statusColor := ansiYellow
@@ -3169,20 +3200,18 @@ func renderDashboardCommandEntry(
 			statusColor = ansiRed
 		}
 	}
-	commandWidth := len([]rune(command))
-	statusWidth := len([]rune(status))
+	commandWidth := utf8.RuneCountInString(command)
+	statusWidth := utf8.RuneCountInString(status)
 	if commandWidth+statusWidth+1 <= width {
-		fmt.Fprintf(&output, "%s%s%s\n",
-			dashboardPaint(color, ansiCyan, command),
-			strings.Repeat(" ", width-commandWidth-statusWidth),
-			dashboardPaint(color, statusColor, status),
-		)
+		emit(dashboardPaint(color, ansiCyan, command) +
+			strings.Repeat(" ", width-commandWidth-statusWidth) +
+			dashboardPaint(color, statusColor, status))
 	} else {
-		fmt.Fprintln(&output, dashboardPaint(
+		emit(dashboardPaint(
 			color, ansiCyan, dashboardTruncate(command, width),
 		))
 	}
-	fmt.Fprintln(&output, strings.Repeat("─", width))
+	emit(strings.Repeat("─", width))
 	lines := dashboardCommandOutputLines(entry.output)
 	thinking := entry.running && dashboardCommandStreamsJob(entry.command) &&
 		!dashboardModelOutputStarted(lines)
@@ -3193,10 +3222,10 @@ func renderDashboardCommandEntry(
 		} else if !entry.running {
 			message = "Command completed without output."
 		}
-		fmt.Fprintln(&output, dashboardPaint(
+		emit(dashboardPaint(
 			color, ansiDim, dashboardTruncate(message, width),
 		))
-		return output.String()
+		return
 	}
 	table := dashboardCommandPrintsTable(entry.command)
 	for _, line := range lines {
@@ -3206,23 +3235,22 @@ func renderDashboardCommandEntry(
 			if strings.TrimSpace(entry.command) == "jobs" {
 				line = dashboardColorJobTableLine(line, color)
 			}
-			fmt.Fprintln(&output, line)
+			emit(line)
 			continue
 		}
 		modelLine := strings.HasPrefix(line, "[model] ") || strings.HasPrefix(line, "[models] ")
-		for _, wrapped := range jobViewWrapLine(line, max(1, width)) {
+		for wrapped := range jobViewWrappedLines(line, max(1, width)) {
 			if modelLine {
 				wrapped = dashboardPaint(color, ansiBlue, wrapped)
 			}
-			fmt.Fprintln(&output, wrapped)
+			emit(wrapped)
 		}
 	}
 	if thinking {
-		fmt.Fprintln(&output, dashboardPaint(
+		emit(dashboardPaint(
 			color, ansiDim, dashboardTruncate(dashboardThinkingMessage, width),
 		))
 	}
-	return output.String()
 }
 
 // dashboardCommandStreamsJob reports commands that attach to a job's live output.
@@ -3289,6 +3317,11 @@ func dashboardCommandOutputLines(value string) []string {
 }
 
 func dashboardOutputText(value string) string {
+	// Most streamed lines are already printable. Keep slices of the original
+	// output in the viewport instead of rebuilding them on every write.
+	if strings.IndexFunc(value, func(r rune) bool { return unicode.IsControl(r) || r == utf8.RuneError }) < 0 {
+		return value
+	}
 	var output strings.Builder
 	escapeSequence := false
 	for _, character := range value {

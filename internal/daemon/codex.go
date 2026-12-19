@@ -162,12 +162,6 @@ func (r CodexRunner) Run(
 		return "", err
 	}
 	prompt := resumePrompt(job, threadID, answer)
-	var transcript []codexTranscriptMessage
-	if threadID != "" {
-		if saved, err := state.LoadTranscript(ctx, job.ID); err == nil && len(saved) > 0 {
-			_ = json.Unmarshal(saved, &transcript)
-		}
-	}
 	if answer != "" && events != nil {
 		if err := events(agent.AgentEvent{
 			Type: codexInputUsedEvent, Data: job.InputToolCallID,
@@ -175,8 +169,6 @@ func (r CodexRunner) Run(
 			return "", fmt.Errorf("record answer: %w", err)
 		}
 	}
-	transcript = append(transcript, codexTranscriptMessage{Role: "user", Content: prompt})
-
 	var eventLock sync.Mutex
 	lockedEvents := func(event agent.AgentEvent) error {
 		if events == nil {
@@ -207,7 +199,7 @@ func (r CodexRunner) Run(
 	command := exec.CommandContext(ctx, executable, arguments...)
 	command.Dir = job.ExecutionRoot()
 	command.Env = append(codexEnvironment(proxy.Key), "TMPDIR="+scratch, "TEMP="+scratch, "TMP="+scratch)
-	command.Stdin = strings.NewReader(prompt + codexQuestionReminder)
+	command.Stdin = io.MultiReader(strings.NewReader(prompt), strings.NewReader(codexQuestionReminder))
 	command.WaitDelay = 5 * time.Second
 	var stderr codexTailBuffer
 	command.Stderr = &stderr
@@ -227,7 +219,7 @@ func (r CodexRunner) Run(
 		job:           job,
 		events:        lockedEvents,
 		state:         state,
-		transcript:    transcript,
+		transcript:    []codexTranscriptMessage{{Role: "user", Content: prompt}},
 		idPrefix:      fmt.Sprintf("codex-%d-", time.Now().UnixNano()),
 	}
 	parseErr := parser.read(stdout)
@@ -237,11 +229,7 @@ func (r CodexRunner) Run(
 		cancel()
 	}
 	waitErr := command.Wait()
-	if saved, err := json.Marshal(parser.transcript); err == nil {
-		saveContext, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = state.SaveTranscript(saveContext, job.ID, saved)
-		saveCancel()
-	}
+	parser.saveTranscript(threadID != "")
 
 	switch {
 	case parseErr != nil && readContextErr == nil:
@@ -306,7 +294,8 @@ func codexResumeState(
 		return "", "", fmt.Errorf("load agent session: %w", err)
 	}
 	if len(previous) > 0 {
-		threadID = previous[len(previous)-1].Data
+		// The store can back all of these events with one packed string.
+		threadID = strings.Clone(previous[len(previous)-1].Data)
 	}
 	if job.InputToolCallID == "" {
 		return threadID, "", nil
@@ -331,16 +320,22 @@ func codexResumeState(
 // Models often wrap the marker line in Markdown, as in **PEARL_QUESTION: ...**.
 func codexQuestion(message string) string {
 	const markdown = "*_#>` \t"
-	lines := strings.Split(message, "\n")
-	for index, line := range lines {
+	if !strings.Contains(message, codexQuestionMarker) {
+		return ""
+	}
+	for message != "" {
+		line, rest, _ := strings.Cut(message, "\n")
+		message = rest
 		trimmed := strings.TrimLeft(strings.TrimSpace(line), markdown)
 		if !strings.HasPrefix(trimmed, codexQuestionMarker) {
 			continue
 		}
 		first := strings.TrimPrefix(trimmed, codexQuestionMarker)
 		first = strings.TrimRight(strings.TrimLeft(first, markdown), markdown)
-		rest := append([]string{first}, lines[index+1:]...)
-		return strings.TrimSpace(strings.Join(rest, "\n"))
+		if rest == "" {
+			return strings.TrimSpace(first)
+		}
+		return strings.TrimSpace(first + "\n" + rest)
 	}
 	return ""
 }
@@ -509,7 +504,7 @@ type codexEventParser struct {
 	transcript    []codexTranscriptMessage
 	idPrefix      string
 
-	reasoning     string
+	reasoning     []string
 	lastEmitted   string
 	lastAnswer    string
 	question      string
@@ -520,7 +515,7 @@ type codexEventParser struct {
 }
 
 func (p *codexEventParser) read(output io.Reader) error {
-	reader := bufio.NewReaderSize(output, 64<<10)
+	reader := bufio.NewReaderSize(output, providerReadBufferBytes)
 	for {
 		line, err := readProviderLine(reader)
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
@@ -565,12 +560,13 @@ func (p *codexEventParser) handle(event codexEvent) error {
 				p.startedEvents = make(map[string]bool)
 			}
 			p.startedEvents[event.Item.ID] = true
-			if command := codexDisplayCommand(event.Item.Command); verification.Shell(command) {
+			command := codexDisplayCommand(event.Item.Command)
+			if verification.Shell(command) {
 				if err := p.emit("verification", verification.Event("running", command)); err != nil {
 					return err
 				}
 			}
-			return p.emit("tool", "shell: "+codexDisplayCommand(event.Item.Command))
+			return p.emit("tool", "shell: "+command)
 		}
 	case "item.completed":
 		if event.Item != nil {
@@ -605,14 +601,13 @@ func (p *codexEventParser) completeItem(item codexItem) error {
 		if text == "" {
 			return nil
 		}
-		if p.reasoning != "" {
-			p.reasoning += "\n\n"
-		}
-		p.reasoning += text
+		p.reasoning = append(p.reasoning, text)
 		return p.emitSection("reasoning", text)
 	case "command_execution":
 		command := codexDisplayCommand(item.Command)
-		if !p.startedEvents[item.ID] {
+		if p.startedEvents[item.ID] {
+			delete(p.startedEvents, item.ID)
+		} else {
 			if err := p.emit("tool", "shell: "+command); err != nil {
 				return err
 			}
@@ -723,8 +718,8 @@ func (p *codexEventParser) recordTool(
 }
 
 func (p *codexEventParser) takeReasoning() string {
-	reasoning := p.reasoning
-	p.reasoning = ""
+	reasoning := strings.Join(p.reasoning, "\n\n")
+	p.reasoning = nil
 	return reasoning
 }
 

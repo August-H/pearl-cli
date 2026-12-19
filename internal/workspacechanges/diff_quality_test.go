@@ -463,10 +463,10 @@ func TestUnifiedDiffHashCollisionSafety(t *testing.T) {
 	eng.diffRange(0, len(sc.aLines), 0, len(sc.bLines), 0)
 	eng.shiftEdits()
 
-	buf := make([]byte, 0, 8192)
-	buf = appendHeader(buf, "collide.go", true, true)
-	buf = appendHunks(buf, 0, 0, "", 0, before, after, sc.aLines, sc.bLines, sc.edits, "", 0)
-	diff := bytesToString(buf)
+	out := diffOutput{limit: 64 << 10}
+	out.start(8192, "collide.go", true, true)
+	out.appendHunks(0, 0, "", 0, before, after, sc.aLines, sc.bLines, sc.edits, "", 0)
+	diff := bytesToString(out.buf)
 
 	dir := t.TempDir()
 	git(t, dir, "init", "-q")

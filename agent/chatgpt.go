@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/August-H/pearl-cli/internal/chatgpt"
 )
@@ -68,9 +69,10 @@ func requestChatGPTCompletionAttempt(ctx context.Context, client *http.Client, m
 		payload["parallel_tool_calls"] = false
 	}
 	message := agentMessage{Role: "assistant", ResponsesRebuilt: historyRebuilt}
+	var reasoning strings.Builder
 	result, err := account.RespondWithRecovery(ctx, client, payload, func(kind, value string) error {
 		if kind == "reasoning" {
-			message.Reasoning += value
+			reasoning.WriteString(value)
 		}
 		if events != nil && value != "" {
 			return events(AgentEvent{Type: kind, Data: value})
@@ -105,6 +107,7 @@ func requestChatGPTCompletionAttempt(ctx context.Context, client *http.Client, m
 		}
 		return agentMessage{}, err
 	}
+	message.Reasoning = reasoning.String()
 	message.Model = result.Model
 	message.ResponsesOutput = result.Output
 	message.ResponsesAccountID = account.RegistrationID()

@@ -1196,6 +1196,8 @@ func (s *Store) AppendEvent(ctx context.Context, jobID, eventType, data string) 
 	return result.LastInsertId()
 }
 
+// EventsAfter reads a page of at most limit events. Continue from the last
+// sequence until the page is empty, since large payloads end a page early.
 func (s *Store) EventsAfter(ctx context.Context, jobID string, sequence int64, limit int) ([]Event, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
@@ -1204,11 +1206,46 @@ func (s *Store) EventsAfter(ctx context.Context, jobID string, sequence int64, l
 	if err != nil {
 		return nil, err
 	}
-	var packed string
-	if err := st.QueryRowContext(context.Background(), jobID, sequence, limit).Scan(&packed); err != nil {
+	var count int
+	var packed sql.NullString
+	if err := st.QueryRowContext(context.Background(), jobID, sequence, limit).Scan(&count, &packed); err != nil {
 		return nil, err
 	}
-	return unpackEvents(packed, jobID, "", min(limit, 200))
+	if count == 0 || packed.Valid {
+		return unpackEvents(packed.String, jobID, "", count)
+	}
+	// Decode one row at a time. A small compressed BLOB can expand to MiBs,
+	// so bound the decoded data, always including at least one whole event.
+	st, err = s.prepared(ctx, stmtEventRowsAfter)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := st.QueryContext(context.Background(), jobID, sequence, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []Event
+	var event Event
+	var data compressedString
+	var created string
+	remaining := 256 << 10
+	for rows.Next() {
+		if err := rows.Scan(&event.Sequence, &event.Type, &data, &created); err != nil {
+			return nil, err
+		}
+		event.CreatedAt, err = parseTimeFast(created)
+		if err != nil {
+			return nil, err
+		}
+		event.JobID, event.Data = jobID, string(data)
+		events = append(events, event)
+		remaining -= len(data)
+		if remaining <= 0 {
+			break
+		}
+	}
+	return events, rows.Err()
 }
 
 func (s *Store) StatusTransitions(ctx context.Context, jobID string) ([]Event, error) {

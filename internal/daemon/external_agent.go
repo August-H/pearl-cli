@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,23 +21,30 @@ import (
 	"github.com/August-H/pearl-cli/internal/workspacepath"
 )
 
-const maxProviderLineBytes = 16 << 20
+const (
+	providerReadBufferBytes = 8 << 10
+	maxProviderLineBytes    = 16 << 20
+)
 
 // The returned line is valid only until the next read from reader.
 func readProviderLine(reader *bufio.Reader) ([]byte, error) {
-	var line bytes.Buffer
+	// Most messages fit in the reader. For long ones, join the fragments
+	// once at their exact size instead of repeatedly copying a growing line.
+	var parts [][]byte
+	size := 0
 	for {
 		part, err := reader.ReadSlice('\n')
-		if len(part) > maxProviderLineBytes-line.Len() {
+		size += len(part)
+		if size > maxProviderLineBytes {
 			return nil, errors.New("provider message exceeds 16 MiB")
 		}
-		if line.Len() == 0 && err != bufio.ErrBufferFull {
-			return part, err
-		}
-		line.Write(part)
 		if err != bufio.ErrBufferFull {
-			return line.Bytes(), err
+			if len(parts) == 0 {
+				return part, err
+			}
+			return bytes.Join(append(parts, part), nil), err
 		}
+		parts = append(parts, bytes.Clone(part))
 	}
 }
 
@@ -102,12 +110,6 @@ func startExternalRun(
 		return nil, nil, err
 	}
 	prompt := resumePrompt(job, sessionID, answer)
-	var transcript []codexTranscriptMessage
-	if sessionID != "" {
-		if saved, err := state.LoadTranscript(ctx, job.ID); err == nil && len(saved) > 0 {
-			_ = json.Unmarshal(saved, &transcript)
-		}
-	}
 	var eventLock sync.Mutex
 	lockedEvents := func(event agent.AgentEvent) error {
 		if events == nil {
@@ -128,20 +130,36 @@ func startExternalRun(
 		ctx: ctx, settings: settings, sessionID: sessionID, answer: answer, prompt: prompt,
 		parser: &codexEventParser{
 			ctx: ctx, job: job, events: lockedEvents, state: state,
-			transcript: append(transcript, codexTranscriptMessage{Role: "user", Content: prompt}),
+			transcript: []codexTranscriptMessage{{Role: "user", Content: prompt}},
 			idPrefix:   fmt.Sprintf("%s-%d-", job.Harness, time.Now().UnixNano()),
 		},
 	}, cancel, nil
 }
 
-func (r *externalRun) saveTranscript(state agent.CheckpointStore) {
-	saved, err := json.Marshal(r.parser.transcript)
+// The CLI resumes from its own session. Pearl only needs the earlier audit
+// transcript at checkpoint time, when it can append the new messages without
+// decoding every past tool result into long-lived Go strings.
+func (p *codexEventParser) saveTranscript(resumed bool) {
+	saved, err := json.Marshal(p.transcript)
 	if err != nil {
 		return
 	}
+	p.transcript = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = state.SaveTranscript(ctx, r.parser.job.ID, saved)
+	if resumed {
+		previous, err := p.state.LoadTranscript(ctx, p.job.ID)
+		if err != nil {
+			// Never overwrite a resumable history we couldn't read.
+			return
+		}
+		previous = bytes.TrimSpace(previous)
+		if len(previous) > 2 && previous[0] == '[' && json.Valid(previous) &&
+			len(bytes.TrimSpace(previous[1:len(previous)-1])) != 0 {
+			saved = slices.Concat(previous[:len(previous)-1], []byte{','}, saved[1:])
+		}
+	}
+	_ = p.state.SaveTranscript(ctx, p.job.ID, saved)
 }
 
 // result turns the finished run into what the worker expects, including a

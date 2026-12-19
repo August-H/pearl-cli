@@ -19,6 +19,11 @@ var usageKey = []byte(`"usage"`)
 
 // ResponseUsage reads usage from Responses API stream events.
 func ResponseUsage(line []byte) (Usage, bool) {
+	// Most SSE lines are deltas or separators. A JSON usage key must start
+	// with a quoted u, U or Unicode escape, even with case-insensitive matching.
+	if !bytes.Contains(line, []byte(`"u`)) && !bytes.Contains(line, []byte(`"U`)) && !bytes.Contains(line, []byte(`"\u`)) {
+		return Usage{}, false
+	}
 	line = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(line), []byte("data:")))
 	var payload struct {
 		Usage    *responseUsage `json:"usage"`
@@ -138,24 +143,14 @@ func (r *UsageReader) Read(p []byte) (int, error) {
 		if index >= 0 {
 			part = data[:index]
 		}
-		if !r.skipping && len(r.line)+len(part) > maxUsageLineBytes {
-			r.skipping = true
-			r.scanOversized(r.line)
-			r.line = r.line[:0]
-		}
-		if r.skipping {
-			r.scanOversized(part)
-		} else {
-			r.line = append(r.line, part...)
-		}
+		r.readLine(part, index >= 0)
 		if index < 0 {
 			break
 		}
-		r.finishLine()
 		data = data[index+1:]
 	}
 	if err == io.EOF {
-		r.finishLine()
+		r.readLine(nil, true)
 		r.report()
 	}
 	if r.failure != nil {
@@ -164,46 +159,85 @@ func (r *UsageReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (r *UsageReader) readLine(part []byte, end bool) {
+	size := len(r.line) + len(part)
+	if !r.skipping && size > maxUsageLineBytes {
+		r.skipping = true
+		r.scanOversized(r.line)
+		r.line = nil
+	}
+	if r.skipping {
+		r.scanOversized(part)
+		if !end {
+			return
+		}
+		if r.capturing {
+			if usage, ok := usageFromCapture(r.capture); ok {
+				r.record(usage)
+			}
+		}
+		r.skipping = false
+		r.tail = r.tail[:0]
+		r.capture = r.capture[:0]
+		r.capturing = false
+		return
+	}
+
+	// Parse complete lines in the caller's buffer. Only fragments crossing
+	// reads need owned storage, and a large line shouldn't pin it until EOF.
+	if !end || len(r.line) != 0 {
+		if size > cap(r.line) {
+			// Grow geometrically within the line limit. The last fragment
+			// already tells us the exact size, even for a large event.
+			capacity := size
+			if !end {
+				capacity = min(maxUsageLineBytes, max(size, 2*cap(r.line)))
+			}
+			line := make([]byte, len(r.line), capacity)
+			copy(line, r.line)
+			r.line = line
+		}
+		r.line = append(r.line, part...)
+		if !end {
+			return
+		}
+		part = r.line
+	}
+	if usage, ok := ResponseUsage(part); ok {
+		r.record(usage)
+	}
+	r.line = r.line[:0]
+	if cap(r.line) > maxUsageCaptureBytes {
+		r.line = nil
+	}
+}
+
 // scanOversized looks for `"usage"` in a line too large to buffer, retaining a
 // bounded capture starting at the most recent occurrence.
 func (r *UsageReader) scanOversized(part []byte) {
 	if len(part) == 0 {
 		return
 	}
-	if r.capturing && len(r.capture) < maxUsageCaptureBytes {
+	// A split key can only span the last and first len(key)-1 bytes. Search
+	// the rest in place, including when part is the entire buffered line.
+	keep := len(usageKey) - 1
+	boundary := append(r.tail, part[:min(keep, len(part))]...)
+	if i := bytes.LastIndex(part, usageKey); i >= 0 {
+		r.capture = r.capture[:0]
+		part = part[i:]
+		r.capturing = true
+	} else if i := bytes.LastIndex(boundary, usageKey); i >= 0 {
+		r.capture = append(r.capture[:0], r.tail[i:]...)
+		r.capturing = true
+	}
+	if r.capturing {
 		room := maxUsageCaptureBytes - len(r.capture)
 		r.capture = append(r.capture, part[:min(room, len(part))]...)
 	}
-	// Search the previous tail plus this chunk so a key split across reads
-	// is still found.
-	window := append(append([]byte(nil), r.tail...), part...)
-	if i := bytes.LastIndex(window, usageKey); i >= 0 {
-		start := window[i:]
-		r.capture = append(r.capture[:0], start[:min(maxUsageCaptureBytes, len(start))]...)
-		r.capturing = true
+	if len(part) < keep {
+		part = boundary
 	}
-	keep := len(usageKey) - 1
-	if len(window) > keep {
-		window = window[len(window)-keep:]
-	}
-	r.tail = append(r.tail[:0], window...)
-}
-
-func (r *UsageReader) finishLine() {
-	if r.skipping {
-		if r.capturing {
-			if usage, ok := usageFromCapture(r.capture); ok {
-				r.record(usage)
-			}
-		}
-	} else if usage, ok := ResponseUsage(r.line); ok {
-		r.record(usage)
-	}
-	r.line = r.line[:0]
-	r.skipping = false
-	r.tail = r.tail[:0]
-	r.capture = r.capture[:0]
-	r.capturing = false
+	r.tail = append(boundary[:0], part[max(0, len(part)-keep):]...)
 }
 
 // record keeps the latest meaningful usage. Empty usage events do not replace
@@ -230,7 +264,7 @@ func (r *UsageReader) report() {
 
 // Close reports any usage seen before an interrupted stream, then closes Body.
 func (r *UsageReader) Close() error {
-	r.finishLine()
+	r.readLine(nil, true)
 	r.report()
 	return r.Body.Close()
 }

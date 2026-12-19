@@ -10,7 +10,28 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
+
+func TestRevalidatedSnapshotSharesOnlyIdenticalText(t *testing.T) {
+	dir := t.TempDir()
+	body := strings.Repeat("a", 128<<10)
+	writeFile(t, dir, "same", body)
+	writeFile(t, dir, "changed", body)
+	before := capture(t, dir, nil)
+	before.CapturedAtUnixNano = 0 // No stat-cache shortcut for a restored baseline.
+	same := before.Files["same"]
+	before.Files["same"] = File{Text: same.Text, Hash: "stale"}
+	writeFile(t, dir, "changed", "b"+body[1:])
+	after := capture(t, dir, &before)
+	got := after.Files["same"]
+	if got.Hash != same.Hash || got.Size != same.Size || unsafe.StringData(got.Text) != unsafe.StringData(same.Text) {
+		t.Fatal("expected freshly verified metadata and shared immutable text")
+	}
+	if after.Files["changed"].Text != "b"+body[1:] || before.Files["changed"].Text != body {
+		t.Fatal("same-size edit was missed or mutated the baseline")
+	}
+}
 
 func TestRacyImmediateEditSameSizeDetected(t *testing.T) {
 	for _, initGit := range []bool{false, true} {

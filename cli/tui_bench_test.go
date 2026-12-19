@@ -365,3 +365,44 @@ func BenchmarkTUIRender(b *testing.B) {
 		b.Run(tc.name, tc.run)
 	}
 }
+
+// Each write to an attached job redraws the dashboard, including earlier commands.
+func BenchmarkDashboardAttachedOutput(b *testing.B) {
+	now := time.Date(2026, time.December, 13, 12, 0, 0, 0, time.UTC)
+	jobs := benchDashboardJobs(100, now)
+	const width, height = 100, 30
+	output := "[answer]\n" + strings.Repeat("  inspected module and ran tests for "+strings.Repeat("the requested change ", 20)+"\n", 100)
+	for _, previous := range []int{0, 20} {
+		b.Run(fmt.Sprintf("Previous%d", previous), func(b *testing.B) {
+			var view dashboardCommandView
+			for i := range previous {
+				view.start(fmt.Sprintf("run job-%d", i), output)
+				view.running = false
+			}
+			view.start("attach current", output)
+			inbox := newDashboardInbox(jobs, "")
+			var scroll dashboardBodyScroll
+			b.ReportAllocs()
+			for b.Loop() {
+				body, composer := inbox.panels(jobs, now, width, height, true, nil, "", "", 0, view)
+				rows := dashboardCommandRows(body, view, width, height, true)
+				_ = scroll.fitRows(rows.total, rows.window, composer, width, height, true)
+			}
+		})
+	}
+}
+
+func BenchmarkAutonomousReasoning(b *testing.B) {
+	now := time.Date(2026, time.December, 13, 12, 0, 0, 0, time.UTC)
+	var details store.AutonomousDetails
+	for i := range 100 {
+		details.Turns = append(details.Turns, store.AutonomousTurn{
+			Turn: i + 1, StartedAt: now, Reasoning: strings.Repeat("Checking progress on the current job and reviewing the remaining work before continuing.\n", 100),
+		})
+	}
+	var scroll dashboardBodyScroll
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = renderAutonomousReasoningAt(details, &scroll, 100, 30, true, now)
+	}
+}

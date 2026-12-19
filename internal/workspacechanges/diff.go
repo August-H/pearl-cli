@@ -2,7 +2,9 @@ package workspacechanges
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,12 +176,26 @@ func putDiffScratch(s *diffScratch) {
 // prefix/suffix trimming, local byte-resyncing across unchanged spans,
 // Patience/Histogram anchoring, and bounded Myers diff.
 func unifiedDiff(name, before, after string, had, has bool) string {
+	diff, _ := unifiedDiffLimited(name, before, after, had, has, math.MaxInt)
+	return diff
+}
+
+// Apply the byte limit only during emission. Matching and hunk selection must
+// see the complete inputs, even when only a prefix of the patch will be kept.
+func unifiedDiffLimited(name, before, after string, had, has bool, limit int) (string, bool) {
+	out := diffOutput{limit: limit}
+	out.generate(name, before, after, had, has)
+	return bytesToString(out.buf), out.truncated
+}
+
+func (out *diffOutput) generate(name, before, after string, had, has bool) {
 	if before == after {
-		return ""
+		return
 	}
 	// Fast path for pure creation, deletion, or truncation.
 	if before == "" || after == "" {
-		return unifiedDiffSingleSide(name, before, after, had, has)
+		out.unifiedDiffSingleSide(name, before, after, had, has)
+		return
 	}
 
 	// 1. Byte-level common prefix trimmed back to a line boundary.
@@ -225,7 +241,8 @@ func unifiedDiff(name, before, after string, had, has bool) string {
 
 	// Fast path when one middle side is empty (pure insertion or deletion).
 	if len(midA) == 0 || len(midB) == 0 {
-		return emitSingleMiddleEdit(name, had, has, prefixLines, prefixCtx, prefixCtxCount, midA, midB, suffixCtx, suffixCtxCount)
+		out.emitSingleMiddleEdit(name, had, has, prefixLines, prefixCtx, prefixCtxCount, midA, midB, suffixCtx, suffixCtxCount)
+		return
 	}
 
 	sc := getDiffScratch()
@@ -242,13 +259,14 @@ func unifiedDiff(name, before, after string, had, has bool) string {
 
 	// If the entire middle was resolved by local resync, emit directly.
 	if posA == len(midA) && posB == len(midB) {
-		return emitSyncedAndTail(
+		out.emitSyncedAndTail(
 			name, had, has,
 			prefixCtx, prefixCtxCount,
 			midA, midB, sc,
 			0, 0, "", "", nil, nil, nil,
 			suffixCtx, suffixCtxCount,
 		)
+		return
 	}
 
 	// 4. Diff the remaining tail (or entire middle if resync did not apply)
@@ -271,13 +289,12 @@ func unifiedDiff(name, before, after string, had, has bool) string {
 
 	if len(sc.chunks) == 0 {
 		est := len(name)*2 + 48 + estimateHunksBytes(prefixCtx, prefixCtxCount, tailA, tailB, sc.aLines, sc.bLines, sc.edits, suffixCtx, suffixCtxCount)
-		buf := make([]byte, 0, est)
-		buf = appendHeader(buf, name, had, has)
-		buf = appendHunks(buf, aLine, bLine, prefixCtx, prefixCtxCount, tailA, tailB, sc.aLines, sc.bLines, sc.edits, suffixCtx, suffixCtxCount)
-		return bytesToString(buf)
+		out.start(est, name, had, has)
+		out.appendHunks(aLine, bLine, prefixCtx, prefixCtxCount, tailA, tailB, sc.aLines, sc.bLines, sc.edits, suffixCtx, suffixCtxCount)
+		return
 	}
 
-	return emitSyncedAndTail(
+	out.emitSyncedAndTail(
 		name, had, has,
 		prefixCtx, prefixCtxCount,
 		midA, midB, sc,
@@ -348,16 +365,10 @@ func firstNLineOffsets(s string, start, maxLines int, offs *[diffContextLines + 
 	return count
 }
 
-func appendPrefixedOffsets(buf []byte, prefix byte, s string, offs *[diffContextLines + 1]int, count int) []byte {
-	for i := 0; i < count; i++ {
-		line := s[offs[i]:offs[i+1]]
-		buf = append(buf, prefix)
-		buf = append(buf, line...)
-		if len(line) == 0 || line[len(line)-1] != '\n' {
-			buf = append(buf, "\n\\ No newline at end of file\n"...)
-		}
+func (out *diffOutput) appendPrefixedOffsets(prefix byte, s string, offs []int, count int) {
+	for i := 0; i < count && !out.truncated; i++ {
+		out.appendLine(prefix, s[offs[i]:offs[i+1]])
 	}
-	return buf
 }
 
 func smallChunkLinesDisjoint(a string, da int, b string, db int, aOff, bOff *[5]int) bool {
@@ -397,18 +408,6 @@ func smallChunkLinesDisjoint(a string, da int, b string, db int, aOff, bOff *[5]
 		}
 	}
 	return true
-}
-
-func appendPrefixedSmall(buf []byte, prefix byte, s string, offs *[5]int, count int) []byte {
-	for i := 0; i < count; i++ {
-		line := s[offs[i]:offs[i+1]]
-		buf = append(buf, prefix)
-		buf = append(buf, line...)
-		if len(line) == 0 || line[len(line)-1] != '\n' {
-			buf = append(buf, "\n\\ No newline at end of file\n"...)
-		}
-	}
-	return buf
 }
 
 // extendLineOffsets extends an existing offset table offs[0..cur] up to
@@ -572,7 +571,7 @@ func scanLocalResyncChunks(midA, midB string, prefixLines int, sc *diffScratch) 
 	return posA, posB, aLine, bLine
 }
 
-func emitSyncedAndTail(
+func (out *diffOutput) emitSyncedAndTail(
 	name string, had, has bool,
 	prefixCtx string, prefixCtxCount int,
 	midA, midB string,
@@ -582,7 +581,7 @@ func emitSyncedAndTail(
 	tailALines, tailBLines []lineSpan,
 	tailEdits []editSpan,
 	suffixCtx string, suffixCtxCount int,
-) string {
+) {
 	chunks := sc.chunks
 
 	// Locate exact leading/trailing context line offsets for each chunk once and
@@ -627,8 +626,7 @@ func emitSyncedAndTail(
 		est += 32
 	}
 
-	buf := make([]byte, 0, est)
-	buf = appendHeader(buf, name, had, has)
+	out.start(est, name, had, has)
 
 	// Save tailEdits slice header if present so we can temporarily reuse sc.edits
 	// for each chunk's small Myers diff without any heap allocations.
@@ -636,6 +634,9 @@ func emitSyncedAndTail(
 
 	var smallAOff, smallBOff [5]int
 	for i := range chunks {
+		if out.truncated {
+			break
+		}
 		c := &chunks[i]
 
 		leadMidCount := c.leadCount
@@ -685,32 +686,32 @@ func emitSyncedAndTail(
 			if newCount == 0 {
 				newStart--
 			}
-			buf = appendHunkHeader(buf, oldStart, oldCount, newStart, newCount)
+			out.appendHunkHeader(oldStart, oldCount, newStart, newCount)
 			if leadPreCount > 0 {
-				buf = appendPrefixedLines(buf, ' ', leadPreStr)
+				out.appendPrefixedLines(' ', leadPreStr)
 			}
 			if leadMidCount > 0 {
-				buf = appendPrefixedOffsets(buf, ' ', midA, &c.leadOffs, leadMidCount)
+				out.appendPrefixedOffsets(' ', midA, c.leadOffs[:], leadMidCount)
 			}
 			if c.da > 0 {
 				if useSmallOffs {
-					buf = appendPrefixedSmall(buf, '-', chunkA, &smallAOff, c.da)
+					out.appendPrefixedOffsets('-', chunkA, smallAOff[:], c.da)
 				} else {
-					buf = appendPrefixedLines(buf, '-', chunkA)
+					out.appendPrefixedLines('-', chunkA)
 				}
 			}
 			if c.db > 0 {
 				if useSmallOffs {
-					buf = appendPrefixedSmall(buf, '+', chunkB, &smallBOff, c.db)
+					out.appendPrefixedOffsets('+', chunkB, smallBOff[:], c.db)
 				} else {
-					buf = appendPrefixedLines(buf, '+', chunkB)
+					out.appendPrefixedLines('+', chunkB)
 				}
 			}
 			if trailMidCount > 0 {
-				buf = appendPrefixedOffsets(buf, ' ', midA, &c.trailOffs, trailMidCount)
+				out.appendPrefixedOffsets(' ', midA, c.trailOffs[:], trailMidCount)
 			}
 			if trailSufCount > 0 {
-				buf = appendPrefixedLines(buf, ' ', trailSufStr)
+				out.appendPrefixedLines(' ', trailSufStr)
 			}
 			continue
 		}
@@ -736,8 +737,7 @@ func emitSyncedAndTail(
 		eng.shiftEdits()
 		sc.chunkEdits = sc.edits
 
-		buf = appendChunkHunks(
-			buf,
+		out.appendChunkHunks(
 			c.aLine, c.bLine,
 			leadPreStr, leadPreCount,
 			leadMidStr, leadMidCount,
@@ -748,17 +748,14 @@ func emitSyncedAndTail(
 	}
 	sc.edits = savedEdits
 
-	if len(tailEdits) > 0 {
+	if !out.truncated && len(tailEdits) > 0 {
 		tailPreStart, tailPreCount := lastNLinesStart(midA, len(midA)-len(tailA), diffContextLines)
 		tailPreCtx := midA[tailPreStart : len(midA)-len(tailA)]
-		buf = appendHunks(buf, tailALine, tailBLine, tailPreCtx, tailPreCount, tailA, tailB, tailALines, tailBLines, tailEdits, suffixCtx, suffixCtxCount)
+		out.appendHunks(tailALine, tailBLine, tailPreCtx, tailPreCount, tailA, tailB, tailALines, tailBLines, tailEdits, suffixCtx, suffixCtxCount)
 	}
-
-	return bytesToString(buf)
 }
 
-func appendChunkHunks(
-	buf []byte,
+func (out *diffOutput) appendChunkHunks(
 	aBaseLine, bBaseLine int,
 	leadPreStr string, leadPreAvail int,
 	leadMidStr string, leadMidAvail int,
@@ -767,9 +764,9 @@ func appendChunkHunks(
 	edits []editSpan,
 	trailMidStr string, trailMidAvail int,
 	trailSufStr string, trailSufAvail int,
-) []byte {
+) {
 	nA := len(aLines)
-	for g := 0; g < len(edits); {
+	for g := 0; g < len(edits) && !out.truncated; {
 		gEnd := g
 		for gEnd+1 < len(edits) && int(edits[gEnd+1].aStart-edits[gEnd].aEnd) <= 2*diffContextLines {
 			gEnd++
@@ -801,48 +798,32 @@ func appendChunkHunks(
 			newStart--
 		}
 
-		buf = appendHunkHeader(buf, oldStart, oldCount, newStart, newCount)
+		out.appendHunkHeader(oldStart, oldCount, newStart, newCount)
 
 		if leadFromPre > 0 {
-			buf = appendPrefixedLines(buf, ' ', suffixLinesOf(leadPreStr, leadPreAvail, leadFromPre))
+			out.appendPrefixedLines(' ', suffixLinesOf(leadPreStr, leadPreAvail, leadFromPre))
 		}
 		if leadFromMid > 0 {
-			buf = appendPrefixedLines(buf, ' ', suffixLinesOf(leadMidStr, leadMidAvail, leadFromMid))
+			out.appendPrefixedLines(' ', suffixLinesOf(leadMidStr, leadMidAvail, leadFromMid))
 		}
 		if leadInner > 0 {
-			buf = appendSpanLines(buf, ' ', midA, aLines, int(first.aStart)-leadInner, int(first.aStart))
+			out.appendSpanLines(' ', midA, aLines, int(first.aStart)-leadInner, int(first.aStart))
 		}
 
-		for i := g; i <= gEnd; i++ {
-			e := edits[i]
-			if i > g {
-				prevEnd := int(edits[i-1].aEnd)
-				curStart := int(e.aStart)
-				if curStart > prevEnd {
-					buf = appendSpanLines(buf, ' ', midA, aLines, prevEnd, curStart)
-				}
-			}
-			if e.aEnd > e.aStart {
-				buf = appendSpanLines(buf, '-', midA, aLines, int(e.aStart), int(e.aEnd))
-			}
-			if e.bEnd > e.bStart {
-				buf = appendSpanLines(buf, '+', midB, bLines, int(e.bStart), int(e.bEnd))
-			}
-		}
+		out.appendEdits(midA, midB, aLines, bLines, edits[g:gEnd+1])
 
 		if trailInner > 0 {
-			buf = appendSpanLines(buf, ' ', midA, aLines, int(last.aEnd), int(last.aEnd)+trailInner)
+			out.appendSpanLines(' ', midA, aLines, int(last.aEnd), int(last.aEnd)+trailInner)
 		}
 		if trailFromMid > 0 {
-			buf = appendPrefixedLines(buf, ' ', prefixLinesOf(trailMidStr, trailMidAvail, trailFromMid))
+			out.appendPrefixedLines(' ', prefixLinesOf(trailMidStr, trailMidAvail, trailFromMid))
 		}
 		if trailFromSuf > 0 {
-			buf = appendPrefixedLines(buf, ' ', prefixLinesOf(trailSufStr, trailSufAvail, trailFromSuf))
+			out.appendPrefixedLines(' ', prefixLinesOf(trailSufStr, trailSufAvail, trailFromSuf))
 		}
 
 		g = gEnd + 1
 	}
-	return buf
 }
 
 func commonPrefixBytes(a, b string) int {
@@ -1761,9 +1742,17 @@ func bytesToString(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
-// appendHeader appends "--- ...\n+++ ...\n" with exact Go %q quoting for file
-// paths and unquoted "/dev/null" for created/deleted files.
-func appendHeader(buf []byte, name string, had, has bool) []byte {
+// diffOutput owns its byte slice. Once a write would exceed the budget, keep
+// the exact prefix and stop emitting. Filling the budget exactly is allowed.
+type diffOutput struct {
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+// start writes the file headers with Go %q quoting and unquoted /dev/null.
+func (out *diffOutput) start(estimate int, name string, had, has bool) {
+	buf := make([]byte, 0, min(estimate, out.limit))
 	buf = append(buf, "--- "...)
 	if !had {
 		buf = append(buf, "/dev/null"...)
@@ -1776,7 +1765,17 @@ func appendHeader(buf []byte, name string, had, has bool) []byte {
 	} else {
 		buf = appendQuotedPrefixed(buf, "b/", name)
 	}
-	return append(buf, '\n')
+	out.finishHeader(append(buf, '\n'))
+}
+
+// Headers use strconv's append functions. A long quoted filename can exceed
+// the remaining budget on its own, so detach the retained prefix in that case.
+func (out *diffOutput) finishHeader(buf []byte) {
+	if len(buf) > out.limit {
+		out.truncated = true
+		buf = slices.Clone(buf[:out.limit])
+	}
+	out.buf = buf
 }
 
 func appendQuotedPrefixed(dst []byte, prefix, name string) []byte {
@@ -1788,8 +1787,11 @@ func appendQuotedPrefixed(dst []byte, prefix, name string) []byte {
 	return dst[:len(dst)-1]
 }
 
-func appendHunkHeader(buf []byte, oldStart, oldCount, newStart, newCount int) []byte {
-	buf = append(buf, "@@ -"...)
+func (out *diffOutput) appendHunkHeader(oldStart, oldCount, newStart, newCount int) {
+	if out.truncated {
+		return
+	}
+	buf := append(out.buf, "@@ -"...)
 	buf = strconv.AppendInt(buf, int64(oldStart), 10)
 	buf = append(buf, ',')
 	buf = strconv.AppendInt(buf, int64(oldCount), 10)
@@ -1797,36 +1799,59 @@ func appendHunkHeader(buf []byte, oldStart, oldCount, newStart, newCount int) []
 	buf = strconv.AppendInt(buf, int64(newStart), 10)
 	buf = append(buf, ',')
 	buf = strconv.AppendInt(buf, int64(newCount), 10)
-	return append(buf, " @@\n"...)
+	out.finishHeader(append(buf, " @@\n"...))
 }
 
-func appendPrefixedLines(buf []byte, prefix byte, text string) []byte {
-	pos := 0
-	for pos < len(text) {
-		nl := strings.IndexByte(text[pos:], '\n')
-		buf = append(buf, prefix)
-		if nl < 0 {
-			buf = append(buf, text[pos:]...)
-			return append(buf, "\n\\ No newline at end of file\n"...)
-		}
-		end := pos + nl + 1
-		buf = append(buf, text[pos:end]...)
-		pos = end
+func (out *diffOutput) appendText(text string) {
+	if remaining := out.limit - len(out.buf); len(text) > remaining {
+		text = text[:remaining]
+		out.truncated = true
 	}
-	return buf
+	out.buf = append(out.buf, text...)
 }
 
-func appendSpanLines(buf []byte, prefix byte, text string, spans []lineSpan, start, end int) []byte {
-	for i := start; i < end; i++ {
+func (out *diffOutput) appendLine(prefix byte, line string) {
+	if len(out.buf) == out.limit {
+		out.truncated = true
+		return
+	}
+	out.buf = append(out.buf, prefix)
+	out.appendText(line)
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		out.appendText("\n\\ No newline at end of file\n")
+	}
+}
+
+func (out *diffOutput) appendPrefixedLines(prefix byte, text string) {
+	if out.truncated {
+		return
+	}
+	for line := range strings.Lines(text) {
+		out.appendLine(prefix, line)
+		if out.truncated {
+			return
+		}
+	}
+}
+
+func (out *diffOutput) appendSpanLines(prefix byte, text string, spans []lineSpan, start, end int) {
+	for i := start; i < end && !out.truncated; i++ {
 		sp := spans[i]
-		line := text[sp.start:sp.end]
-		buf = append(buf, prefix)
-		buf = append(buf, line...)
-		if line[len(line)-1] != '\n' {
-			buf = append(buf, "\n\\ No newline at end of file\n"...)
-		}
+		out.appendLine(prefix, text[sp.start:sp.end])
 	}
-	return buf
+}
+
+func (out *diffOutput) appendEdits(midA, midB string, aLines, bLines []lineSpan, edits []editSpan) {
+	for i, e := range edits {
+		if out.truncated {
+			return
+		}
+		if i > 0 {
+			out.appendSpanLines(' ', midA, aLines, int(edits[i-1].aEnd), int(e.aStart))
+		}
+		out.appendSpanLines('-', midA, aLines, int(e.aStart), int(e.aEnd))
+		out.appendSpanLines('+', midB, bLines, int(e.bStart), int(e.bEnd))
+	}
 }
 
 func countLines(s string) int {
@@ -1840,7 +1865,7 @@ func countLines(s string) int {
 	return c
 }
 
-func unifiedDiffSingleSide(name, before, after string, had, has bool) string {
+func (out *diffOutput) unifiedDiffSingleSide(name, before, after string, had, has bool) {
 	var body string
 	var prefix byte
 	var oldStart, oldCount, newStart, newCount int
@@ -1860,20 +1885,18 @@ func unifiedDiffSingleSide(name, before, after string, had, has bool) string {
 	}
 
 	est := len(name)*2 + 80 + len(body) + max(oldCount, newCount) + 32
-	buf := make([]byte, 0, est)
-	buf = appendHeader(buf, name, had, has)
-	buf = appendHunkHeader(buf, oldStart, oldCount, newStart, newCount)
-	buf = appendPrefixedLines(buf, prefix, body)
-	return bytesToString(buf)
+	out.start(est, name, had, has)
+	out.appendHunkHeader(oldStart, oldCount, newStart, newCount)
+	out.appendPrefixedLines(prefix, body)
 }
 
-func emitSingleMiddleEdit(
+func (out *diffOutput) emitSingleMiddleEdit(
 	name string, had, has bool,
 	prefixLines int,
 	prefixCtx string, prefixCtxCount int,
 	midA, midB string,
 	suffixCtx string, suffixCtxCount int,
-) string {
+) {
 	oldMidCount := countLines(midA)
 	newMidCount := countLines(midB)
 
@@ -1889,18 +1912,16 @@ func emitSingleMiddleEdit(
 	}
 
 	est := len(name)*2 + 128 + len(prefixCtx) + len(midA) + len(midB) + len(suffixCtx) + oldCount + newCount + 64
-	buf := make([]byte, 0, est)
-	buf = appendHeader(buf, name, had, has)
-	buf = appendHunkHeader(buf, oldStart, oldCount, newStart, newCount)
-	buf = appendPrefixedLines(buf, ' ', prefixCtx)
+	out.start(est, name, had, has)
+	out.appendHunkHeader(oldStart, oldCount, newStart, newCount)
+	out.appendPrefixedLines(' ', prefixCtx)
 	if len(midA) > 0 {
-		buf = appendPrefixedLines(buf, '-', midA)
+		out.appendPrefixedLines('-', midA)
 	}
 	if len(midB) > 0 {
-		buf = appendPrefixedLines(buf, '+', midB)
+		out.appendPrefixedLines('+', midB)
 	}
-	buf = appendPrefixedLines(buf, ' ', suffixCtx)
-	return bytesToString(buf)
+	out.appendPrefixedLines(' ', suffixCtx)
 }
 
 // suffixLinesOf returns the last want lines of prefixCtx (which has total lines
@@ -2004,17 +2025,16 @@ func estimateHunksBytes(
 	return est
 }
 
-func appendHunks(
-	buf []byte,
+func (out *diffOutput) appendHunks(
 	aBaseLine, bBaseLine int,
 	prefixCtx string, prefixCtxCount int,
 	midA, midB string,
 	aLines, bLines []lineSpan,
 	edits []editSpan,
 	suffixCtx string, suffixCtxCount int,
-) []byte {
+) {
 	nA := len(aLines)
-	for g := 0; g < len(edits); {
+	for g := 0; g < len(edits) && !out.truncated; {
 		gEnd := g
 		for gEnd+1 < len(edits) && int(edits[gEnd+1].aStart-edits[gEnd].aEnd) <= 2*diffContextLines {
 			gEnd++
@@ -2042,40 +2062,24 @@ func appendHunks(
 			newStart--
 		}
 
-		buf = appendHunkHeader(buf, oldStart, oldCount, newStart, newCount)
+		out.appendHunkHeader(oldStart, oldCount, newStart, newCount)
 
 		if leadPre > 0 {
-			buf = appendPrefixedLines(buf, ' ', suffixLinesOf(prefixCtx, prefixCtxCount, leadPre))
+			out.appendPrefixedLines(' ', suffixLinesOf(prefixCtx, prefixCtxCount, leadPre))
 		}
 		if leadMid > 0 {
-			buf = appendSpanLines(buf, ' ', midA, aLines, int(first.aStart)-leadMid, int(first.aStart))
+			out.appendSpanLines(' ', midA, aLines, int(first.aStart)-leadMid, int(first.aStart))
 		}
 
-		for i := g; i <= gEnd; i++ {
-			e := edits[i]
-			if i > g {
-				prevEnd := int(edits[i-1].aEnd)
-				curStart := int(e.aStart)
-				if curStart > prevEnd {
-					buf = appendSpanLines(buf, ' ', midA, aLines, prevEnd, curStart)
-				}
-			}
-			if e.aEnd > e.aStart {
-				buf = appendSpanLines(buf, '-', midA, aLines, int(e.aStart), int(e.aEnd))
-			}
-			if e.bEnd > e.bStart {
-				buf = appendSpanLines(buf, '+', midB, bLines, int(e.bStart), int(e.bEnd))
-			}
-		}
+		out.appendEdits(midA, midB, aLines, bLines, edits[g:gEnd+1])
 
 		if trailMid > 0 {
-			buf = appendSpanLines(buf, ' ', midA, aLines, int(last.aEnd), int(last.aEnd)+trailMid)
+			out.appendSpanLines(' ', midA, aLines, int(last.aEnd), int(last.aEnd)+trailMid)
 		}
 		if trailSuf > 0 {
-			buf = appendPrefixedLines(buf, ' ', prefixLinesOf(suffixCtx, suffixCtxCount, trailSuf))
+			out.appendPrefixedLines(' ', prefixLinesOf(suffixCtx, suffixCtxCount, trailSuf))
 		}
 
 		g = gEnd + 1
 	}
-	return buf
 }

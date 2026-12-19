@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"iter"
 	"math"
 	"os"
 	"os/signal"
@@ -1204,28 +1205,40 @@ func autonomousReasoningRows(details store.AutonomousDetails, rows, width int, c
 	if reasoning == "" {
 		return []string{dashboardPaint(color, ansiDim, dashboardTruncate("  Waiting for the model's first words.", width))}
 	}
-	wrapped := wrapAutonomousText(reasoning, width-2)
-	if len(wrapped) > rows {
-		wrapped = wrapped[len(wrapped)-rows:]
+	if rows <= 0 {
+		return nil
 	}
-	lines := make([]string, 0, len(wrapped))
-	for _, line := range wrapped {
-		lines = append(lines, "  "+line)
+	tail := make([]string, rows)
+	total := 0
+	for line := range autonomousTextLines(reasoning, width-2) {
+		tail[total%rows] = line
+		total++
+	}
+	lines := make([]string, 0, min(rows, total))
+	for i := max(0, total-rows); i < total; i++ {
+		lines = append(lines, "  "+tail[i%rows])
 	}
 	return lines
 }
 
-// wrapAutonomousText wraps by word and keeps the model's line breaks, but not its
-// blank lines, which waste rows on a small screen.
-func wrapAutonomousText(text string, width int) []string {
-	var lines []string
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(dashboardText(line))
-		if line != "" {
-			lines = append(lines, jobViewWrapLine(line, max(8, width))...)
+// autonomousTextLines wraps by word and keeps the model's line breaks, but
+// skips blank lines, which waste rows on a small screen.
+func autonomousTextLines(text string, width int) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for text != "" {
+			var line string
+			line, text, _ = strings.Cut(text, "\n")
+			line = dashboardText(line)
+			if line == "" {
+				continue
+			}
+			for wrapped := range jobViewWrappedLines(line, max(8, width)) {
+				if !yield(wrapped) {
+					return
+				}
+			}
 		}
 	}
-	return lines
 }
 
 // autonomousVisibleJobs picks what fits, with work in progress first, and keeps
@@ -1269,11 +1282,17 @@ func autonomousOutcomeLines(session store.AutonomousSession, width, maxLines int
 	} else {
 		return nil
 	}
-	wrapped := wrapAutonomousText(text, width)
+	maxLines = max(1, maxLines)
+	var wrapped []string
+	for line := range autonomousTextLines(text, width) {
+		wrapped = append(wrapped, line)
+		if len(wrapped) > maxLines {
+			break
+		}
+	}
 	if len(wrapped) == 0 {
 		return nil
 	}
-	maxLines = max(1, maxLines)
 	if len(wrapped) > maxLines {
 		wrapped = wrapped[:maxLines]
 		last := wrapped[maxLines-1]
@@ -1339,7 +1358,7 @@ func renderAutonomousScreenCore(
 	if details.Session.ID != "" {
 		head = append(head, dashboardTruncate("Goal: "+dashboardText(details.Session.Goal), width))
 		head = append(head, dashboardPaint(color, ansiDim, dashboardTruncate(autonomousSessionSettings(details.Session), width)))
-		for _, line := range wrapAutonomousText(autonomousStats(details, now), width) {
+		for line := range autonomousTextLines(autonomousStats(details, now), width) {
 			head = append(head, dashboardPaint(color, ansiBold, line))
 		}
 		if plan := dashboardText(details.Session.Plan); plan != "" && height >= 30 {
@@ -1441,60 +1460,68 @@ func renderAutonomousReasoningAt(
 ) string {
 	width = max(32, width)
 	height = max(12, height)
-	lines := []string{
-		dashboardPaint(color, ansiBold+ansiCyan, dashboardTruncate("Orchestrator reasoning · "+autonomousStats(details, now), width)),
-		dashboardPaint(color, ansiDim, strings.Repeat("─", width)),
-	}
-	if plan := strings.TrimSpace(details.Session.Plan); plan != "" {
-		lines = append(lines, dashboardPaint(color, ansiBold, "Current plan"))
-		for _, line := range wrapAutonomousText(plan, width-2) {
-			lines = append(lines, "  "+line)
+	rows := newDashboardRows(height, func(rows *dashboardRows) {
+		addText := func(text, style string) bool {
+			if !color {
+				style = ""
+			}
+			wrote := false
+			for line := range autonomousTextLines(text, width-2) {
+				rows.add(dashboardRow{text: line, style: style, indent: true})
+				wrote = true
+				if rows.done() {
+					break
+				}
+			}
+			return wrote
 		}
-		lines = append(lines, "")
-	}
-	if len(details.Turns) == 0 {
-		lines = append(lines, dashboardPaint(color, ansiDim, "The orchestrator hasn't started yet."))
-	}
-	for _, turn := range details.Turns {
-		end := now
-		if turn.FinishedAt != nil {
-			end = *turn.FinishedAt
+		rows.line(dashboardPaint(color, ansiBold+ansiCyan, dashboardTruncate("Orchestrator reasoning · "+autonomousStats(details, now), width)))
+		rows.line(dashboardPaint(color, ansiDim, strings.Repeat("─", width)))
+		if plan := strings.TrimSpace(details.Session.Plan); plan != "" {
+			rows.line(dashboardPaint(color, ansiBold, "Current plan"))
+			addText(plan, "")
+			rows.line("")
 		}
-		heading := fmt.Sprintf("Turn %d · %s · %s", turn.Turn, turn.StartedAt.Local().Format("15:04:05"), autonomousDuration(end.Sub(turn.StartedAt)))
-		if turn.Trigger != "" {
-			heading += " · " + dashboardText(turn.Trigger)
+		if len(details.Turns) == 0 {
+			rows.line(dashboardPaint(color, ansiDim, "The orchestrator hasn't started yet."))
 		}
-		lines = append(lines, dashboardPaint(color, ansiBold, dashboardTruncate(heading, width)))
-		reasoning := wrapAutonomousText(turn.Reasoning, width-2)
-		for _, line := range reasoning {
-			lines = append(lines, "  "+line)
+		for _, turn := range details.Turns {
+			if rows.done() {
+				return
+			}
+			end := now
+			if turn.FinishedAt != nil {
+				end = *turn.FinishedAt
+			}
+			heading := fmt.Sprintf("Turn %d · %s · %s", turn.Turn, turn.StartedAt.Local().Format("15:04:05"), autonomousDuration(end.Sub(turn.StartedAt)))
+			if turn.Trigger != "" {
+				heading += " · " + dashboardText(turn.Trigger)
+			}
+			rows.line(dashboardPaint(color, ansiBold, dashboardTruncate(heading, width)))
+			hasReasoning := addText(turn.Reasoning, "")
+			switch {
+			case turn.Outcome != "":
+				rows.line(dashboardPaint(color, ansiCyan, dashboardTruncate("  → "+dashboardText(turn.Outcome), width)))
+			case details.Session.Terminal() || turn.FinishedAt != nil:
+			case turn.DecisionBytes > 0:
+				rows.line(dashboardPaint(color, ansiDim, "  Writing its plan and job assignments · "+autonomousBytes(turn.DecisionBytes)))
+			case !hasReasoning:
+				rows.line(dashboardPaint(color, ansiDim, "  Waiting for the model's first words."))
+			}
+			rows.line("")
 		}
-		switch {
-		case turn.Outcome != "":
-			lines = append(lines, dashboardPaint(color, ansiCyan, dashboardTruncate("  → "+dashboardText(turn.Outcome), width)))
-		case details.Session.Terminal() || turn.FinishedAt != nil:
-		case turn.DecisionBytes > 0:
-			lines = append(lines, dashboardPaint(color, ansiDim, "  Writing its plan and job assignments · "+autonomousBytes(turn.DecisionBytes)))
-		case len(reasoning) == 0:
-			lines = append(lines, dashboardPaint(color, ansiDim, "  Waiting for the model's first words."))
+		if errText := strings.TrimSpace(details.Session.Error); errText != "" {
+			rows.line(dashboardPaint(color, ansiBold+ansiRed, "Session error"))
+			addText(errText, ansiRed)
+			rows.line("")
+		} else if summary := strings.TrimSpace(details.Session.Summary); summary != "" {
+			rows.line(dashboardPaint(color, ansiBold+ansiGreen, "Session summary"))
+			addText(summary, ansiGreen)
+			rows.line("")
 		}
-		lines = append(lines, "")
-	}
-	if errText := strings.TrimSpace(details.Session.Error); errText != "" {
-		lines = append(lines, dashboardPaint(color, ansiBold+ansiRed, "Session error"))
-		for _, line := range wrapAutonomousText(errText, width-2) {
-			lines = append(lines, dashboardPaint(color, ansiRed, "  "+line))
-		}
-		lines = append(lines, "")
-	} else if summary := strings.TrimSpace(details.Session.Summary); summary != "" {
-		lines = append(lines, dashboardPaint(color, ansiBold+ansiGreen, "Session summary"))
-		for _, line := range wrapAutonomousText(summary, width-2) {
-			lines = append(lines, dashboardPaint(color, ansiGreen, "  "+line))
-		}
-		lines = append(lines, "")
-	}
+	})
 	footer := dashboardPaint(color, ansiDim, dashboardTruncate("t or Esc back · ↑/↓ PgUp/PgDn or scroll to read", width)) + "\n"
-	return fitAutonomousFrame(scroll.fit(strings.Join(lines, "\n")+"\n", footer, width, height, color)+"\n", height)
+	return scroll.fitRows(rows.total, rows.window, footer, width, height, color) + "\n"
 }
 
 // renderAutonomousJob shows who is doing what, and for how long.

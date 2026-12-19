@@ -432,7 +432,7 @@ func inspectAndCaptureFile(
 		Device:             dev,
 	}
 	if !binary {
-		out.Text = slab.allocString(data)
+		out.Text = slab.captureText(data, prev)
 	}
 	return fileResult{
 		file:       out,

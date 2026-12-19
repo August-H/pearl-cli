@@ -21,6 +21,7 @@ const (
 	stmtCountJobs
 	stmtAppendEvent
 	stmtEventsAfter
+	stmtEventRowsAfter
 	stmtEventsOfTypeSparse
 	stmtEventsOfTypeAll
 	stmtLoadTranscript
@@ -134,14 +135,18 @@ SELECT row_data FROM (
 LIMIT ?)`,
 	stmtCountJobs:   `SELECT COUNT(*) FROM jobs WHERE archived_at IS NULL AND status = ?`,
 	stmtAppendEvent: `INSERT INTO events(job_id, type, data, created_at) VALUES (?, ?, ?, ?)`,
-	stmtEventsAfter: `SELECT COALESCE(group_concat(row_data, ''), '') FROM (
-SELECT concat(
+	// Transfer a page of short deltas in one SQLite call. A NULL row
+	// signals that we need the incremental path to bound decoded bytes.
+	stmtEventsAfter: `SELECT count(*), CASE WHEN count(row_data) = count(*) THEN group_concat(row_data, '') END FROM (
+SELECT CASE WHEN typeof(data) = 'text' AND octet_length(data) <= 256 THEN concat(
     sequence,':',
     octet_length(type),':',type,
-    CASE WHEN typeof(data)='blob' THEN concat('B',octet_length(data)*2,':',hex(data)) ELSE concat('T',octet_length(data),':',data) END,
+    'T',octet_length(data),':',data,
     octet_length(created_at),':',created_at
-) AS row_data
+) END AS row_data
 FROM events WHERE job_id = ? AND sequence > ? ORDER BY sequence LIMIT ?)`,
+	stmtEventRowsAfter: `SELECT sequence, type, data, created_at
+FROM events WHERE job_id = ? AND sequence > ? ORDER BY sequence LIMIT ?`,
 	stmtEventsOfTypeSparse: `SELECT COALESCE(group_concat(row_data, ''), '') FROM (
 SELECT concat(
     sequence,':',

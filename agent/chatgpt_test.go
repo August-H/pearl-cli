@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func configureTestChatGPT(t *testing.T) {
+func configureTestChatGPT(t testing.TB) {
 	t.Helper()
 	directory := t.TempDir()
 	t.Setenv("PEARL_CONFIG_DIR", directory)
@@ -23,6 +23,39 @@ func configureTestChatGPT(t *testing.T) {
 	data, _ := json.Marshal(map[string]any{"active_client_id": "oaiapp_test", "accounts": []any{map[string]any{"client_id": "oaiapp_test", "access_token": "chatgpt-secret", "scopes": "resource.invoke chatgpt.tokens.use.direct", "expires_at": time.Now().Add(time.Hour)}}})
 	if err := os.WriteFile(filepath.Join(directory, "chatgpt.json"), data, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func BenchmarkChatGPTStreaming(b *testing.B) {
+	configureTestChatGPT(b)
+	ctx := WithChatGPT(b.Context())
+	const delta = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thought \"}\n\n"
+	const done = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+	for _, tc := range []struct {
+		name       string
+		fragments  int
+		replaySize int
+	}{
+		{"Reasoning", 4096, 0},
+		{"Replay", 0, 2 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := strings.Repeat(delta, tc.fragments) +
+				`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"` +
+				strings.Repeat("x", tc.replaySize) + "\"}}\n\n" +
+				`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"text":"done"}]}}` + "\n\n" + done
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			wantReasoning := strings.Repeat("thought ", tc.fragments)
+			b.ReportAllocs()
+			for b.Loop() {
+				msg, err := requestChatGPTCompletion(ctx, client, "account-model", nil, nil, nil)
+				if err != nil || msg.Content != "done" || msg.Reasoning != wantReasoning || len(msg.ResponsesOutput) != 2 {
+					b.Fatalf("incorrect streamed response, err = %v", err)
+				}
+			}
+		})
 	}
 }
 
