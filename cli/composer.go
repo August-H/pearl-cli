@@ -160,6 +160,16 @@ func (buffer *composerBuffer) move(action string, width int) bool {
 			_, size := utf8.DecodeRuneInString(buffer.text[buffer.cursor:])
 			buffer.cursor += size
 		}
+	case "draft_start": // Ctrl+Home.
+		if buffer.text == "" {
+			return false
+		}
+		buffer.cursor = 0
+	case "draft_end": // Ctrl+End.
+		if buffer.text == "" {
+			return false
+		}
+		buffer.cursor = len(buffer.text)
 	case "home":
 		if buffer.text == "" {
 			return false
@@ -323,6 +333,10 @@ func dashboardEscapeAction(sequence string) (string, bool) {
 		return "home", true
 	case "\x1b[57357u":
 		return "end", true
+	case "\x1b[1;5H", "\x1b[1;5~", "\x1b[7;5~", "\x1b[57356;5u":
+		return "draft_start", true
+	case "\x1b[1;5F", "\x1b[4;5~", "\x1b[8;5~", "\x1b[57357;5u":
+		return "draft_end", true
 	}
 	return jobViewEscapeAction(sequence)
 }
