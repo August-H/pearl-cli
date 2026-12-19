@@ -283,6 +283,84 @@ func TestJobsListFilterAndEscapeClearOrder(t *testing.T) {
 	}
 }
 
+func TestJobsListFilterFindsJobsInVisibleFolders(t *testing.T) {
+	jobs, folders := testFolderBoard()
+	jobs = append(jobs, store.Job{ID: "remote", Folder: "elsewhere", WorkspaceRoot: "/other", Prompt: "write"})
+	state := newJobsListState(jobs, jobsListMode{
+		title: "Pearl", allowActions: true, workspace: "/work/site", folders: folders,
+	})
+	now := time.Now()
+	if frame := state.screen(80, 10, false).Frame; !strings.Contains(frame, "/ filter") {
+		t.Fatalf("missing filter shortcut on a folder row:\n%s", frame)
+	}
+	state.handle('/', "", now)
+	if frame := state.screen(80, 10, false).Frame; !strings.Contains(frame, "includes jobs in folders") {
+		t.Fatalf("missing filter scope hint:\n%s", frame)
+	}
+	for _, ch := range "write" {
+		state.handle(ch, "", now)
+	}
+	if got := strings.Join(entryNames(state.entries), ","); got != "docs-one" {
+		t.Fatalf("workspace matches = %s", got)
+	}
+	if frame := state.screen(80, 10, false).Frame; !strings.Contains(frame, "[docs] write") {
+		t.Fatalf("missing folder context:\n%s", frame)
+	}
+	state.handle('\r', "", now)
+	if result, done, _ := state.handle('\r', "", now); !done || result.JobID != "docs-one" {
+		t.Fatalf("opening a nested match = %+v, done=%v", result, done)
+	}
+	state.handle(escapeKey, "", now)
+	if got := strings.Join(entryNames(state.entries), ","); got != "docs/,loose-job,orphan" {
+		t.Fatalf("clearing filter left folders expanded: %s", got)
+	}
+	state.handle('\r', "", now)
+	for _, ch := range "/fix" {
+		state.handle(ch, "", now)
+	}
+	if len(state.entries) != 0 || state.openFolder != "docs" {
+		t.Fatalf("search inside docs escaped the folder: %v", entryNames(state.entries))
+	}
+
+	all := newJobsListState(jobs, jobsListMode{showWorkspace: true, folders: folders})
+	for _, ch := range "/write" {
+		all.handle(ch, "", now)
+	}
+	if got := strings.Join(entryNames(all.entries), ","); got != "docs-one,remote" {
+		t.Fatalf("all-workspace matches = %s", got)
+	}
+}
+
+func TestJobsListFolderFilterFollowsRefreshAndArchive(t *testing.T) {
+	jobs, folders := testFolderBoard()
+	state := newJobsListState(jobs, jobsListMode{
+		allowActions: true, showWorkspace: true, folders: folders,
+		archiveJob: func(string) error { return nil },
+	})
+	now := time.Now()
+	for _, ch := range "/docs pending\r" {
+		state.handle(ch, "", now)
+	}
+	if got := strings.Join(entryNames(state.entries), ","); got != "docs-one" {
+		t.Fatalf("folder and status matches = %s", got)
+	}
+	updated := append([]store.Job{{ID: "new", Folder: "docs", Status: store.JobPending}}, jobs...)
+	state.setJobs(updated, folders)
+	if entry, ok := state.current(); !ok || entry.job == nil || entry.job.ID != "docs-one" {
+		t.Fatal("refresh lost the selected folder job")
+	}
+	state.handle('d', "", now)
+	state.handle('y', "", now)
+	if got := strings.Join(entryNames(state.entries), ","); got != "new" {
+		t.Fatalf("matches after archiving = %s", got)
+	}
+	state.handle('/', "", now)
+	state.handle(21, "", now)
+	if got := strings.Join(entryNames(state.entries), ","); got != "docs/,elsewhere/,loose-job,far-job,orphan" {
+		t.Fatalf("Ctrl+U did not restore collapsed rows: %s", got)
+	}
+}
+
 func TestJobsListRefreshShiftTabAndSetJobsPreservesSelection(t *testing.T) {
 	now := time.Now()
 	jobs := []store.Job{

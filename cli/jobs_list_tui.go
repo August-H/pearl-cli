@@ -75,6 +75,7 @@ type jobsListState struct {
 	jobs           []store.Job
 	entries        []jobsListEntry
 	unfiltered     []jobsListEntry
+	filterRows     []jobsListEntry
 	openFolder     string
 	filtering      bool
 	filter         string
@@ -94,7 +95,7 @@ func newJobsListState(jobs []store.Job, mode jobsListMode) *jobsListState {
 
 func (s *jobsListState) refresh() {
 	s.entries = buildJobsListEntries(s.jobs, s.mode.folders, s.mode.workspace, s.openFolder)
-	s.unfiltered = nil
+	s.unfiltered, s.filterRows = nil, nil
 	s.applyFilter()
 }
 
@@ -102,20 +103,40 @@ func (s *jobsListState) applyFilter() {
 	tokens := strings.Fields(strings.ToLower(s.filter))
 	if len(tokens) == 0 {
 		if s.unfiltered != nil {
-			s.entries, s.unfiltered = s.unfiltered, nil
+			s.entries, s.unfiltered, s.filterRows = s.unfiltered, nil, nil
 		}
 	} else {
 		if s.unfiltered == nil {
 			s.unfiltered, s.entries = s.entries, nil
+			s.filterRows = jobsListFilterRows(s.unfiltered, s.jobs)
 		}
 		s.entries = s.entries[:0]
-		for _, entry := range s.unfiltered {
+		for _, entry := range s.filterRows {
 			if jobsListEntryMatches(entry, tokens) {
 				s.entries = append(s.entries, entry)
 			}
 		}
 	}
 	s.selected = min(max(0, s.selected), max(0, len(s.entries)-1))
+}
+
+// Keep the normal rows first, then search inside the folders visible in this
+// workspace. An open folder has no folder rows, so its search stays local.
+func jobsListFilterRows(rows []jobsListEntry, jobs []store.Job) []jobsListEntry {
+	visible := make(map[string]bool)
+	for _, row := range rows {
+		if row.isFolder() {
+			visible[row.folder.Name] = true
+		}
+	}
+	if len(visible) > 0 {
+		for i := range jobs {
+			if visible[jobs[i].Folder] {
+				rows = append(rows, jobsListEntry{job: &jobs[i]})
+			}
+		}
+	}
+	return rows
 }
 
 func jobsListEntryMatches(entry jobsListEntry, tokens []string) bool {
@@ -226,9 +247,8 @@ func (s *jobsListState) screen(width, height int, color bool) jobsListScreen {
 		quitLabel = "Esc back"
 	}
 	footer := jobsListEntriesFooter(
-		s.entries, s.selected, quitLabel, s.mode.allowActions, s.openFolder,
+		s.entries, s.selected, quitLabel+" · / filter", s.mode.allowActions, s.openFolder,
 	)
-	footer += " · / filter"
 	if s.mode.refreshJobs != nil {
 		footer += " · r refresh"
 	}
@@ -236,6 +256,9 @@ func (s *jobsListState) screen(width, height int, color bool) jobsListScreen {
 		footer = fmt.Sprintf("Archive %s? y confirm · n cancel", jobViewText(entry.job.ID))
 	} else if s.filtering {
 		footer = fmt.Sprintf("/%s█ · Enter lock · Esc clear", s.filter)
+		if s.openFolder == "" && len(s.mode.folders) > 0 {
+			footer += " · includes jobs in folders"
+		}
 	} else if s.notice != "" {
 		footer = s.notice + " · " + footer
 	}
@@ -249,6 +272,7 @@ func (s *jobsListState) screen(width, height int, color bool) jobsListScreen {
 	empty := s.emptyMessage()
 	screen := renderJobsListEntriesScreen(s.entries, width, height, s.selected, s.scroll, color, jobsListView{
 		title: title, footer: footer, empty: empty, showWorkspace: s.mode.showWorkspace,
+		showFolder: s.openFolder == "" && s.unfiltered != nil,
 	})
 	s.bodyHeight = screen.BodyHeight
 	return screen
@@ -746,6 +770,7 @@ type jobsListView struct {
 	footer        string
 	empty         string
 	showWorkspace bool
+	showFolder    bool
 }
 
 func renderJobsListEntriesScreen(
@@ -827,7 +852,7 @@ func renderJobsListEntriesScreen(
 		if entry.isFolder() {
 			writeJobsListFolderRow(&frame, entry, layout, index == selected, color)
 		} else {
-			writeJobsListRow(&frame, entry.job, layout, index == selected, color)
+			writeJobsListRow(&frame, entry.job, layout, index == selected, color, view.showFolder)
 		}
 		frame.WriteByte('\n')
 	}
@@ -1055,7 +1080,7 @@ func writeJobsListRow(
 	b *strings.Builder,
 	job *store.Job,
 	layout jobsListLayout,
-	selected, color bool,
+	selected, color, showFolder bool,
 ) {
 	prefix := "  "
 	if selected {
@@ -1087,6 +1112,9 @@ func writeJobsListRow(
 	if layout.PromptWidth > 0 {
 		b.WriteString("  ")
 		prompt := dashboardTextPrefix(job.Prompt, layout.PromptWidth+1)
+		if showFolder && job.Folder != "" {
+			prompt = "[" + dashboardText(job.Folder) + "] " + prompt
+		}
 		writeJobsListPromptCell(b, prompt, testsFailed, layout.PromptWidth, color)
 	}
 }
