@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -14,15 +15,35 @@ import (
 )
 
 func runRespond(args []string) int {
-	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-		fmt.Println("Usage: pearl respond [job-id]")
-		fmt.Println()
-		fmt.Println("  Open the answer editor for a waiting or finished job.")
-		fmt.Println("  With no job ID, opens the waiting job in this workspace if there is one.")
-		return 0
+	if len(args) == 1 && args[0] == "help" {
+		args = []string{"--help"}
 	}
+	flags := flag.NewFlagSet("respond", flag.ContinueOnError)
+	flags.SetOutput(flagOutput(args))
+	detach := flags.Bool("detach", false, "return after the daemon accepts the response")
+	flags.Usage = func() {
+		fmt.Fprintln(flags.Output(), `Usage: pearl respond [--detach] [job-id]
+
+Answer a paused job or send a follow-up to a finished job.
+Omit the job ID when exactly one job is waiting in this workspace.
+Use the editor or pipe a multiline answer on stdin (up to 1 MB).
+
+By default, Pearl streams the job's output. Use --detach to return
+as soon as the daemon accepts the response. Use pearl attach <job-id>
+to watch the job later.
+
+  pearl respond
+  echo "Use blue" | pearl respond --detach design-review`)
+	}
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	args = flags.Args()
 	if len(args) > 1 {
-		fmt.Fprintln(os.Stderr, "Usage: pearl respond [job-id]")
+		flags.Usage()
 		return 2
 	}
 
@@ -77,13 +98,15 @@ func runRespond(args []string) int {
 		}
 	} else {
 		// Piped input supports scripts and preserves multiline answers.
-		fmt.Fprintf(os.Stdout, "Job: %s\n%s\nAnswer: ", job.ID, responseQuestion(job))
+		if !*detach {
+			fmt.Fprintf(os.Stdout, "Job: %s\n%s\nAnswer: ", job.ID, responseQuestion(job))
+		}
 		answer, err = readResponse(os.Stdin)
 	}
 	if err != nil {
 		return printError("Respond", err)
 	}
-	return respondWithClient(client, job.ID, answer)
+	return respondWithClient(client, job.ID, answer, *detach)
 }
 
 func selectWaitingRespondJob(jobs []store.Job, workspace string, errOut io.Writer) (store.Job, bool) {

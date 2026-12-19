@@ -35,6 +35,65 @@ func TestRespondResumesWaitingJobWithMultilineAnswer(t *testing.T) {
 	waitForTestJobStatus(t, client, job.ID, store.JobCompleted)
 }
 
+func TestRespondDetachQueuesAnswerAndFollowUpWithoutStreaming(t *testing.T) {
+	client := startTestDaemon(t, perJobAskRunner{})
+	directory := t.TempDir()
+	t.Chdir(directory)
+	ctx := context.Background()
+	job, err := client.submitNamed(ctx, "design & review", "pick a color", directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.startJob(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitForTestJobStatus(t, client, job.ID, store.JobWaitingInput)
+
+	setRespondTestInput(t, "  \n")
+	stderr, code := captureTestStderr(t, func() int { return Run([]string{"respond", "--detach"}) })
+	if code != 1 || !strings.Contains(stderr, "answer cannot be empty") {
+		t.Fatalf("empty detached answer exit=%d stderr=%q", code, stderr)
+	}
+
+	for _, tc := range []struct {
+		args   []string
+		answer string
+	}{
+		{[]string{"respond", "--detach"}, "Blue\nUse a light shade."},
+		{[]string{"respond", "--detach", job.ID}, "Also update the icon."},
+	} {
+		setRespondTestInput(t, tc.answer+"\n")
+		output, code := captureTestStdout(t, func() int { return Run(tc.args) })
+		want := job.ID + ": queued\nAttach: " + shellJobHint("attach", job.ID) + "\n"
+		if code != 0 || output != want {
+			t.Fatalf("%v exit=%d output=%q, want %q", tc.args, code, output, want)
+		}
+		waitForTestJobStatus(t, client, job.ID, store.JobCompleted)
+		finished, err := client.job(ctx, job.ID)
+		if err != nil || finished.Result != "continued with "+tc.answer {
+			t.Fatalf("%v result=%q err=%v", tc.args, finished.Result, err)
+		}
+	}
+}
+
+func TestRespondHelpAndInvalidArguments(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", t.TempDir())
+	for _, args := range [][]string{{"respond", "--help"}, {"help", "respond"}, {"respond", "help"}} {
+		output, code := captureTestStdout(t, func() int { return Run(args) })
+		for _, want := range []string{"pearl respond [--detach] [job-id]", "stdin", "pearl attach"} {
+			if code != 0 || !strings.Contains(output, want) {
+				t.Fatalf("%v exit=%d missing %q in %q", args, code, want, output)
+			}
+		}
+	}
+	for _, args := range [][]string{{"respond", "--unknown"}, {"respond", "--detach", "a", "b"}} {
+		stderr, code := captureTestStderr(t, func() int { return Run(args) })
+		if code != 2 || !strings.Contains(stderr, "Usage: pearl respond") {
+			t.Fatalf("%v exit=%d stderr=%q", args, code, stderr)
+		}
+	}
+}
+
 func TestResponseEditorEditingAndSubmission(t *testing.T) {
 	editor := &responseEditor{}
 	if submit, cancel := editor.handleKey('\r'); submit || cancel || editor.notice == "" {
@@ -361,7 +420,7 @@ func (perJobAskRunner) Run(
 	events agent.EventSink,
 	state agent.CheckpointStore,
 ) (string, error) {
-	response, found, err := state.LoadUserInputResponse(ctx, job.ID, "ask")
+	response, found, err := state.LoadUserInputResponse(ctx, job.ID, job.InputToolCallID)
 	if err != nil {
 		return "", err
 	}

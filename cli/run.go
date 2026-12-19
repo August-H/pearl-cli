@@ -50,7 +50,7 @@ Usage:
   pearl archive [--all]                                    List archived jobs
   pearl dashboard                                          Watch and control active jobs
   pearl attach <job-id>                                    Stream a job's output
-  pearl respond <job-id>                                   Open the answer editor
+  pearl respond [--detach] [job-id]                        Answer a paused job or send a follow-up
   pearl cancel <job-id>                                    Cancel a job
   pearl retry <job-id>                                     Retry a finished job and stream its output
   pearl status                                             Show daemon and queue status
@@ -835,10 +835,10 @@ func respondToJob(jobID, response string) int {
 	if err != nil {
 		return printError("Respond", err)
 	}
-	return respondWithClient(client, jobID, response)
+	return respondWithClient(client, jobID, response, false)
 }
 
-func respondWithClient(client *daemonClient, jobID, response string) int {
+func respondWithClient(client *daemonClient, jobID, response string, detach bool) int {
 	job, eventSequence, err := client.respondToJob(
 		context.Background(), jobID, response,
 	)
@@ -846,6 +846,10 @@ func respondWithClient(client *daemonClient, jobID, response string) int {
 		return printError("Respond", err)
 	}
 	fmt.Printf("%s: %s\n", job.ID, job.Status)
+	if detach {
+		fmt.Printf("Attach: %s\n", shellJobHint("attach", job.ID))
+		return 0
+	}
 	return attachWithClientAfter(client, job.ID, eventSequence)
 }
 
