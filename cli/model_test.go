@@ -43,6 +43,7 @@ func TestDashboardModelCommandUsesPickerOnlyForBrowsing(t *testing.T) {
 		{nil, true, false},
 		{[]string{"--refresh"}, true, true},
 		{[]string{"--list"}, false, false},
+		{[]string{"--search", "opus"}, false, false},
 		{[]string{"--set", "custom/model"}, false, false},
 		{[]string{"--refresh", "--list"}, false, false},
 		{[]string{"--bogus"}, false, false},
@@ -271,6 +272,61 @@ func TestModelListPrintsEveryLab(t *testing.T) {
 	for _, want := range []string{"Current: opus", "Anthropic", "* opus   Opus 5.5", "  haiku  Haiku 5.5", "OpenAI", "gpt-6.1-sol", "Google", "gemini-3.8-flash-high"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("missing %q:\n%s", want, output)
+		}
+	}
+}
+
+func TestModelHelpShowsSearchExample(t *testing.T) {
+	output, code := captureTestStdout(t, func() int { return Run([]string{"model", "--help"}) })
+	if code != 0 || !strings.Contains(output, `pearl model --search "flash high"`) {
+		t.Fatalf("model help = %d %q", code, output)
+	}
+}
+
+func TestModelSearchListsMatchingModelsWithoutChangingSelection(t *testing.T) {
+	writeModelTestSettings(t, `{"provider":"claude","claude_model":"opus"}`)
+	saveTestModelCatalogs(t, time.Minute)
+	failIfModelsLoad(t)
+
+	output, code := captureTestStdout(t, func() int { return Run([]string{"model", "--search", "5.5  OP"}) })
+	if code != 0 || !strings.Contains(output, "Current: opus") || !strings.Contains(output, "Anthropic\n* opus  Opus 5.5") {
+		t.Fatalf("search for current model = %d %q", code, output)
+	}
+	for _, hidden := range []string{"haiku", "OpenAI", "Google"} {
+		if strings.Contains(output, hidden) {
+			t.Errorf("search included %q in %q", hidden, output)
+		}
+	}
+
+	output, code = captureTestStdout(t, func() int { return Run([]string{"model", "--list", "--search=flash-high"}) })
+	if code != 0 || !strings.Contains(output, "Google\n  gemini-3.8-flash-high") || strings.Contains(output, "opus") {
+		t.Fatalf("search by ID = %d %q", code, output)
+	}
+	if currentModelID() != "opus" {
+		t.Fatal("search changed the current model")
+	}
+}
+
+func TestModelSearchNoMatchesPreservesRefreshNotice(t *testing.T) {
+	writeModelTestSettings(t, `{"provider":"claude","claude_model":"opus"}`)
+	saveTestModelCatalogs(t, time.Minute)
+	catalogs := testModelCatalogs()
+	catalogs[0].models = catalogs[0].models[1:]
+	catalogs[2].err = errors.New("server down")
+	useTestModelCatalogs(t, catalogs)
+
+	var stderr string
+	stdout, code := captureTestStdout(t, func() int {
+		var exit int
+		stderr, exit = captureTestStderr(t, func() int { return Run([]string{"model", "--search", "opus", "--refresh"}) })
+		return exit
+	})
+	if code != 1 || stdout != "" {
+		t.Fatalf("no matches = %d stdout=%q", code, stdout)
+	}
+	for _, want := range []string{`no models match "opus"`, "pearl model --list", "Couldn't load Google models: server down"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("missing %q in %q", want, stderr)
 		}
 	}
 }
@@ -622,6 +678,10 @@ func TestModelUsageErrorsExplainFlagsAndPositionalArgs(t *testing.T) {
 		{args: []string{"model", "opus"}, want: `unexpected argument "opus"; did you mean: pearl model --set opus`},
 		{args: []string{"model", "--set"}, want: "--set requires a model ID"},
 		{args: []string{"model", "--set="}, want: "Model ID cannot be empty"},
+		{args: []string{"model", "--search"}, want: "--search requires a non-empty query"},
+		{args: []string{"model", "--search=  "}, want: "--search requires a non-empty query"},
+		{args: []string{"model", "--search", "--refresh"}, want: "--search requires a non-empty query"},
+		{args: []string{"model", "--set", "opus", "--search", "op"}, want: "--search cannot be used with --set"},
 	} {
 		stderr, code := captureTestStderr(t, func() int { return Run(test.args) })
 		if code != 2 || !strings.Contains(stderr, test.want) {
