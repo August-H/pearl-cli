@@ -58,9 +58,12 @@ func TestSkillsSubcommandHelpSuggestionsAndTableFormatting(t *testing.T) {
 		{"skills", "ls", "-h"},
 		{"skills", "path", "--help"},
 		{"skills", "open", "--help"},
+		{"skills", "show", "--help"},
+		{"skill", "show", "-h"},
 	} {
 		stdout, stderr, code := captureUpdateOutput(t, func() int { return Run(args) })
-		if code != 0 || stderr != "" || !strings.Contains(stdout, "pearl skills open") || !strings.Contains(stdout, "Usage: pearl skills [open | list | path]") {
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "pearl skills open") ||
+			!strings.Contains(stdout, skillsUsage) || !strings.Contains(stdout, "pearl skills show <name>") {
 			t.Fatalf("%v: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
 		}
 	}
@@ -94,5 +97,74 @@ func TestSkillsSubcommandHelpSuggestionsAndTableFormatting(t *testing.T) {
 	stripped := strings.ReplaceAll(strings.ReplaceAll(colored.String(), ansiBold+ansiCyan, ""), ansiReset, "")
 	if stripped != plain.String() {
 		t.Fatalf("colored skills table misaligned vs plain:\ncolored(stripped)=%q\nplain=%q", stripped, plain.String())
+	}
+}
+
+func TestSkillsShowPrintsOnlyListedMarkdown(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("PEARL_CONFIG_DIR", config)
+	dir := filepath.Join(config, "skills")
+	if err := os.MkdirAll(filepath.Join(dir, "review"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const release = "---\nname: Release notes\ndescription: Summarize changes\n---\n# Steps\n\n1. Check tags.\n\tInclude fixes.\n"
+	for file, content := range map[string]string{
+		"publish.md":                        strings.ReplaceAll(release, "\n", "\r\n"),
+		filepath.Join("review", "SKILL.md"): "Check diffs.\n\x1b[31mReview tests.\x07",
+		"-draft.md":                         "Draft instructions",
+		"help.md":                           "Help instructions",
+		"README.md":                         "Not listed",
+		"../outside.md":                     "Outside the skills folder",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"skills", "show", " RELEASE Notes "}, release},
+		{[]string{"skill", "show", "review"}, "Check diffs.\n [31mReview tests. "},
+		{[]string{"skills", "show", "--", "-draft"}, "Draft instructions"},
+		{[]string{"skills", "show", "--", "help"}, "Help instructions"},
+	} {
+		stdout, stderr, code := captureUpdateOutput(t, func() int { return Run(tc.args) })
+		if code != 0 || stderr != "" || stdout != tc.want {
+			t.Fatalf("%v: code=%d stdout=%q stderr=%q", tc.args, code, stdout, stderr)
+		}
+	}
+	for _, name := range []string{"publish", "README", "../outside.md", "review/SKILL.md", "reveiw"} {
+		stdout, stderr, code := captureUpdateOutput(t, func() int { return Run([]string{"skills", "show", name}) })
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "pearl skills list") {
+			t.Fatalf("show %q: code=%d stdout=%q stderr=%q", name, code, stdout, stderr)
+		}
+		if name == "reveiw" && !strings.Contains(stderr, `Did you mean "review"?`) {
+			t.Fatalf("missing suggestion: %q", stderr)
+		}
+	}
+}
+
+func TestSkillsShowValidatesInputWithoutCreatingFolder(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("PEARL_CONFIG_DIR", config)
+	for _, args := range [][]string{
+		{"skills", "show"},
+		{"skills", "show", " "},
+		{"skills", "show", "one", "two"},
+		{"skills", "show", "--"},
+		{"skills", "show", "--bogus"},
+	} {
+		stdout, stderr, code := captureUpdateOutput(t, func() int { return Run(args) })
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "pearl skills show") {
+			t.Fatalf("%v: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+	}
+	stdout, stderr, code := captureUpdateOutput(t, func() int { return Run([]string{"skills", "show", "missing"}) })
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "pearl skills open") {
+		t.Fatalf("no saved skills: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(config, "skills")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected skills folder after show: %v", err)
 	}
 }
