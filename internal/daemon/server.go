@@ -665,19 +665,20 @@ func (s *Server) streamEvents(writer http.ResponseWriter, request *http.Request,
 		}
 		if len(events) > 0 {
 			flush()
+			// Drain the backlog immediately. A short page may have reached
+			// the decoded byte limit before the last historical event.
+			continue
 		}
-		if !liveMarked && len(events) < 200 {
+		if !liveMarked {
 			liveMarked = true
 			if _, err := fmt.Fprint(stream, "data: {\"type\":\"live\"}\n\n"); err != nil {
 				return
 			}
 			flush()
 		}
-		if len(events) == 0 {
-			status, err := s.store.JobStatus(request.Context(), jobID)
-			if err != nil || status == store.JobWaitingInput || (store.Job{Status: status}).Terminal() {
-				return
-			}
+		status, err := s.store.JobStatus(request.Context(), jobID)
+		if err != nil || status == store.JobWaitingInput || (store.Job{Status: status}).Terminal() {
+			return
 		}
 		select {
 		case <-request.Context().Done():

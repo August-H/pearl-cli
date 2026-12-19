@@ -2,6 +2,7 @@ package chatgpt
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -191,9 +191,8 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 		return result, &RequestError{Status: resp.StatusCode, Code: failure.Error.Code, Param: failure.Error.Param, RequestID: resp.Header.Get("X-Request-ID"), Cause: ResponseError(resp.StatusCode, failure.Error.Code)}
 	}
 	scanner := bufio.NewScanner(io.LimitReader(resp.Body, maxResponseStreamBytes))
-	scanner.Buffer(make([]byte, 64<<10), 8<<20)
-	var data []string
-	dataBytes := 0
+	scanner.Buffer(nil, 8<<20)
+	var data []byte
 	// ChatGPT plan streams can omit output from response.completed. Retain the
 	// completed items as they arrive so tool calls and answers are not lost.
 	items := make(map[int]json.RawMessage)
@@ -202,9 +201,13 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 		if len(data) == 0 {
 			return false, nil
 		}
-		raw := strings.Join(data, "\n")
-		data = nil
-		dataBytes = 0
+		// Each data field includes a newline, including an empty field.
+		// Reuse the scratch space for deltas but release large replay events.
+		raw := data[:len(data)-1]
+		data = data[:0]
+		if cap(data) > 64<<10 {
+			data = nil
+		}
 		var event struct {
 			Type        string          `json:"type"`
 			Delta       string          `json:"delta"`
@@ -213,7 +216,7 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 			OutputIndex int             `json:"output_index"`
 			Item        json.RawMessage `json:"item"`
 		}
-		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+		if err := json.Unmarshal(raw, &event); err != nil {
 			return false, errors.New("invalid ChatGPT response stream")
 		}
 		if event.Response.Usage != nil && (event.Type == "response.completed" || event.Type == "response.failed" || event.Type == "response.incomplete") {
@@ -276,21 +279,21 @@ func (c *Client) respondOnce(ctx context.Context, client *http.Client, payload m
 		return false, nil
 	}
 	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
+		line := scanner.Bytes()
+		if len(line) == 0 {
 			done, err := consume()
 			if err != nil || done {
 				return result, err
 			}
 			continue
 		}
-		if value, ok := strings.CutPrefix(line, "data:"); ok {
-			value = strings.TrimPrefix(value, " ")
-			dataBytes += len(value) + 1
-			if dataBytes > maxEventDataBytes {
+		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			value = bytes.TrimPrefix(value, []byte(" "))
+			if len(data)+len(value)+1 > maxEventDataBytes {
 				return result, errors.New("ChatGPT stream event exceeded the size limit")
 			}
-			data = append(data, value)
+			data = append(data, value...)
+			data = append(data, '\n')
 		}
 	}
 	if err := scanner.Err(); err != nil {

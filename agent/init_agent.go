@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -249,7 +250,10 @@ func Run(ctx context.Context, prompt string, options RunOptions) (string, error)
 				if err != nil {
 					return "", fmt.Errorf("load agent context: %w", err)
 				}
-				if len(agentContext) > 0 {
+				// Before compaction these checkpoints are usually identical. In
+				// that case the shallow copy below can share the immutable replay
+				// data and tool output, just as it does for a newly started job.
+				if len(agentContext) > 0 && !bytes.Equal(agentContext, transcript) {
 					if err := json.Unmarshal(agentContext, &messages); err != nil {
 						return "", fmt.Errorf("decode agent context: %w", err)
 					}
@@ -816,6 +820,7 @@ func executeAgentTool(
 			return agentMessage{}, fmt.Errorf("save tool result: %w", err)
 		}
 	}
+	message := toolResultMessage(call, content)
 	if options.Events != nil {
 		if result.Success && (call.Function.Name == "write_to_file" || call.Function.Name == "apply_patch" || call.Function.Name == "create_file") {
 			var input struct {
@@ -844,11 +849,11 @@ func executeAgentTool(
 				}
 			}
 		}
-		if err := options.Events(AgentEvent{Type: "tool_result", Data: string(content)}); err != nil {
+		if err := options.Events(AgentEvent{Type: "tool_result", Data: message.Content}); err != nil {
 			return agentMessage{}, fmt.Errorf("emit tool result event: %w", err)
 		}
 	}
-	return toolResultMessage(call, content), nil
+	return message, nil
 }
 
 func customAgentTool(tools []Tool, name string) (Tool, bool) {

@@ -74,10 +74,11 @@ type runningJob struct {
 }
 
 type Manager struct {
-	store     *store.Store
-	runner    AgentRunner
-	worktrees *worktree.Manager
-	wake      chan struct{}
+	store         *store.Store
+	runner        AgentRunner
+	worktrees     *worktree.Manager
+	wake          chan struct{}
+	snapshotSlots chan struct{}
 
 	// MergeCheck optionally overrides pre-merge verification inside the
 	// serialized merge queue. When nil, Pearl requires and runs the explicit
@@ -92,10 +93,11 @@ type Manager struct {
 
 func NewManager(store *store.Store, runner AgentRunner) *Manager {
 	return &Manager{
-		store:     store,
-		runner:    runner,
-		worktrees: worktree.NewManager(),
-		wake:      make(chan struct{}, 1),
+		store:         store,
+		runner:        runner,
+		worktrees:     worktree.NewManager(),
+		wake:          make(chan struct{}, 1),
+		snapshotSlots: make(chan struct{}, 2),
 	}
 }
 
@@ -268,7 +270,7 @@ func (m *Manager) runJob(parent context.Context, job store.Job) {
 			result, cleanupWorktree, err = m.integrateWorktreeJob(jobContext, &job, wt, result, events)
 		}
 	}
-	captureErr := finishChanges(m.store, changes, false)
+	captureErr := m.finishChanges(changes)
 	if captureErr != nil {
 		err = errors.Join(err, fmt.Errorf("save workspace changes: %w", captureErr))
 	}

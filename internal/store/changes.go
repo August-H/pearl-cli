@@ -19,6 +19,9 @@ type JobChangeRun struct {
 }
 
 func (s *Store) BeginChangeRun(ctx context.Context, jobID string, baseline *workspacechanges.Snapshot, report workspacechanges.Report) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	saved, err := encodeSnapshot(baseline)
 	if err != nil {
 		return 0, err
@@ -27,11 +30,12 @@ func (s *Store) BeginChangeRun(ctx context.Context, jobID string, baseline *work
 	if err != nil {
 		return 0, err
 	}
-	st, err := s.prepared(ctx, stmtBeginChangeRun)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	result, err := st.ExecContext(context.Background(), jobID, saved, encoded, nowText())
+	// Cached SQLite statements retain their last bound BLOBs until rebound
+	// or finalized. Use one-shot writes so a completed run releases its data.
+	result, err := s.db.ExecContext(context.Background(), stmtSQL[stmtBeginChangeRun], jobID, saved, encoded, nowText())
 	if err != nil {
 		return 0, err
 	}
@@ -43,11 +47,10 @@ func (s *Store) CompleteChangeRun(ctx context.Context, id int64, report workspac
 	if err != nil {
 		return err
 	}
-	st, err := s.prepared(ctx, stmtCompleteChangeRun)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	result, err := st.ExecContext(context.Background(), encoded, nowText(), id)
+	result, err := s.db.ExecContext(context.Background(), stmtSQL[stmtCompleteChangeRun], encoded, nowText(), id)
 	if err != nil {
 		return err
 	}

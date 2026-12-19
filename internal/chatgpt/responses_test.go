@@ -65,6 +65,8 @@ data: {"type":"response.completed","response":{"status":"completed","model":"acc
 `, ""},
 		{"truncated", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n", "before response.completed"},
 		{"completed with streamed output", "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"account-model\",\"output\":[]}}\n\n", ""},
+		{"multiline at EOF", "data: {\"type\":\"response.completed\",\r\n: comment\r\ndata:\r\ndata:\"response\":{\"status\":\"completed\",\"model\":\"account-model\",\"output\":[{}]}}", ""},
+		{"empty field", "data:\n\n", "invalid"},
 		{"limit after delta", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\"}}}\n\n", "Manage usage"},
 		{"incomplete", "data: {\"type\":\"response.incomplete\"}\n\n", "incomplete"},
 		{"malformed", "data: not-json\n\n", "invalid"},

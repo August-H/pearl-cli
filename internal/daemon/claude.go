@@ -105,7 +105,7 @@ func (r ClaudeRunner) Run(
 	}
 	session.closeInput()
 	waitErr := command.Wait()
-	run.saveTranscript(state)
+	run.parser.saveTranscript(run.sessionID != "")
 
 	switch {
 	case readErr != nil && readContextErr == nil:
@@ -282,8 +282,10 @@ func claudeToolPath(input map[string]any, key string, optional bool) (string, er
 }
 
 type claudePendingTool struct {
-	name  string
-	input map[string]any
+	name      string
+	command   string
+	path      string
+	arguments string
 }
 
 type claudeEvent struct {
@@ -304,20 +306,36 @@ type claudeEvent struct {
 		Input    map[string]any `json:"input"`
 	} `json:"request"`
 	Message *struct {
-		Content json.RawMessage `json:"content"`
+		Content claudeMessageContent `json:"content"`
 	} `json:"message"`
 }
 
+// Decode nested content while the JSONL line is available. Keeping it as a
+// RawMessage at each level copies the entire tool output twice before use.
+type claudeMessageContent []claudeBlock
+
+func (c *claudeMessageContent) UnmarshalJSON(data []byte) error {
+	var blocks []claudeBlock
+	// Claude can also send plain user text and other non-block content.
+	// Ignore those messages without discarding the rest of the envelope.
+	if len(data) > 0 && data[0] == '[' && json.Unmarshal(data, &blocks) == nil {
+		*c = blocks
+	} else {
+		*c = nil
+	}
+	return nil
+}
+
 type claudeBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text"`
-	Thinking  string          `json:"thinking"`
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	Input     map[string]any  `json:"input"`
-	ToolUseID string          `json:"tool_use_id"`
-	Content   json.RawMessage `json:"content"`
-	IsError   bool            `json:"is_error"`
+	Type      string            `json:"type"`
+	Text      string            `json:"text"`
+	Thinking  string            `json:"thinking"`
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Input     map[string]any    `json:"input"`
+	ToolUseID string            `json:"tool_use_id"`
+	Content   claudeToolContent `json:"content"`
+	IsError   bool              `json:"is_error"`
 }
 
 type claudeSession struct {
@@ -333,14 +351,9 @@ type claudeSession struct {
 }
 
 func (s *claudeSession) write(value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
 	s.writeLock.Lock()
 	defer s.writeLock.Unlock()
-	_, err = s.stdin.Write(append(data, '\n'))
-	return err
+	return json.NewEncoder(s.stdin).Encode(value)
 }
 
 func (s *claudeSession) closeInput() {
@@ -348,7 +361,7 @@ func (s *claudeSession) closeInput() {
 }
 
 func (s *claudeSession) read(output io.Reader) error {
-	reader := bufio.NewReaderSize(output, 64<<10)
+	reader := bufio.NewReaderSize(output, providerReadBufferBytes)
 	for {
 		line, err := readProviderLine(reader)
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
@@ -445,11 +458,7 @@ func claudeBlocks(event claudeEvent) []claudeBlock {
 	if event.Message == nil {
 		return nil
 	}
-	var blocks []claudeBlock
-	if json.Unmarshal(event.Message.Content, &blocks) != nil {
-		return nil
-	}
-	return blocks
+	return event.Message.Content
 }
 
 func (s *claudeSession) assistantMessage(event claudeEvent) error {
@@ -474,11 +483,24 @@ func (s *claudeSession) assistantMessage(event claudeEvent) error {
 }
 
 func (s *claudeSession) toolStarted(block claudeBlock) error {
-	s.pending[block.ID] = claudePendingTool{name: block.Name, input: block.Input}
-	path, _ := block.Input["file_path"].(string)
+	// A Write or Edit input can include the entire file. Only keep what
+	// the transcript and verification events will use when the result arrives.
+	tool := claudePendingTool{name: block.Name}
 	switch block.Name {
 	case "Bash":
-		command, _ := block.Input["command"].(string)
+		tool.command, _ = block.Input["command"].(string)
+	case "Write", "Edit", "MultiEdit", "Read":
+		tool.path, _ = block.Input["file_path"].(string)
+	default:
+		tool.arguments = "{}"
+		if data, err := json.Marshal(block.Input); err == nil {
+			tool.arguments = codexTruncate(string(data))
+		}
+	}
+	s.pending[block.ID] = tool
+	switch block.Name {
+	case "Bash":
+		command := tool.command
 		if verification.Shell(command) {
 			if err := s.parser.emit("verification", verification.Event("running", command)); err != nil {
 				return err
@@ -486,12 +508,12 @@ func (s *claudeSession) toolStarted(block claudeBlock) error {
 		}
 		return s.parser.emit("tool", "shell: "+command)
 	case "Edit", "MultiEdit", "Write":
-		if verification.AffectsTests(path) {
+		if verification.AffectsTests(tool.path) {
 			if err := s.parser.emit("verification", verification.Event("not_run", "")); err != nil {
 				return err
 			}
 		}
-		return s.parser.emit("tool", "edit: "+codexRelativePath(s.parser.job.ExecutionRoot(), path))
+		return s.parser.emit("tool", "edit: "+codexRelativePath(s.parser.job.ExecutionRoot(), tool.path))
 	}
 	return s.parser.emit("tool", block.Name)
 }
@@ -514,7 +536,7 @@ func (s *claudeSession) toolResults(event claudeEvent) error {
 }
 
 func (s *claudeSession) recordTool(block claudeBlock, tool claudePendingTool) error {
-	output := claudeToolOutput(block.Content)
+	output := string(block.Content)
 	failure := ""
 	if block.IsError {
 		failure = strings.TrimSpace(output)
@@ -524,7 +546,7 @@ func (s *claudeSession) recordTool(block claudeBlock, tool claudePendingTool) er
 	}
 	name, arguments := claudeToolRecord(tool, s.parser.job.ExecutionRoot())
 	if tool.name == "Bash" {
-		command, _ := tool.input["command"].(string)
+		command := tool.command
 		if verification.Shell(command) {
 			status := "passed"
 			if block.IsError {
@@ -541,15 +563,13 @@ func (s *claudeSession) recordTool(block claudeBlock, tool claudePendingTool) er
 // claudeToolRecord names a tool the way Pearl's job view expects, so changed
 // files show up the same as with the other harnesses.
 func claudeToolRecord(tool claudePendingTool, workspace string) (name, arguments string) {
-	path, _ := tool.input["file_path"].(string)
 	relative := func() string {
-		data, _ := json.Marshal(map[string]string{"relative_path": codexRelativePath(workspace, path)})
+		data, _ := json.Marshal(map[string]string{"relative_path": codexRelativePath(workspace, tool.path)})
 		return string(data)
 	}
 	switch tool.name {
 	case "Bash":
-		command, _ := tool.input["command"].(string)
-		data, _ := json.Marshal(map[string]string{"command": command})
+		data, _ := json.Marshal(map[string]string{"command": tool.command})
 		return "run_command", string(data)
 	case "Write":
 		return "create_file", relative()
@@ -558,25 +578,28 @@ func claudeToolRecord(tool claudePendingTool, workspace string) (name, arguments
 	case "Read":
 		return "read_file", relative()
 	}
-	data, err := json.Marshal(tool.input)
-	if err != nil {
-		return tool.name, "{}"
-	}
-	return tool.name, codexTruncate(string(data))
+	return tool.name, tool.arguments
 }
 
-// claudeToolOutput reads a tool result, which is either a string or a list of
-// content blocks.
-func claudeToolOutput(content json.RawMessage) string {
-	var text string
-	if json.Unmarshal(content, &text) == nil {
-		return text
+// A tool result can be either a string or a list of content blocks.
+type claudeToolContent string
+
+func (c *claudeToolContent) UnmarshalJSON(content []byte) error {
+	*c = ""
+	if len(content) == 0 {
+		return nil
+	}
+	if content[0] == '"' {
+		return json.Unmarshal(content, (*string)(c))
+	}
+	if content[0] != '[' {
+		return nil
 	}
 	var blocks []struct {
 		Text string `json:"text"`
 	}
 	if json.Unmarshal(content, &blocks) != nil {
-		return ""
+		return nil
 	}
 	parts := make([]string, 0, len(blocks))
 	for _, block := range blocks {
@@ -584,5 +607,6 @@ func claudeToolOutput(content json.RawMessage) string {
 			parts = append(parts, block.Text)
 		}
 	}
-	return strings.Join(parts, "\n")
+	*c = claudeToolContent(strings.Join(parts, "\n"))
+	return nil
 }

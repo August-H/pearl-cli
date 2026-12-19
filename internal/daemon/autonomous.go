@@ -74,8 +74,11 @@ type AutonomousOutcome struct {
 }
 
 type AutonomousTools struct {
-	CreateJob    func(ctx context.Context, prompt string, model store.AutonomousModel) (store.Job, error)
-	ListJobs     func(context.Context) ([]store.Job, error)
+	CreateJob func(ctx context.Context, prompt string, model store.AutonomousModel) (store.Job, error)
+	ListJobs  func(context.Context) ([]store.Job, error)
+	// ListJobStates optionally supplies just IDs and statuses between turns.
+	ListJobStates func(context.Context) ([]store.AutonomousState, error)
+	// RespondToJob needs only the waiting job's ID and InputToolCallID.
 	RespondToJob func(ctx context.Context, job store.Job, response string) error
 	// Reviewing and Working report what the orchestrator is doing.
 	Reviewing func(context.Context) error
@@ -146,24 +149,38 @@ func (manager *AutonomousManager) loop(ctx context.Context) {
 		case <-manager.wake:
 		case <-ticker.C:
 		}
-		sessions, err := manager.store.ListOpenAutonomousSessions(ctx)
+		sessions, err := manager.store.OpenAutonomousSessionStates(ctx)
 		if err != nil {
 			continue
 		}
-		for _, session := range sessions {
-			if session.Status == store.AutonomousWaitingInput {
-				if err := manager.store.CheckResourceBudget(ctx, "", session.ID); err != nil {
+		for _, state := range sessions {
+			manager.mu.Lock()
+			_, running := manager.running[state.ID]
+			manager.mu.Unlock()
+			if running {
+				continue
+			}
+			if state.Status == store.AutonomousWaitingInput {
+				if err := manager.store.CheckResourceBudget(ctx, "", state.ID); err != nil {
 					if errors.Is(err, resource.ErrBudgetExceeded) {
-						if updateErr := manager.store.UpdateAutonomousSession(ctx, session.ID, store.AutonomousFailed, "", err.Error()); updateErr == nil {
-							manager.cancelQueuedJobs(session.ID)
+						if updateErr := manager.store.UpdateAutonomousSession(ctx, state.ID, store.AutonomousFailed, "", err.Error()); updateErr == nil {
+							manager.cancelQueuedJobs(state.ID)
 						}
 					}
 					continue
 				}
-				jobs, err := manager.store.ListAutonomousJobs(ctx, session.ID)
+				jobs, err := manager.store.AutonomousJobStates(ctx, state.ID)
 				if err != nil || autonomousJobsWaiting(jobs) {
 					continue
 				}
+			}
+			// Load the plan and model list only when starting a runner. A session
+			// may have stopped or paused since the scheduler read its status.
+			session, err := manager.store.GetAutonomousSession(ctx, state.ID)
+			if err != nil || session.Status != state.Status {
+				continue
+			}
+			if session.Status == store.AutonomousWaitingInput {
 				if err := manager.store.UpdateAutonomousSession(
 					ctx, session.ID, store.AutonomousRunning, session.Summary, "",
 				); err != nil {
@@ -193,6 +210,7 @@ func (manager *AutonomousManager) startSession(
 
 	go func() {
 		defer manager.wait.Done()
+		defer cancel()
 		defer func() {
 			manager.mu.Lock()
 			delete(manager.running, session.ID)
@@ -218,6 +236,12 @@ func (manager *AutonomousManager) startSession(
 					return nil, err
 				}
 				return manager.store.ListAutonomousJobs(ctx, session.ID)
+			},
+			ListJobStates: func(ctx context.Context) ([]store.AutonomousState, error) {
+				if err := manager.store.CheckResourceBudget(ctx, "", session.ID); err != nil {
+					return nil, err
+				}
+				return manager.store.AutonomousJobStates(ctx, session.ID)
 			},
 			RespondToJob: func(ctx context.Context, job store.Job, response string) error {
 				_, _, err := manager.store.RespondToAutonomousJob(ctx, session.ID, job.ID, job.InputToolCallID, response)
@@ -283,7 +307,7 @@ func (manager *AutonomousManager) startSession(
 func (manager *AutonomousManager) cancelQueuedJobs(sessionID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	jobs, err := manager.store.ListAutonomousJobs(ctx, sessionID)
+	jobs, err := manager.store.AutonomousJobStates(ctx, sessionID)
 	if err != nil {
 		return
 	}
@@ -312,12 +336,12 @@ func (manager *AutonomousManager) Stop(ctx context.Context, sessionID string) er
 		cancel()
 	}
 	manager.mu.Unlock()
-	jobs, err := manager.store.ListAutonomousJobs(ctx, sessionID)
+	jobs, err := manager.store.AutonomousJobStates(ctx, sessionID)
 	if err != nil {
 		return err
 	}
 	for _, job := range jobs {
-		if job.Terminal() {
+		if (store.Job{Status: job.Status}).Terminal() {
 			continue
 		}
 		updated, err := manager.store.RequestCancel(ctx, job.ID)
@@ -341,7 +365,7 @@ func (manager *AutonomousManager) cancelAll() {
 	manager.mu.Unlock()
 }
 
-func autonomousJobsWaiting(jobs []store.Job) bool {
+func autonomousJobsWaiting(jobs []store.AutonomousState) bool {
 	for _, job := range jobs {
 		if job.Status == store.JobWaitingInput {
 			return true

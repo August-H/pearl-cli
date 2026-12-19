@@ -155,3 +155,35 @@ func TestResponsesCompressionFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesUploadReplayLifetime(t *testing.T) {
+	const body = `{"input":"hello"}`
+	var inFlight io.ReadCloser
+	client := &http.Client{Transport: recoveryTransport(func(r *http.Request) (*http.Response, error) {
+		if r.ContentLength != int64(len(body)) {
+			t.Fatalf("Content-Length = %d", r.ContentLength)
+		}
+		// The transport can close the first attempt before requesting a retry.
+		r.Body.Close()
+		retry, err := r.GetBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		inFlight = retry
+		return &http.Response{StatusCode: 200, Body: http.NoBody, Request: r}, nil
+	})}
+	resp, err := NewClient().postResponses(t.Context(), client, "test", []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	defer inFlight.Close()
+	// An upload already in progress remains readable even after Do returns.
+	data, err := io.ReadAll(inFlight)
+	if err != nil || string(data) != body {
+		t.Fatalf("replayed %q, err = %v", data, err)
+	}
+	if _, err := resp.Request.GetBody(); err != http.ErrBodyReadAfterClose {
+		t.Fatalf("upload still available after receiving headers, err = %v", err)
+	}
+}

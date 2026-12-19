@@ -4,35 +4,48 @@ import (
 	"context"
 	"fmt"
 	"time"
-	"unicode/utf8"
 
 	"github.com/August-H/pearl-cli/internal/store"
 	"github.com/August-H/pearl-cli/internal/workspacechanges"
 )
 
 func (m *Manager) beginChanges(ctx context.Context, job store.Job) (store.OpenChangeRun, error) {
+	// Each capture can hold 32 MiB of text plus encoding or diff buffers.
+	// Share two slots across starts and finishes, releasing them while the
+	// agents run. Queueing doesn't consume the filesystem timeout.
+	var before workspacechanges.Snapshot
+	var err error
 	execRoot := job.ExecutionRoot()
-	capture, cancel := context.WithTimeout(ctx, 20*time.Second)
-	before, err := workspacechanges.Capture(capture, execRoot, nil)
-	cancel()
+	select {
+	case m.snapshotSlots <- struct{}{}:
+		defer func() { <-m.snapshotSlots }()
+		capture, cancel := context.WithTimeout(ctx, 20*time.Second)
+		before, err = workspacechanges.Capture(capture, execRoot, nil)
+		cancel()
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	run := store.OpenChangeRun{WorkspaceRoot: execRoot, Report: workspacechanges.Report{Changes: []workspacechanges.Change{}}}
+	var baseline *workspacechanges.Snapshot
 	if err != nil {
 		run.Report.Notes = append(run.Report.Notes, "Could not capture starting files: "+err.Error())
 	} else {
-		run.Baseline = &before
+		baseline = &before
 	}
 	write, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	run.ID, err = m.store.BeginChangeRun(write, job.ID, run.Baseline, run.Report)
-	if err == nil && run.Baseline != nil {
-		for name := range run.Baseline.Files {
-			if !utf8.ValidString(name) {
-				return run, nil
-			}
-		}
-		run.Baseline = nil
-	}
+	// The binary snapshot preserves arbitrary path bytes. Only the run ID and
+	// capture notes need to stay in memory during the job.
+	run.ID, err = m.store.BeginChangeRun(write, job.ID, baseline, run.Report)
 	return run, err
+}
+
+func (m *Manager) finishChanges(run store.OpenChangeRun) error {
+	// Even a cancelled job needs a final diff. Crash recovery runs serially
+	// before the manager starts and therefore doesn't need a slot.
+	m.snapshotSlots <- struct{}{}
+	defer func() { <-m.snapshotSlots }()
+	return finishChanges(m.store, run, false)
 }
 
 func finishChanges(state *store.Store, run store.OpenChangeRun, recovered bool) error {

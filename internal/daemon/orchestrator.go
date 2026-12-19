@@ -206,8 +206,67 @@ func findAllowedModel(allowed []store.AutonomousModel, name string) (store.Auton
 	return store.AutonomousModel{}, false
 }
 
-func jobIsActive(job store.Job) bool {
-	return job.Status == store.JobQueued || job.Status == store.JobRunning
+func jobIsActive(status string) bool {
+	return status == store.JobQueued || status == store.JobRunning
+}
+
+type orchestratorPoll struct {
+	total, active, waiting int
+	unread                 bool
+}
+
+func (p *orchestratorPoll) observe(id, status string, reviewed map[string]string) {
+	p.total++
+	if jobIsActive(status) {
+		p.active++
+		return
+	}
+	if status == store.JobWaitingInput {
+		p.waiting++
+	}
+	if reviewed[id] != status {
+		p.unread = true
+	}
+}
+
+// A correction alone can start a turn only when no work is in flight.
+func (p orchestratorPoll) ready(corrections []string) bool {
+	return p.unread || p.active == 0 && len(corrections) > 0
+}
+
+func (tools AutonomousTools) pollJobs(ctx context.Context, reviewed map[string]string, full bool) ([]store.Job, orchestratorPoll, error) {
+	var poll orchestratorPoll
+	if !full && tools.ListJobStates != nil {
+		states, err := tools.ListJobStates(ctx)
+		for _, state := range states {
+			poll.observe(state.ID, state.Status, reviewed)
+		}
+		return nil, poll, err
+	}
+	jobs, err := tools.ListJobs(ctx)
+	for i := range jobs {
+		poll.observe(jobs[i].ID, jobs[i].Status, reviewed)
+	}
+	return jobs, poll, err
+}
+
+// The store decodes all job fields as slices of one packed string. Copy just
+// the identifiers needed after building the prompt so that even a single
+// pending question doesn't keep every prompt and report alive during a turn.
+func rememberReports(jobs []store.Job, reviewed map[string]string) map[string]string {
+	var questions map[string]string
+	for i := range jobs {
+		job := &jobs[i]
+		id := strings.Clone(job.ID)
+		reviewed[id] = strings.Clone(job.Status)
+		if job.Status == store.JobWaitingInput {
+			if questions == nil {
+				questions = make(map[string]string)
+			}
+			questions[id] = strings.Clone(job.InputToolCallID)
+		}
+	}
+	return questions
 }
 
 func (r OrchestratorRunner) Run(
@@ -230,38 +289,25 @@ func (r OrchestratorRunner) Run(
 	correctionCount := 0
 	firstTurn := true
 	for {
-		jobs, err := tools.ListJobs(ctx)
+		jobs, state, err := tools.pollJobs(ctx, reviewed, firstTurn)
+		if err == nil && !firstTurn && tools.ListJobStates != nil && state.ready(corrections) {
+			// Jobs can change between reads. Decide again from the same snapshot
+			// used to build the prompt, including any newly arrived reports.
+			jobs, state, err = tools.pollJobs(ctx, reviewed, true)
+		}
 		if err != nil {
 			return AutonomousOutcome{}, err
 		}
-		active, waiting := 0, 0
-		reports := false
-		for _, job := range jobs {
-			switch {
-			case jobIsActive(job):
-				active++
-			case job.Status == store.JobWaitingInput:
-				waiting++
-			}
-			if !jobIsActive(job) && reviewed[job.ID] != job.Status {
-				reports = true
-			}
-		}
-		// Only a report from a job gives the orchestrator something new to decide on.
-		// Corrections with work still running wait for that too, so a mistake can't
-		// turn into a loop of paid turns.
-		if !firstTurn && !reports {
-			if active == 0 && waiting > 0 && len(corrections) == 0 {
+		if !firstTurn && !state.ready(corrections) {
+			if state.active == 0 && state.waiting > 0 {
 				return AutonomousOutcome{Waiting: true, Summary: plan}, nil
 			}
-			if active > 0 || len(corrections) == 0 {
-				select {
-				case <-ctx.Done():
-					return AutonomousOutcome{}, orchestratorStopped(ctx)
-				case <-time.After(poll):
-				}
-				continue
+			select {
+			case <-ctx.Done():
+				return AutonomousOutcome{}, orchestratorStopped(ctx)
+			case <-time.After(poll):
 			}
+			continue
 		}
 		firstTurn = false
 
@@ -279,9 +325,8 @@ func (r OrchestratorRunner) Run(
 		recorder := &turnRecorder{save: func(reasoning string, decisionBytes int) {
 			tools.TurnProgress(turn, reasoning, decisionBytes)
 		}}
-		for _, job := range jobs {
-			reviewed[job.ID] = job.Status
-		}
+		jobCount := len(jobs)
+		questions := rememberReports(jobs, reviewed)
 		reply, err := r.ask(ctx, session, prompt, recorder)
 		recorder.flush()
 		if err != nil {
@@ -315,16 +360,10 @@ func (r OrchestratorRunner) Run(
 		for _, response := range decision.Responses {
 			id := strings.TrimSpace(response.JobID)
 			answer := strings.TrimSpace(response.Response)
-			var target store.Job
-			for _, job := range jobs {
-				if job.ID == id {
-					target = job
-					break
-				}
-			}
+			inputID, waiting := questions[id]
 			var responseErr error
 			switch {
-			case target.ID == "" || target.Status != store.JobWaitingInput:
+			case id == "" || !waiting:
 				responseErr = fmt.Errorf("job %q was not waiting for input in your report", id)
 			case responseJobs[id]:
 				responseErr = fmt.Errorf("job %q already received a response this turn", id)
@@ -333,6 +372,7 @@ func (r OrchestratorRunner) Run(
 			case len(answer) > autonomousPromptLimit:
 				responseErr = fmt.Errorf("the response exceeds %d bytes", autonomousPromptLimit)
 			default:
+				target := store.Job{ID: id, Status: store.JobWaitingInput, InputToolCallID: inputID}
 				responseErr = tools.RespondToJob(ctx, target, answer)
 			}
 			if responseErr != nil {
@@ -357,7 +397,7 @@ func (r OrchestratorRunner) Run(
 				corrections = append(corrections, "A job was not started: its prompt was empty.")
 			case len(assignment) > autonomousPromptLimit:
 				corrections = append(corrections, fmt.Sprintf("A job was not started: its prompt exceeds %d bytes.", autonomousPromptLimit))
-			case len(jobs)+created >= sessionJobLimit(session):
+			case jobCount+created >= sessionJobLimit(session):
 				corrections = append(corrections, fmt.Sprintf("A job was not started: this session reached its limit of %d jobs. Finish with what's done.", sessionJobLimit(session)))
 			default:
 				if _, err := tools.CreateJob(ctx, assignment, model); err != nil {
@@ -369,30 +409,18 @@ func (r OrchestratorRunner) Run(
 		}
 
 		// Look again: jobs may have reported while the orchestrator was thinking.
-		jobs, err = tools.ListJobs(ctx)
+		_, after, err := tools.pollJobs(ctx, reviewed, false)
 		if err != nil {
 			tools.TurnFinished(turn, "Failed: "+err.Error())
 			return AutonomousOutcome{}, err
 		}
-		active, waiting = 0, 0
-		unread := false
-		for _, job := range jobs {
-			switch {
-			case jobIsActive(job):
-				active++
-			case job.Status == store.JobWaitingInput:
-				waiting++
-			}
-			if !jobIsActive(job) && reviewed[job.ID] != job.Status {
-				unread = true
-			}
-		}
+		active, waiting, unread := after.active, after.waiting, after.unread
 
 		if decision.Finish != "" {
 			switch {
 			case len(decision.Finish) > autonomousPromptLimit:
 				corrections = append(corrections, fmt.Sprintf("You can't finish yet: the summary exceeds %d bytes.", autonomousPromptLimit))
-			case len(jobs) == 0:
+			case after.total == 0:
 				corrections = append(corrections, "You can't finish yet: no job has done any work.")
 			case active > 0 || created > 0 || answered > 0:
 				corrections = append(corrections, "You can't finish yet: jobs are still running.")
@@ -460,7 +488,7 @@ func jobCountText(count int) string {
 func orchestratorTrigger(jobs []store.Job, reviewed map[string]string, corrections []string) string {
 	var reports []string
 	for _, job := range jobs {
-		if !jobIsActive(job) && reviewed[job.ID] != job.Status {
+		if !jobIsActive(job.Status) && reviewed[job.ID] != job.Status {
 			reports = append(reports, job.ID+" "+job.Status)
 		}
 	}
@@ -630,16 +658,16 @@ func orchestratorPrompt(
 	fullReports := orchestratorFullReports
 	limits := make(map[string]int, len(jobs))
 	for _, job := range slices.Backward(jobs) {
-		if !jobIsActive(job) && reviewed[job.ID] != job.Status && fullReports > 0 {
+		if !jobIsActive(job.Status) && reviewed[job.ID] != job.Status && fullReports > 0 {
 			limits[job.ID] = orchestratorNewResultBytes
 			fullReports--
 		}
 	}
 	for _, job := range jobs {
-		if jobIsActive(job) {
+		if jobIsActive(job.Status) {
 			running++
 		}
-		isNew := !jobIsActive(job) && reviewed[job.ID] != job.Status
+		isNew := !jobIsActive(job.Status) && reviewed[job.ID] != job.Status
 		resultLimit, promptLimit := orchestratorOldResultBytes, orchestratorOldPromptBytes
 		if limit := limits[job.ID]; limit > 0 {
 			resultLimit, promptLimit = limit, limit

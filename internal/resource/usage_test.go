@@ -1,12 +1,14 @@
 package resource
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -86,5 +88,102 @@ func TestUsageReaderReturnsBudgetError(t *testing.T) {
 	reader := &UsageReader{Body: io.NopCloser(strings.NewReader("data: {\"usage\":{\"total_tokens\":10}}\n\n")), Report: func(Usage) error { return ErrBudgetExceeded }}
 	if _, err := io.ReadAll(reader); !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("error: %v", err)
+	}
+}
+
+func TestUsageReaderFragmentedKeysAndFinalLine(t *testing.T) {
+	body := `data: {"Usage":{"total_tokens":3}}` + "\r\n" +
+		`data: {"response":{"\u0075sage":{"total_tokens":12,"cost":0.5}}}` + "\n" +
+		`data: {"item":{"usage":{"total_tokens":999}}}`
+	var got []Usage
+	reader := &UsageReader{
+		Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(body))),
+		Report: func(u Usage) error {
+			got = append(got, u)
+			return nil
+		},
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil || string(data) != body {
+		t.Fatalf("read %q, err = %v", data, err)
+	}
+	if err := reader.Close(); err != nil || len(got) != 1 || got[0] != (Usage{Tokens: 12, CostUSD: 0.5}) {
+		t.Fatalf("reports = %+v, err = %v", got, err)
+	}
+}
+
+func TestUsageReaderReleasesLargeLineStorage(t *testing.T) {
+	var reader UsageReader
+	block := bytes.Repeat([]byte("x"), 32<<10)
+	for range 4 {
+		reader.readLine(block, false)
+	}
+	reader.readLine(nil, true)
+	if cap(reader.line) > maxUsageCaptureBytes {
+		t.Fatalf("kept %d bytes after a large line", cap(reader.line))
+	}
+	for range maxUsageLineBytes / len(block) {
+		reader.readLine(block, false)
+	}
+	reader.readLine([]byte(`"us`), false)
+	if cap(reader.line) != 0 {
+		t.Fatalf("kept %d bytes while scanning an oversized line", cap(reader.line))
+	}
+	for _, c := range []byte(`age":{"total_tokens":12}`) {
+		reader.readLine([]byte{c}, false)
+	}
+	reader.readLine(nil, true)
+	if !reader.hasUsage || reader.latest.Tokens != 12 {
+		t.Fatalf("split key yielded usage %+v", reader.latest)
+	}
+}
+
+func TestOversizedUsageKeepsLastMatchAcrossReads(t *testing.T) {
+	const line = `"usage":{"total_tokens":3},"usage":{"total_tokens":12}`
+	for split := range len(line) {
+		reader := UsageReader{skipping: true}
+		reader.readLine([]byte(line[:split]), false)
+		reader.readLine([]byte(line[split:]), true)
+		if !reader.hasUsage || reader.latest.Tokens != 12 {
+			t.Fatalf("split at %d yielded usage %+v", split, reader.latest)
+		}
+	}
+}
+
+func BenchmarkUsageReader(b *testing.B) {
+	const final = `"usage":{"total_tokens":12,"cost":0.5}}` + "\n\n"
+	for _, tc := range []struct{ name, body string }{
+		{"Deltas", strings.Repeat("data: {\"type\":\"response.output_text.delta\",\"delta\":\"word\"}\n\n", 4096) + "data: {" + final},
+		{"Large", `data: {"output":"` + strings.Repeat("x", 2<<20) + `",` + final},
+		{"Oversized", `data: {"output":"` + strings.Repeat("x", maxUsageLineBytes+1024) + `",` + final},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			// Match the proxy's read size and reuse the caller's buffer.
+			buf := make([]byte, 32<<10)
+			var retained int
+			b.SetBytes(int64(len(tc.body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				var got Usage
+				reader := &UsageReader{Body: io.NopCloser(strings.NewReader(tc.body)), Report: func(u Usage) error {
+					got = u
+					return nil
+				}}
+				for {
+					_, err := reader.Read(buf)
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				if got != (Usage{Tokens: 12, CostUSD: 0.5}) {
+					b.Fatalf("got usage %+v", got)
+				}
+				retained = cap(reader.line) + cap(reader.capture) + cap(reader.tail)
+			}
+			b.ReportMetric(float64(retained), "retained-B/op")
+		})
 	}
 }

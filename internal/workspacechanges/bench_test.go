@@ -202,6 +202,66 @@ func BenchmarkCaptureUnchanged(b *testing.B) {
 	}
 }
 
+// A persisted baseline can lack stat-cache metadata, forcing every file to
+// be read and verified again while the baseline is still live.
+func BenchmarkCaptureRevalidated(b *testing.B) {
+	dir := b.TempDir()
+	content := []byte(strings.Repeat("x", maxFileBytes))
+	const files = maxSnapshotBytes / maxFileBytes
+	for i := range files {
+		sub := filepath.Join(dir, fmt.Sprintf("pkg%02d", i%maxWorkers))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("file%d", i)), content, 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	prev, err := Capture(ctx, dir, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	prev.CapturedAtUnixNano = 0
+	b.ReportAllocs()
+	for b.Loop() {
+		snap, err := Capture(ctx, dir, &prev)
+		if err != nil || len(snap.Files) != files {
+			b.Fatalf("capture returned %d files, err %v", len(snap.Files), err)
+		}
+	}
+}
+
+func BenchmarkCompareLarge(b *testing.B) {
+	const files = maxSnapshotBytes / maxFileBytes
+	before := Snapshot{Files: make(map[string]File, files)}
+	after := Snapshot{Files: make(map[string]File, files)}
+	oldText := strings.Repeat("a", maxFileBytes)
+	newText := strings.Repeat("b", maxFileBytes)
+	for i := range files {
+		name := fmt.Sprintf("file%02d.txt", i)
+		before.Files[name] = File{Hash: "old", Text: oldText, Size: maxFileBytes}
+		after.Files[name] = File{Hash: "new", Text: newText, Size: maxFileBytes}
+	}
+	for _, tc := range []struct {
+		name   string
+		before Snapshot
+	}{
+		{"created", Snapshot{}},
+		{"modified", before},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				report := Compare(tc.before, after)
+				if len(report.Changes) != files || len(report.Changes[files-1].Diff) != 64<<10 {
+					b.Fatal("unexpected diff coverage")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkCompare(b *testing.B) {
 	b.Run("unchanged_5k", func(b *testing.B) {
 		dir := b.TempDir()

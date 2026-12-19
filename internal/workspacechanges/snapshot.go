@@ -140,6 +140,16 @@ func (s *stringSlab) allocString(b []byte) string {
 	return unsafe.String(&s.buf[start], n)
 }
 
+// A restored baseline may lack stat-cache metadata. After a fresh read, share
+// its immutable text only if every byte matches. The hash and metadata still
+// come from this capture.
+func (s *stringSlab) captureText(data []byte, prev *File) string {
+	if prev != nil && prev.Text == string(data) {
+		return prev.Text
+	}
+	return s.allocString(data)
+}
+
 func (s *stringSlab) allocHex(sum [32]byte) string {
 	const hexLen = 64
 	if hexLen > cap(s.buf)-len(s.buf) {
@@ -1441,10 +1451,10 @@ func Compare(before, after Snapshot) Report {
 		case remaining == 0:
 			change.Note = "Diff omitted by the report size limit."
 		default:
-			change.Diff = unifiedDiff(name, old.Text, current.Text, had, has)
 			limit := min(64<<10, remaining)
-			if len(change.Diff) > limit {
-				change.Diff = change.Diff[:limit]
+			var truncated bool
+			change.Diff, truncated = unifiedDiffLimited(name, old.Text, current.Text, had, has, limit)
+			if truncated {
 				for !utf8.ValidString(change.Diff) {
 					change.Diff = change.Diff[:len(change.Diff)-1]
 				}
