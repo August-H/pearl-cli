@@ -16,9 +16,12 @@ import (
 	"golang.org/x/term"
 )
 
+const modelUsage = "Usage: pearl model [--list] [--search <query> | --set <model-id>] [--refresh]"
+
 func runModel(args []string) int {
 	var (
 		list    bool
+		search  string
 		refresh bool
 		setFlag bool
 		setID   string
@@ -29,6 +32,18 @@ func runModel(args []string) int {
 		name, value, hasValue := strings.Cut(argument, "=")
 		switch name {
 		case "--list":
+			list = true
+		case "--search":
+			if !hasValue && index+1 < len(args) && !strings.HasPrefix(args[index+1], "-") {
+				index++
+				value = args[index]
+			}
+			search = strings.TrimSpace(value)
+			if search == "" {
+				fmt.Fprintln(os.Stderr, "--search requires a non-empty query")
+				fmt.Fprintln(os.Stderr, modelUsage)
+				return 2
+			}
 			list = true
 		case "--refresh":
 			refresh = true
@@ -44,15 +59,17 @@ func runModel(args []string) int {
 				setID = args[index]
 			} else {
 				fmt.Fprintln(os.Stderr, "--set requires a model ID")
-				fmt.Fprintln(os.Stderr, "Usage: pearl model [--list] [--set <model-id>] [--refresh]")
+				fmt.Fprintln(os.Stderr, modelUsage)
 				return 2
 			}
 		case "-h", "--help":
-			fmt.Println("Usage: pearl model [--list] [--set <model-id>] [--refresh]")
+			fmt.Println(modelUsage)
 			fmt.Println("  no flags    Open the interactive model picker")
 			fmt.Println("  --list      Print the grouped model list")
+			fmt.Println("  --search Q  List models matching every word in the name or ID (case-insensitive)")
 			fmt.Println("  --set ID    Set the model directly")
 			fmt.Println("  --refresh   Wait for an up-to-date list instead of using the saved one")
+			fmt.Println(`Example: pearl model --search "flash high"`)
 			return 0
 		default:
 			rest = append(rest, argument)
@@ -72,11 +89,15 @@ func runModel(args []string) int {
 		default:
 			fmt.Fprintf(os.Stderr, "unexpected argument %q\n", first)
 		}
-		fmt.Fprintln(os.Stderr, "Usage: pearl model [--list] [--set <model-id>] [--refresh]")
+		fmt.Fprintln(os.Stderr, modelUsage)
 		return 2
 	}
 
 	if setFlag {
+		if search != "" {
+			fmt.Fprintln(os.Stderr, "--search cannot be used with --set")
+			return 2
+		}
 		if strings.TrimSpace(setID) == "" {
 			fmt.Fprintln(os.Stderr, "Model ID cannot be empty")
 			return 2
@@ -86,7 +107,7 @@ func runModel(args []string) int {
 
 	currentID := currentModelID()
 	if list || !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return listModels(currentID, refresh)
+		return listModels(currentID, refresh, search)
 	}
 	return pickModel(currentID, refresh)
 }
@@ -440,12 +461,19 @@ func modelChoices(ctx context.Context, currentID string, refresh bool) ([]modelR
 	return nil, "", errors.New("no models are available from your signed-in accounts")
 }
 
-func listModels(currentID string, refresh bool) int {
+func listModels(currentID string, refresh bool, search string) int {
 	rows, notice, err := modelChoices(context.Background(), currentID, refresh)
 	if err != nil {
 		return printError("Model", err)
 	}
-	if currentID != "" {
+	rows = filterModelRows(rows, search)
+	if len(rows) == 0 {
+		if notice != "" {
+			fmt.Fprintln(os.Stderr, notice)
+		}
+		return printError("Model", fmt.Errorf("no models match %q. Run `pearl model --list` to see all models", search))
+	}
+	if currentID != "" && (search == "" || modelRowsInclude(rows, currentID)) {
 		fmt.Println("Current:", currentID)
 	}
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
