@@ -57,6 +57,7 @@ Usage:
   pearl update [--check]                                   Update Pearl to the latest release
   pearl version                                            Show the Pearl version
   pearl autonomous ["goal"] | --latest | --resume <id>     Start or open an autonomous session
+  pearl autonomous --status [--resume <id>] [--json]       Check the latest or a specific session
 
   pearl daemon                                             Manage the local background process
     run                                                    Run it in the foreground
@@ -86,6 +87,9 @@ func Run(args []string) int {
 		}
 		defer os.Chdir(original)
 		args = args[2:]
+	}
+	if len(args) >= 2 && args[0] == "--json" && args[1] == "autonomous" {
+		return runAutonomous(append([]string{"--json"}, args[2:]...))
 	}
 	if commandHelp(args) {
 		return 0
