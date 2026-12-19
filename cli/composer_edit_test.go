@@ -128,6 +128,10 @@ func TestDashboardRecognizesEditingKeys(t *testing.T) {
 		"\x1b[D": "collapse", "\x1bOD": "collapse",
 		"\x1b[C": "expand", "\x1bOC": "expand",
 		"\x1b[H": "home", "\x1b[F": "end",
+		"\x1b[1;5H": "draft_start", "\x1b[1;5~": "draft_start", "\x1b[7;5~": "draft_start",
+		"\x1b[57356;5u": "draft_start", "\x1b[1;5:1H": "draft_start",
+		"\x1b[1;5F": "draft_end", "\x1b[4;5~": "draft_end", "\x1b[8;5~": "draft_end",
+		"\x1b[57357;5u": "draft_end", "\x1b[1;5:1F": "draft_end",
 		"\x1b[3~": "delete", "\x1bOQ": "mouse_toggle", "\x1b[12~": "mouse_toggle",
 		"\x1b[57350u": "collapse", "\x1b[57365u": "mouse_toggle",
 		"\x1b\x7f": "delete_word_backward", "\x1b\x08": "delete_word_backward",
@@ -141,6 +145,46 @@ func TestDashboardRecognizesEditingKeys(t *testing.T) {
 		if action, complete := dashboardEscapeAction(sequence); !complete || action != want {
 			t.Errorf("%q: %q/%v, want %q/true", sequence, action, complete, want)
 		}
+	}
+}
+
+func TestComposerCtrlHomeEndEditRecalledMultilineDraft(t *testing.T) {
+	const draft = "café wraps here\n\n日本語"
+	var input composerBuffer
+	var history dashboardHistory
+	history.add(draft)
+	var scroll dashboardBodyScroll
+	var notice dashboardNotice
+	selected := 0
+	press := func(sequence string) {
+		t.Helper()
+		if key, ok := composerKeyFromSequence(sequence); ok {
+			t.Fatalf("%q unexpectedly decoded as key %d", sequence, key)
+		}
+		action, complete := dashboardEscapeAction(sequence)
+		if !complete {
+			t.Fatalf("incomplete key %q", sequence)
+		}
+		dashboardApplyComposerAction(action, 5, &input, &history, &scroll, &selected, &notice, nil)
+	}
+
+	press("\x1b[A") // Recall a draft wider than the composer.
+	if !history.browsing || input.text != draft {
+		t.Fatalf("failed to recall draft: %#v", input)
+	}
+	press("\x1b[1;5H")
+	if history.browsing || input.cursor != 0 {
+		t.Fatalf("Ctrl+Home should start editing at the first byte: %#v", input)
+	}
+	input.insert("→ ")
+	press("\x1b[F")
+	if input.cursor != len("→ café wraps here") {
+		t.Fatalf("End should stay on the first logical line: %#v", input)
+	}
+	press("\x1b[57357;5u")
+	input.insert("!")
+	if input.text != "→ "+draft+"!" || input.cursor != len(input.text) {
+		t.Fatalf("Ctrl+End should reach the end of the last line: %#v", input)
 	}
 }
 
@@ -203,7 +247,7 @@ func TestComposerWordMovementAndReadlineKills(t *testing.T) {
 func TestComposerMoveReleasesEmptyAndBoundaryNavigation(t *testing.T) {
 	var empty composerBuffer
 	for _, action := range []string{
-		"home", "end", "collapse", "expand", "delete",
+		"home", "end", "draft_start", "draft_end", "collapse", "expand", "delete",
 		"word_left", "word_right", "delete_word_backward", "previous", "next",
 	} {
 		if empty.move(action, 80) {
