@@ -2,7 +2,10 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -200,6 +203,9 @@ func TestFolderSubcommandsHandleHelpAndRejectBadFlags(t *testing.T) {
 		{args: []string{"create", "docs", "--workspace="}, want: "Missing value for --workspace"},
 		{args: []string{"remove", "--bogus"}, want: `Unknown flag "--bogus"`},
 		{args: []string{"list", "extra"}, want: `Unexpected argument "extra"`},
+		{args: []string{"list", "--search"}, want: "Missing value for --search"},
+		{args: []string{"ls", "--search=  "}, want: "Missing value for --search"},
+		{args: []string{"list", "--search", "app", "extra"}, want: `Unexpected argument "extra"`},
 		{args: []string{"creat", "docs"}, want: `Did you mean "pearl folder create"?`},
 		{args: []string{"edti", "docs"}, want: `Did you mean "pearl folder edit"?`},
 		{args: []string{"remov", "docs"}, want: `Did you mean "pearl folder remove"?`},
@@ -212,6 +218,97 @@ func TestFolderSubcommandsHandleHelpAndRejectBadFlags(t *testing.T) {
 		})
 		if code != 2 || stdout != "" || !strings.Contains(stderr, test.want) {
 			t.Fatalf("folder %v: code=%d stdout=%q stderr=%q, want %q", test.args, code, stdout, stderr, test.want)
+		}
+	}
+}
+
+func TestFolderListSearchAndJSON(t *testing.T) {
+	client := startTestDaemon(t, answerRunner{})
+	ctx := t.Context()
+	run := func(args ...string) string {
+		t.Helper()
+		stdout, stderr, code := captureUpdateOutput(t, func() int { return Run(args) })
+		if code != 0 || stderr != "" {
+			t.Fatalf("%v: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+		return stdout
+	}
+	if out := run("folder", "--json"); strings.TrimSpace(out) != "[]" {
+		t.Fatalf("empty folder list = %q", out)
+	}
+	root := filepath.Join(t.TempDir(), "Release Notes")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	docs, err := client.createFolder(ctx, "My Docs", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.createFolder(ctx, "Backend", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.submitJob(ctx, "current", "write docs", "", docs.Name); err != nil {
+		t.Fatal(err)
+	}
+	old, err := client.submitJob(ctx, "old", "previous docs", "", docs.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.archiveJob(ctx, old.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	type mapping struct {
+		Name          string    `json:"name"`
+		WorkspaceRoot string    `json:"workspace_root"`
+		CreatedAt     time.Time `json:"created_at"`
+		JobCount      int       `json:"job_count"`
+	}
+	all := run("folder", "list", "--json")
+	var folders []mapping
+	if json.Unmarshal([]byte(all), &folders) != nil || len(folders) != 2 ||
+		folders[0].Name != "Backend" || folders[0].JobCount != 0 || folders[1].Name != docs.Name {
+		t.Fatalf("all folders = %s", all)
+	}
+	for _, args := range [][]string{
+		{"folder", "list", "--search", "MY doc", "--json"},
+		{"--json", "folders", "ls", "--search=release NOT"},
+		{"folder", "--json", "--search", "docs"},
+	} {
+		out := run(args...)
+		var rows []mapping
+		if json.Unmarshal([]byte(out), &rows) != nil || len(rows) != 1 || rows[0].Name != docs.Name ||
+			rows[0].WorkspaceRoot != docs.WorkspaceRoot || !rows[0].CreatedAt.Equal(docs.CreatedAt) || rows[0].JobCount != 1 {
+			t.Fatalf("%v: unexpected folder mapping %s", args, out)
+		}
+	}
+	if out := run("folder", "list", "--json", "--search=missing-project"); strings.TrimSpace(out) != "[]" {
+		t.Fatalf("no matches = %q", out)
+	}
+	out := run("folder", "--search", "release notes")
+	if !strings.Contains(out, "My Docs") || !strings.Contains(out, "JOBS") || strings.Contains(out, "Backend") {
+		t.Fatalf("filtered table = %q", out)
+	}
+	if out := run("folder", "ls", "--search=missing-project"); !strings.Contains(out, "No folders match") {
+		t.Fatalf("no matches = %q", out)
+	}
+}
+
+func TestFolderListJSONErrors(t *testing.T) {
+	t.Setenv("PEARL_CONFIG_DIR", socketTempDir(t, "pearl-folders-"))
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"folder", "list", "--search", "--json"}, "Missing value for --search"},
+		{[]string{"--json", "folder", "remove", "docs"}, "Unexpected argument"},
+		{[]string{"folder", "list", "--json"}, "daemon is unavailable"},
+	} {
+		stdout, stderr, code := captureUpdateOutput(t, func() int { return Run(test.args) })
+		var failure map[string]string
+		if code != 1 || stdout != "" || json.Unmarshal([]byte(stderr), &failure) != nil ||
+			!strings.Contains(failure["error"], test.want) {
+			t.Fatalf("%v: code=%d stdout=%q stderr=%q", test.args, code, stdout, stderr)
 		}
 	}
 }

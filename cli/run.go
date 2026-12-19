@@ -34,7 +34,7 @@ Usage:
   pearl --workspace <path> <command>                      Run a command in a workspace
   pearl job "prompt" [-n name] [-d | --workspace path]    Create a pending job
     -f, --folder name                                     Create the job in a folder
-  pearl folder [list]                                      List job folders
+  pearl folder [list] [--search text] [--json]             Find folders by name or directory
     create <name> [-d | --workspace path]                   Create a folder for a directory
     edit <name> [--workspace path]                         Change a folder's directory
     remove <name>                                          Remove a folder and keep its jobs
@@ -70,7 +70,7 @@ Usage:
   pearl help [command]                                     Show this help or a command's help
 
 Inspection commands support --json: version, status, daemon status, jobs,
-jobs view, and archive. Use <command> --help for command help.`
+jobs view, folder list, and archive. Use <command> --help for command help.`
 
 func Run(args []string) int {
 	if len(args) >= 1 && args[0] == "--workspace" {
@@ -90,7 +90,8 @@ func Run(args []string) int {
 	if commandHelp(args) {
 		return 0
 	}
-	if len(args) > 0 && (args[0] == "--json" || args[0] == "jobs" || args[0] == "archive" || args[0] == "status" || args[0] == "version" || (len(args) > 1 && args[0] == "daemon" && args[1] == "status")) {
+	if len(args) > 0 && (slices.Contains([]string{"--json", "jobs", "archive", "folder", "folders", "status", "version"}, args[0]) ||
+		(len(args) > 1 && args[0] == "daemon" && args[1] == "status")) {
 		if jsonOutput, rest := extractJSONFlag(args); jsonOutput {
 			return runJSONCommand(rest)
 		}

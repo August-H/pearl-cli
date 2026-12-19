@@ -14,7 +14,9 @@ import (
 )
 
 const folderUsage = `Usage:
-  pearl folder [list]                                List job folders
+  pearl folder [list] [--search text] [--json]       List saved folders across all workspaces
+    --search text                                    Match part of a name or path, ignoring case
+    --json                                           Print full paths, creation times and job counts
   pearl folder create <name> [-d | --workspace path] Create a folder (default: this directory)
   pearl folder edit <name> [--workspace path]        Change a folder's directory (default: picker)
   pearl folder remove <name>                         Remove a folder and keep its jobs`
@@ -24,8 +26,8 @@ func runFolder(args []string) int {
 }
 
 func runFolderWithPicker(args []string, pickDirectory func(string) (string, error)) int {
-	if len(args) == 0 {
-		return listFolders()
+	if len(args) == 0 || strings.HasPrefix(args[0], "--search") {
+		return listFolders(args)
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -36,11 +38,7 @@ func runFolderWithPicker(args []string, pickDirectory func(string) (string, erro
 			fmt.Println(folderUsage)
 			return 0
 		}
-		if len(args) != 1 {
-			fmt.Fprintf(os.Stderr, "Unexpected argument %q for pearl folder list\n%s\n", args[1], folderUsage)
-			return 2
-		}
-		return listFolders()
+		return listFolders(args)
 	case "create", "new", "edit":
 		return saveFolder(args[0] == "edit", args[1:], pickDirectory)
 	case "remove", "rm", "delete":
@@ -292,7 +290,69 @@ func removeFolder(name string) int {
 	return 0
 }
 
-func listFolders() int {
+func parseFolderList(args []string) (string, error) {
+	if len(args) > 0 && (args[0] == "list" || args[0] == "ls") {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return "", nil
+	}
+	var search string
+	if args[0] == "--search" {
+		if len(args) < 2 || strings.HasPrefix(args[1], "-") {
+			return "", errors.New("Missing value for --search")
+		}
+		search, args = args[1], args[2:]
+	} else if value, ok := strings.CutPrefix(args[0], "--search="); ok {
+		search, args = value, args[1:]
+	}
+	if len(args) != 0 {
+		return "", fmt.Errorf("Unexpected argument %q for pearl folder list", args[0])
+	}
+	if search = strings.TrimSpace(search); search == "" {
+		return "", errors.New("Missing value for --search")
+	}
+	return search, nil
+}
+
+type folderListRow struct {
+	store.Folder
+	JobCount int `json:"job_count"`
+}
+
+func folderListRows(ctx context.Context, client *daemonClient, search string) ([]folderListRow, error) {
+	folders, err := client.folders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query := strings.ToLower(search)
+	rows := make([]folderListRow, 0, len(folders))
+	for _, folder := range folders {
+		if query == "" || strings.Contains(strings.ToLower(folder.Name), query) ||
+			strings.Contains(strings.ToLower(folder.WorkspaceRoot), query) {
+			rows = append(rows, folderListRow{Folder: folder})
+		}
+	}
+	if len(rows) == 0 {
+		return rows, nil
+	}
+	jobs, err := client.jobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	counts := folderJobCounts(jobs)
+	for i := range rows {
+		rows[i].JobCount = counts[rows[i].Name]
+	}
+	return rows, nil
+}
+
+func listFolders(args []string) int {
+	search, err := parseFolderList(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n%s\n", err, folderUsage)
+		return 2
+	}
 	if err := ensureDaemonRunning(); err != nil {
 		return printError("Folders", err)
 	}
@@ -302,26 +362,25 @@ func listFolders() int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	folders, err := client.folders(ctx)
+	folders, err := folderListRows(ctx, client, search)
 	if err != nil {
 		return printError("Folders", err)
 	}
 	if len(folders) == 0 {
-		fmt.Println("No folders. Create one with: pearl folder create <name>")
+		if search != "" {
+			fmt.Printf("No folders match %q. Run `pearl folder list` to see all folders.\n", search)
+		} else {
+			fmt.Println("No folders. Create one with: pearl folder create <name>")
+		}
 		return 0
 	}
-	jobs, err := client.jobs(ctx)
-	if err != nil {
-		return printError("Folders", err)
-	}
-	counts := folderJobCounts(jobs)
 	color := os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
 		term.IsTerminal(int(os.Stdout.Fd()))
 	writer := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', tabwriter.StripEscape)
 	fmt.Fprintln(writer, jobBoardPaint(color, ansiBold+ansiCyan, "FOLDER\tJOBS\tDIRECTORY"))
 	for _, folder := range folders {
 		fmt.Fprintf(writer, "%s\t%d\t%s\n", singleLineTableText(folder.Name),
-			counts[folder.Name], displayJobDirectory(folder.WorkspaceRoot))
+			folder.JobCount, displayJobDirectory(folder.WorkspaceRoot))
 	}
 	_ = writer.Flush()
 	return 0
