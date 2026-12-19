@@ -629,7 +629,7 @@ func TestWaitingJobAppearsOnBoardAndRespondStreamsContinuation(t *testing.T) {
 		return attachWithClient(client, job.ID)
 	})
 	if exitCode != 0 || !strings.Contains(attachOutput, "Which color should I use?") ||
-		!strings.Contains(attachOutput, "pearl respond "+job.ID) {
+		!strings.Contains(attachOutput, "pearl respond "+shellEscapeArgument(job.ID)) {
 		t.Fatalf("waiting attach exit=%d output=%q", exitCode, attachOutput)
 	}
 
@@ -1041,7 +1041,7 @@ func TestAttachContextCancelDetachesCleanlyWhileRunningOrQueued(t *testing.T) {
 	if errOut.String() != "" {
 		t.Fatalf("detached running job wrote stderr: %q", errOut.String())
 	}
-	wantRunning := "Detached. Job long-job is still running in the background.\n  Reattach: pearl attach long-job\n  Cancel:   pearl cancel long-job\n"
+	wantRunning := fmt.Sprintf("Detached. Job long-job is still running in the background.\n  Reattach: pearl attach %[1]s\n  Cancel:   pearl cancel %[1]s\n", shellEscapeArgument("long-job"))
 	if !strings.Contains(out.String(), wantRunning) {
 		t.Fatalf("detached running output = %q, want %q", out.String(), wantRunning)
 	}
@@ -1069,7 +1069,7 @@ func TestAttachContextCancelDetachesCleanlyWhileRunningOrQueued(t *testing.T) {
 	if exitCode != 0 || errOut.String() != "" {
 		t.Fatalf("detached queued job exit=%d out=%q err=%q", exitCode, out.String(), errOut.String())
 	}
-	wantQueued := "Detached. Job release prep is still queued in the background.\n  Reattach: pearl attach release\\ prep\n  Cancel:   pearl cancel release\\ prep\n"
+	wantQueued := fmt.Sprintf("Detached. Job release prep is still queued in the background.\n  Reattach: pearl attach %[1]s\n  Cancel:   pearl cancel %[1]s\n", shellEscapeArgument("release prep"))
 	if out.String() != wantQueued {
 		t.Fatalf("detached queued output = %q, want %q", out.String(), wantQueued)
 	}
@@ -1102,23 +1102,21 @@ func TestRetryEnsuresDaemonRunning(t *testing.T) {
 
 func TestRunDetachPrintsAttachHint(t *testing.T) {
 	startTestDaemon(t, answerRunner{})
-	for _, tc := range []struct {
-		id     string
-		attach string
-	}{
-		{id: "quick-job", attach: "Attach: pearl attach quick-job"},
-		{id: "release prep", attach: "Attach: pearl attach release\\ prep"},
-	} {
+	for _, id := range []string{"quick-job", "release prep", "ship; draft & review"} {
+		want := "Attach: pearl attach '" + id + "'"
+		if runtime.GOOS == "windows" {
+			want = `Attach: pearl attach "` + id + `"`
+		}
 		if output, exitCode := captureTestStdout(t, func() int {
-			return Run([]string{"job", "-n", tc.id, "ship", "it"})
-		}); exitCode != 0 || !strings.Contains(output, "Job: "+tc.id) {
-			t.Fatalf("job %q exit=%d output=%q", tc.id, exitCode, output)
+			return Run([]string{"job", "-n", id, "ship", "it"})
+		}); exitCode != 0 || !strings.Contains(output, "Job: "+id) {
+			t.Fatalf("job %q exit=%d output=%q", id, exitCode, output)
 		}
 		output, exitCode := captureTestStdout(t, func() int {
-			return Run([]string{"run", "--detach", tc.id})
+			return Run([]string{"run", "--detach", id})
 		})
-		if exitCode != 0 || !strings.Contains(output, "Job: "+tc.id) || !strings.Contains(output, tc.attach) {
-			t.Fatalf("run --detach %q exit=%d output=%q, want %q", tc.id, exitCode, output, tc.attach)
+		if exitCode != 0 || !strings.Contains(output, "Job: "+id) || !strings.Contains(output, want) {
+			t.Fatalf("run --detach %q exit=%d output=%q, want %q", id, exitCode, output, want)
 		}
 	}
 }

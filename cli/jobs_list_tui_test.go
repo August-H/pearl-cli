@@ -163,8 +163,21 @@ func TestJobsListSpaceBuildsTerminalPromptCommands(t *testing.T) {
 	for _, test := range tests {
 		job := store.Job{ID: "release prep", Status: test.status}
 		if got := jobsListPreloadCommand(job); got != test.command {
-			t.Fatalf("%s preload = %q, want %q", test.status, got, test.command)
+			t.Fatalf("%s dashboard preload = %q, want %q", test.status, got, test.command)
 		}
+	}
+}
+
+func TestJobsListShellPreloadQuotesMetacharacters(t *testing.T) {
+	job := store.Job{ID: "a;id$(reboot)`x`", Status: store.JobPending}
+	got := jobsListShellPreloadCommand(job)
+	want := "run " + shellEscapeArgument(job.ID)
+	if got != want {
+		t.Fatalf("shell preload = %q, want %q", got, want)
+	}
+	folder := jobsListShellFolderJobCommand(`docs;rm -rf /`)
+	if folder != "job --folder "+shellEscapeArgument(`docs;rm -rf /`)+" " {
+		t.Fatalf("shell folder preload = %q", folder)
 	}
 }
 
