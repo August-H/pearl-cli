@@ -72,6 +72,37 @@ func TestAutonomousStatePollsMatchDetails(t *testing.T) {
 	}
 }
 
+func TestAutonomousJobsKeepInsertionOrderOnTimestampTie(t *testing.T) {
+	ctx := t.Context()
+	state := openTestStore(t)
+	session, err := state.CreateAutonomousSession(ctx, AutonomousConfig{Goal: "test", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two assignments can land on the same clock tick. Choose IDs whose
+	// alphabetical order is the reverse of their insertion order.
+	created := nowText()
+	want := []AutonomousState{{"zebra", JobQueued}, {"ant", JobQueued}}
+	for _, job := range want {
+		if _, err := state.db.ExecContext(ctx, `INSERT INTO jobs(id, prompt, workspace_root, status, created_at)
+VALUES (?, 'test', ?, ?, ?)`, job.ID, session.WorkspaceRoot, job.Status, created); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := state.db.ExecContext(ctx, `INSERT INTO autonomous_jobs(session_id, job_id, created_at)
+VALUES (?, ?, ?)`, session.ID, job.ID, created); err != nil {
+			t.Fatal(err)
+		}
+	}
+	states, err := state.AutonomousJobStates(ctx, session.ID)
+	if err != nil || !slices.Equal(states, want) {
+		t.Errorf("polled jobs = %v, want %v, err=%v", states, want, err)
+	}
+	jobs, err := state.ListAutonomousJobs(ctx, session.ID)
+	if err != nil || len(jobs) != 2 || jobs[0].ID != want[0].ID || jobs[1].ID != want[1].ID {
+		t.Errorf("full jobs = %v, want %v, err=%v", jobs, want, err)
+	}
+}
+
 // Each iteration polls six sessions. Each has 16 assignments (16 KiB each),
 // 14 completed reports (64 KiB each), one running job and one queued job.
 func BenchmarkAutonomousPolling(b *testing.B) {

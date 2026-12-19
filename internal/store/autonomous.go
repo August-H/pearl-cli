@@ -183,9 +183,7 @@ WHERE status IN ('running', 'reviewing', 'waiting_input') ORDER BY created_at`)
 }
 
 func (s *Store) AutonomousJobStates(ctx context.Context, sessionID string) ([]AutonomousState, error) {
-	return s.autonomousStates(ctx, `
-SELECT id, status FROM jobs
-WHERE id IN (SELECT job_id FROM autonomous_jobs WHERE session_id = ?) ORDER BY created_at`, sessionID)
+	return s.autonomousStates(ctx, `SELECT id, status `+autonomousJobRows, sessionID)
 }
 
 func (s *Store) autonomousStates(ctx context.Context, query string, args ...any) ([]AutonomousState, error) {

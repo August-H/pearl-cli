@@ -105,6 +105,11 @@ const jobFullPackExpr = `concat(` +
 	`octet_length(merge_commit),':',merge_commit,` +
 	`octet_length(merge_error),':',merge_error)`
 
+// Polling and full session details must agree on assignment order, even
+// when the clock gives consecutive inserts the same creation timestamp.
+const autonomousJobRows = `FROM jobs WHERE id IN (SELECT job_id FROM autonomous_jobs WHERE session_id = ?)
+ORDER BY created_at, rowid`
+
 var stmtSQL = [stmtCount]string{
 	stmtGetJob:    `SELECT ` + jobFullPackExpr + ` FROM jobs WHERE id = ?`,
 	stmtJobStatus: `SELECT status FROM jobs WHERE id = ?`,
@@ -223,8 +228,7 @@ WHERE l.id = 1`,
 	stmtLatestAutonomousSession:    `SELECT ` + autonomousSessionColumns + ` FROM autonomous_sessions ORDER BY created_at DESC LIMIT 1`,
 	stmtListOpenAutonomousSessions: `SELECT ` + autonomousSessionColumns + ` FROM autonomous_sessions WHERE status IN ('running', 'reviewing', 'waiting_input') ORDER BY created_at`,
 	stmtListAutonomousJobs: `SELECT COALESCE(group_concat(row_data, ''), '') FROM (
-SELECT ` + jobFullPackExpr + ` AS row_data
-FROM jobs WHERE id IN (SELECT job_id FROM autonomous_jobs WHERE session_id = ?) ORDER BY created_at)`,
+SELECT ` + jobFullPackExpr + ` AS row_data ` + autonomousJobRows + `)`,
 	stmtAutonomousStatusEvents: `SELECT COALESCE(group_concat(row_data, ''), '') FROM (
 SELECT concat(
     events.sequence,':',
