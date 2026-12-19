@@ -424,10 +424,15 @@ func runAutonomous(args []string) int {
 	maxCost := flags.Float64("max-cost-usd", 0, "reported spending cap for this session; zero uses settings")
 	resume := flags.String("resume", "", "open an autonomous session by ID")
 	latest := flags.Bool("latest", false, "open the latest autonomous session")
+	status := flags.Bool("status", false, "print session progress without opening the monitor")
+	asJSON := flags.Bool("json", false, "print session status as JSON")
 	workspacePath := flags.String("workspace", "", "workspace directory path for a new session")
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), `Usage: pearl autonomous ["goal"] [--workspace <path>]`)
 		fmt.Fprintln(flags.Output(), `       pearl autonomous --latest | --resume <session-id>`)
+		fmt.Fprintln(flags.Output(), `       pearl autonomous --status [--resume <session-id>] [--json]`)
+		fmt.Fprintln(flags.Output(), "  --status prints progress and a resume command for the latest session by default.")
+		fmt.Fprintln(flags.Output(), "  It requires a running daemon and does not open the interactive monitor.")
 		fmt.Fprintln(flags.Output(), "  Limits: --max-jobs N --max-tokens N --max-cost-usd USD. Zero uses settings.")
 		fmt.Fprintln(flags.Output(), "  Opens the form to start a session, with the goal filled in if you give one.")
 	}
@@ -437,11 +442,27 @@ func runAutonomous(args []string) int {
 		}
 		return 2
 	}
+	sessionID := strings.TrimSpace(*resume)
+	if *status || *asJSON {
+		valid := *status && flags.NArg() == 0 && !(*latest && sessionID != "")
+		flags.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "status", "latest", "json":
+			case "resume":
+				valid = valid && sessionID != ""
+			default:
+				valid = false
+			}
+		})
+		if !valid {
+			return autonomousStatusError(errors.New("usage: pearl autonomous --status [--resume <session-id>] [--json]"), *asJSON)
+		}
+		return runAutonomousStatus(sessionID, *asJSON)
+	}
 	if *maxJobs < 0 || *maxTokens < 0 || *maxCost < 0 || math.IsNaN(*maxCost) || math.IsInf(*maxCost, 0) {
 		return printError("Autonomous", errors.New("limits must be finite and nonnegative"))
 	}
 	goal := strings.TrimSpace(strings.Join(flags.Args(), " "))
-	sessionID := strings.TrimSpace(*resume)
 	opening := *latest || sessionID != ""
 	if *latest && sessionID != "" || opening && (goal != "" || *workspacePath != "" || *maxJobs != 0 || *maxTokens != 0 || *maxCost != 0) {
 		flags.Usage()
