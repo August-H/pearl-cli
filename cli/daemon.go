@@ -229,7 +229,7 @@ func startDaemon() int {
 	if err := pearlpaths.Ensure(paths); err != nil {
 		return printError("Daemon", err)
 	}
-	executable, err := os.Executable()
+	executable, err := frontendExecutable()
 	if err != nil {
 		return printError("Daemon", err)
 	}
@@ -468,7 +468,7 @@ func formatUSD(cost float64) string {
 }
 
 func installService() error {
-	executable, err := os.Executable()
+	executable, err := frontendExecutable()
 	if err != nil {
 		return err
 	}

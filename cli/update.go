@@ -155,7 +155,7 @@ func installLatestRelease(force bool) int {
 		return printError("Update", err)
 	}
 	defer body.Close()
-	if err := applyUpdate(body, selfupdate.Options{Checksum: expectedChecksum}); err != nil {
+	if err := applyUpdate(body, selfupdate.Options{Checksum: expectedChecksum, TargetPath: frontendPath}); err != nil {
 		if rollbackErr := selfupdate.RollbackError(err); rollbackErr != nil {
 			err = fmt.Errorf("%w; rollback also failed: %v", err, rollbackErr)
 		}

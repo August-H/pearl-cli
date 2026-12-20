@@ -1,0 +1,396 @@
+{
+  "metadata": {
+    "utc": "2026-12-20T08:18:00.509677+00:00",
+    "machine": {
+      "os": "macOS 15.8.5",
+      "kernel": "24.6.0",
+      "arch": "arm64",
+      "go": "go version go1.26.12 darwin/arm64",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "python": "3.14.6",
+      "cpu": "Apple M4",
+      "ram_bytes": 25769803776
+    },
+    "sha256": {
+      "go": "72890ffe3e494c3808188d6283751da18d51b1ccde2c2d490ef6ba21f7ebb3eb",
+      "rust": "1c45ec5ef1a508b44512034e49490edeb9fe8bc6d5211f8c5d511e9cca0a93a7"
+    },
+    "metric": "CLI process maximum resident set size in bytes",
+    "timer": "/usr/bin/time -l",
+    "scope": "Separate client processes using one shared Go daemon per fixture size. Daemon excluded.",
+    "warmups": 1,
+    "samples": 10,
+    "order": "Alternating Go/Rust, then Rust/Go",
+    "stdout": "/dev/null except dashboard (120 \u00d7 40 PTY)",
+    "validation": "Warmup checks parsed output parity or dashboard markers and graceful exit"
+  },
+  "workloads": [
+    {
+      "id": "version",
+      "label": "Version",
+      "description": "Fresh process with no daemon",
+      "args": [
+        "version",
+        "--json"
+      ],
+      "go": {
+        "median_bytes": 9568256.0,
+        "samples_bytes": [
+          9732096,
+          9568256,
+          9535488,
+          9846784,
+          9535488,
+          9568256,
+          9617408,
+          9748480,
+          9551872,
+          9568256
+        ]
+      },
+      "rust": {
+        "median_bytes": 3424256.0,
+        "samples_bytes": [
+          3424256,
+          3670016,
+          3424256,
+          3424256,
+          3424256,
+          3424256,
+          3440640,
+          3424256,
+          3424256,
+          3588096
+        ]
+      },
+      "reduction_pct": 64.21232876712328
+    },
+    {
+      "id": "skills",
+      "label": "List 500 skills",
+      "description": "500 Markdown files with 4 KiB bodies",
+      "args": [
+        "skills",
+        "list"
+      ],
+      "go": {
+        "median_bytes": 15646720.0,
+        "samples_bytes": [
+          15646720,
+          15810560,
+          15220736,
+          15695872,
+          15269888,
+          15122432,
+          15925248,
+          15400960,
+          15794176,
+          15646720
+        ]
+      },
+      "rust": {
+        "median_bytes": 3809280.0,
+        "samples_bytes": [
+          4587520,
+          3964928,
+          3883008,
+          3801088,
+          3686400,
+          3866624,
+          3686400,
+          3801088,
+          3817472,
+          3702784
+        ]
+      },
+      "reduction_pct": 75.6544502617801
+    },
+    {
+      "id": "status",
+      "label": "Daemon status",
+      "description": "Empty job queue",
+      "args": [
+        "status",
+        "--json"
+      ],
+      "go": {
+        "median_bytes": 10780672.0,
+        "samples_bytes": [
+          10862592,
+          11026432,
+          10649600,
+          10797056,
+          10731520,
+          10567680,
+          10846208,
+          10797056,
+          10764288,
+          10682368
+        ]
+      },
+      "rust": {
+        "median_bytes": 3883008.0,
+        "samples_bytes": [
+          3883008,
+          3981312,
+          3981312,
+          3883008,
+          3833856,
+          3833856,
+          3817472,
+          4030464,
+          3883008,
+          3981312
+        ]
+      },
+      "reduction_pct": 63.98176291793314
+    },
+    {
+      "id": "jobs_100",
+      "label": "List 100 jobs",
+      "description": "1 KiB prompt per job, JSON output",
+      "args": [
+        "jobs",
+        "--all",
+        "--json"
+      ],
+      "go": {
+        "median_bytes": 12304384.0,
+        "samples_bytes": [
+          12255232,
+          12468224,
+          12271616,
+          12337152,
+          12468224,
+          12304384,
+          12468224,
+          12173312,
+          11993088,
+          12304384
+        ]
+      },
+      "rust": {
+        "median_bytes": 4128768.0,
+        "samples_bytes": [
+          4276224,
+          4096000,
+          4341760,
+          4128768,
+          4128768,
+          4276224,
+          4014080,
+          4292608,
+          4096000,
+          4063232
+        ]
+      },
+      "reduction_pct": 66.44474034620507
+    },
+    {
+      "id": "jobs_1000",
+      "label": "List 1,000 jobs",
+      "description": "1 KiB prompt per job, JSON output",
+      "args": [
+        "jobs",
+        "--all",
+        "--json"
+      ],
+      "go": {
+        "median_bytes": 19759104.0,
+        "samples_bytes": [
+          19103744,
+          19955712,
+          19922944,
+          19283968,
+          20070400,
+          19644416,
+          19972096,
+          19349504,
+          19873792,
+          19513344
+        ]
+      },
+      "rust": {
+        "median_bytes": 4333568.0,
+        "samples_bytes": [
+          4227072,
+          4374528,
+          4505600,
+          4341760,
+          4227072,
+          4210688,
+          4407296,
+          4210688,
+          4489216,
+          4325376
+        ]
+      },
+      "reduction_pct": 78.06799336650083
+    },
+    {
+      "id": "jobs_10000",
+      "label": "List 10,000 jobs",
+      "description": "1 KiB prompt per job, JSON output",
+      "args": [
+        "jobs",
+        "--all",
+        "--json"
+      ],
+      "go": {
+        "median_bytes": 84189184.0,
+        "samples_bytes": [
+          84328448,
+          83853312,
+          84475904,
+          84688896,
+          83902464,
+          83640320,
+          84049920,
+          86933504,
+          83623936,
+          84328448
+        ]
+      },
+      "rust": {
+        "median_bytes": 4644864.0,
+        "samples_bytes": [
+          4636672,
+          4685824,
+          4620288,
+          4702208,
+          4669440,
+          4620288,
+          4653056,
+          4440064,
+          4718592,
+          4636672
+        ]
+      },
+      "reduction_pct": 94.48282572735233
+    },
+    {
+      "id": "folders",
+      "label": "Folder search",
+      "description": "10 matches in 100 folders, counts across 10,000 jobs",
+      "args": [
+        "folder",
+        "list",
+        "--search",
+        "docs",
+        "--json"
+      ],
+      "go": {
+        "median_bytes": 47325184.0,
+        "samples_bytes": [
+          46678016,
+          47038464,
+          46972928,
+          47890432,
+          47005696,
+          47693824,
+          47316992,
+          47595520,
+          47333376,
+          47579136
+        ]
+      },
+      "rust": {
+        "median_bytes": 4390912.0,
+        "samples_bytes": [
+          4407296,
+          4390912,
+          4407296,
+          4390912,
+          4358144,
+          4440064,
+          4390912,
+          4374528,
+          4390912,
+          4341760
+        ]
+      },
+      "reduction_pct": 90.72182793837632
+    },
+    {
+      "id": "transcript",
+      "label": "View transcript",
+      "description": "1,024 messages with 4 MiB total content",
+      "args": [
+        "jobs",
+        "view",
+        "task-00000",
+        "--json"
+      ],
+      "go": {
+        "median_bytes": 35151872.0,
+        "samples_bytes": [
+          35307520,
+          35110912,
+          36388864,
+          35143680,
+          35143680,
+          35094528,
+          34996224,
+          35160064,
+          35602432,
+          36077568
+        ]
+      },
+      "rust": {
+        "median_bytes": 4358144.0,
+        "samples_bytes": [
+          4374528,
+          4456448,
+          4194304,
+          4358144,
+          4358144,
+          4407296,
+          4243456,
+          4620288,
+          4210688,
+          4177920
+        ]
+      },
+      "reduction_pct": 87.60195758564437
+    },
+    {
+      "id": "dashboard",
+      "label": "Open inbox",
+      "description": "6 waiting jobs among 10,000, first frame through exit",
+      "args": [
+        "dashboard"
+      ],
+      "go": {
+        "median_bytes": 48865280.0,
+        "samples_bytes": [
+          48857088,
+          48349184,
+          48775168,
+          48529408,
+          49479680,
+          48873472,
+          48939008,
+          49233920,
+          48480256,
+          48988160
+        ]
+      },
+      "rust": {
+        "median_bytes": 5136384.0,
+        "samples_bytes": [
+          5144576,
+          5177344,
+          5128192,
+          5095424,
+          5177344,
+          5095424,
+          5062656,
+          5095424,
+          5177344,
+          5193728
+        ]
+      },
+      "reduction_pct": 89.48868398994132
+    }
+  ]
+}

@@ -49,6 +49,15 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	// Exercise an already-built client against the same daemon fixtures.
+	if binary := os.Getenv("PEARL_TEST_BINARY"); binary != "" {
+		if !filepath.IsAbs(binary) {
+			fmt.Fprintln(os.Stderr, "PEARL_TEST_BINARY must be absolute")
+			os.Exit(2)
+		}
+		pearlBinary = binary
+		os.Exit(m.Run())
+	}
 	directory, err := os.MkdirTemp("", "pearl-functional-build-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

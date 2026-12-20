@@ -1,0 +1,40 @@
+[package]
+name = "pearl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["bundled-engine"]
+bundled-engine = ["dep:sha2"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+chunked_transfer = "1"
+crossterm = "0.29"
+ctrlc = { version = "3", features = ["termination"] }
+httparse = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = { version = "0.10", optional = true }
+shell-words = "1"
+tempfile = "3"
+unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "process"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+[build-dependencies]
+sha2 = { version = "0.10", optional = true }

@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pearl CLI · Peak memory</title>
+<style>
+:root {
+  --ink:var(--foreground, CanvasText);
+  --sub:var(--muted-foreground,GrayText);
+  --rule:var(--border, color-mix(in srgb, CanvasText 15%, transparent));
+  --go:var(--chart-1, #5072ce);
+  --rs:var(--chart-2, #159579);
+  --sans:var(--font-sans,system-ui,sans-serif);
+  --mono:var(--font-mono,ui-monospace,monospace);
+}
+*{box-sizing:border-box}
+body{color:var(--ink);font:14px/1.4 var(--sans);margin:0;font-variant-numeric:tabular-nums}
+main{max-width:900px;margin:auto}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none;padding:0;font-variant-numeric:tabular-nums}
+button:focus-visible{outline:2px solid var(--ring,var(--rs));outline-offset:2px}
+.title,.legend,.options,.scope,.measure{display:flex;align-items:center;gap:12px}
+.title,.scope{justify-content:space-between;flex-wrap:wrap;gap:6px}
+h2{font-size:15px;letter-spacing:-.015em;font-weight:620;margin:0}
+.sub,footer{font-size:12px;color:var(--sub)}
+.legend{gap:16px;font-size:12px}
+.key{display:inline-flex;align-items:center;gap:6px}
+.key:before{content:"";width:9px;height:9px;display:inline-block;background:var(--key);border-radius:3px}
+.go{--key:var(--go)}
+.rs{--key:var(--rs)}
+.top{display:grid;grid-template-columns:1fr minmax(178px,29%);align-items:center;gap:24px;margin:12px 0 18px}
+#scale{height:215px;min-width:0;width:100%;display:block}
+#scale text{font:11px var(--sans);fill:var(--sub)}
+#scale .amount{font-weight:600;fill:var(--ink);font-size:12px}
+#scale .mark{cursor:pointer;outline:none}
+#scale .ghost{fill:transparent}
+#scale .mark:focus-visible .ghost,#scale .mark:hover .ghost{fill:color-mix(in srgb,var(--ink) 6%, transparent)}
+#scale .chosen{font-weight:700;fill:var(--ink)}
+#spot{border-left:1px solid var(--rule);padding-left:20px}
+#n{font-size:12px;font-weight:540}
+#rate{font-size:clamp(32px,5.5vw,43px);letter-spacing:-.055em;font-weight:610;line-height:1.15;margin:5px 0}
+#diff{font-size:13px;line-height:1.45}
+.options{gap:4px;margin:13px 0 0}
+.choice{font-size:11.5px;padding:4px 7px;border-radius:6px;border:1px solid var(--rule);color:var(--sub)}
+.choice[aria-pressed=true]{background:var(--secondary, ButtonFace);border-color:transparent;color:var(--ink);font-weight:600}
+.rule{border-top:1px solid var(--rule);padding-top:15px}
+.row{width:100%;display:grid;grid-template-columns:155px 1fr 55px 55px 68px;gap:10px;align-items:center;text-align:right;height:46px;border-bottom:1px solid var(--rule);font-size:13px}
+.row:first-child{height:32px;font-size:11.5px;color:var(--sub)}
+.name{text-align:left}
+.name b{display:block;font-weight:540;font-size:13px}
+.name small{font-size:11px;color:var(--sub)}
+button.row:is(:hover,:focus-visible),button.row[aria-pressed=true]{background:color-mix(in srgb,var(--ink) 4%,transparent)}
+.bars{display:grid;grid-template-rows:7px 7px;gap:4px;align-content:center;height:30px;border-left:1px solid var(--rule);background:repeating-linear-gradient(to right,transparent 0, transparent calc(25% - 1px),var(--rule) calc(25% - 1px),var(--rule) 25%)}
+.bars span{display:block;width:var(--width);background:var(--key);border-radius:0 3px 3px 0}
+.num{font-size:12.5px}
+.saved{font-weight:620}
+.axis{display:flex;justify-content:space-between;font-size:10.5px}
+#detail{margin-top:12px;font-size:12px;min-height:43px}
+#command{font:11.5px var(--mono);overflow-wrap:anywhere}
+#range{color:var(--sub);margin-top:4px}
+footer{line-height:1.55;margin-top:10px;padding-top:10px;border-top:1px solid var(--rule)}
+@media(max-width:590px){
+ .top{grid-template-columns:1fr;gap:5px;margin:6px 0 16px}
+ #spot{border:none;padding:0;display:grid;grid-template-columns:auto 1fr;column-gap:15px;align-items:center}
+ #n,#diff{grid-column:1}
+ #rate{grid-column:1;grid-row:2;font-size:30px}
+ .options{grid-column:2;grid-row:1/4;justify-content:flex-end;margin:0}
+ .choice{padding:4px 6px;font-size:11px}
+ .row{grid-template-columns:110px minmax(40px,1fr) 41px 41px 49px;gap:5px;height:51px;font-size:11.5px}
+ .row:first-child{font-size:10px}
+ .name b{font-size:12px}
+ .name small{font-size:10px}
+ .num{font-size:11px}
+ .key:before{width:7px;height:7px}
+ .axis span:not(:first-child,:last-child){display:none}
+ #diff{font-size:12px}
+ #scale{height:201px}
+ #detail{min-height:60px}
+}
+@media(max-width:365px){.row{grid-template-columns:100px 1fr 38px 38px 43px;gap:4px}.options{gap:2px}.choice{padding:4px}.legend{gap:9px}.title h2{font-size:14px}}
+</style>
+</head>
+<body>
+<main>
+<section aria-label="Job export memory">
+  <div class="title"><h2>Peak RAM when exporting jobs</h2><div class="legend"><span class="key go">Go</span><span class="key rs">Rust</span></div></div>
+  <div class="sub">Median peak RSS in MiB · 1 KiB prompt per job</div>
+  <div class="top">
+    <svg id="scale" role="img" aria-label="Peak memory at 100, 1,000 and 10,000 jobs"></svg>
+    <div id="spot">
+      <div id="n"></div><div id="rate" aria-live="polite"></div><div id="diff"></div>
+      <div class="options" aria-label="Job count"></div>
+    </div>
+  </div>
+</section>
+<section class="rule">
+  <div class="title"><h2>Peak RAM for other tasks</h2><span class="sub">Select a row for the sample range</span></div>
+  <div id="rows"></div>
+  <div id="detail" aria-live="polite"><div id="command"></div><div id="range"></div></div>
+</section>
+<footer></footer>
+</main>
+<script type="application/json" id="data">{"metadata":{"utc":"2026-12-20T08:18:00.509677+00:00","machine":{"os":"macOS 15.8.5","kernel":"24.6.0","arch":"arm64","go":"go version go1.26.12 darwin/arm64","rustc":"rustc 1.100.1 (20ddd0171 2026-11-25)","python":"3.14.6","cpu":"Apple M4","ram_bytes":25769803776},"sha256":{"go":"72890ffe3e494c3808188d6283751da18d51b1ccde2c2d490ef6ba21f7ebb3eb","rust":"1c45ec5ef1a508b44512034e49490edeb9fe8bc6d5211f8c5d511e9cca0a93a7"},"metric":"CLI process maximum resident set size in bytes","timer":"/usr/bin/time -l","scope":"Separate client processes using one shared Go daemon per fixture size. Daemon excluded.","warmups":1,"samples":10,"order":"Alternating Go/Rust, then Rust/Go","stdout":"/dev/null except dashboard (120 \u00d7 40 PTY)","validation":"Warmup checks parsed output parity or dashboard markers and graceful exit"},"workloads":[{"id":"version","label":"Version","description":"Fresh process with no daemon","args":["version","--json"],"go":{"median_bytes":9568256.0,"samples_bytes":[9732096,9568256,9535488,9846784,9535488,9568256,9617408,9748480,9551872,9568256]},"rust":{"median_bytes":3424256.0,"samples_bytes":[3424256,3670016,3424256,3424256,3424256,3424256,3440640,3424256,3424256,3588096]},"reduction_pct":64.21232876712328},{"id":"skills","label":"List 500 skills","description":"500 Markdown files with 4 KiB bodies","args":["skills","list"],"go":{"median_bytes":15646720.0,"samples_bytes":[15646720,15810560,15220736,15695872,15269888,15122432,15925248,15400960,15794176,15646720]},"rust":{"median_bytes":3809280.0,"samples_bytes":[4587520,3964928,3883008,3801088,3686400,3866624,3686400,3801088,3817472,3702784]},"reduction_pct":75.6544502617801},{"id":"status","label":"Daemon status","description":"Empty job queue","args":["status","--json"],"go":{"median_bytes":10780672.0,"samples_bytes":[10862592,11026432,10649600,10797056,10731520,10567680,10846208,10797056,10764288,10682368]},"rust":{"median_bytes":3883008.0,"samples_bytes":[3883008,3981312,3981312,3883008,3833856,3833856,3817472,4030464,3883008,3981312]},"reduction_pct":63.98176291793314},{"id":"jobs_100","label":"List 100 jobs","description":"1 KiB prompt per job, JSON output","args":["jobs","--all","--json"],"go":{"median_bytes":12304384.0,"samples_bytes":[12255232,12468224,12271616,12337152,12468224,12304384,12468224,12173312,11993088,12304384]},"rust":{"median_bytes":4128768.0,"samples_bytes":[4276224,4096000,4341760,4128768,4128768,4276224,4014080,4292608,4096000,4063232]},"reduction_pct":66.44474034620507},{"id":"jobs_1000","label":"List 1,000 jobs","description":"1 KiB prompt per job, JSON output","args":["jobs","--all","--json"],"go":{"median_bytes":19759104.0,"samples_bytes":[19103744,19955712,19922944,19283968,20070400,19644416,19972096,19349504,19873792,19513344]},"rust":{"median_bytes":4333568.0,"samples_bytes":[4227072,4374528,4505600,4341760,4227072,4210688,4407296,4210688,4489216,4325376]},"reduction_pct":78.06799336650083},{"id":"jobs_10000","label":"List 10,000 jobs","description":"1 KiB prompt per job, JSON output","args":["jobs","--all","--json"],"go":{"median_bytes":84189184.0,"samples_bytes":[84328448,83853312,84475904,84688896,83902464,83640320,84049920,86933504,83623936,84328448]},"rust":{"median_bytes":4644864.0,"samples_bytes":[4636672,4685824,4620288,4702208,4669440,4620288,4653056,4440064,4718592,4636672]},"reduction_pct":94.48282572735233},{"id":"folders","label":"Folder search","description":"10 matches in 100 folders, counts across 10,000 jobs","args":["folder","list","--search","docs","--json"],"go":{"median_bytes":47325184.0,"samples_bytes":[46678016,47038464,46972928,47890432,47005696,47693824,47316992,47595520,47333376,47579136]},"rust":{"median_bytes":4390912.0,"samples_bytes":[4407296,4390912,4407296,4390912,4358144,4440064,4390912,4374528,4390912,4341760]},"reduction_pct":90.72182793837632},{"id":"transcript","label":"View transcript","description":"1,024 messages with 4 MiB total content","args":["jobs","view","task-00000","--json"],"go":{"median_bytes":35151872.0,"samples_bytes":[35307520,35110912,36388864,35143680,35143680,35094528,34996224,35160064,35602432,36077568]},"rust":{"median_bytes":4358144.0,"samples_bytes":[4374528,4456448,4194304,4358144,4358144,4407296,4243456,4620288,4210688,4177920]},"reduction_pct":87.60195758564437},{"id":"dashboard","label":"Open inbox","description":"6 waiting jobs among 10,000, first frame through exit","args":["dashboard"],"go":{"median_bytes":48865280.0,"samples_bytes":[48857088,48349184,48775168,48529408,49479680,48873472,48939008,49233920,48480256,48988160]},"rust":{"median_bytes":5136384.0,"samples_bytes":[5144576,5177344,5128192,5095424,5177344,5095424,5062656,5095424,5177344,5193728]},"reduction_pct":89.48868398994132}]}</script>
+<script>
+const data = JSON.parse(document.querySelector('#data').textContent);
+const find = s=>document.querySelector(s);
+const mib = n=>n/1048576;
+const values = Object.fromEntries(data.workloads.map(d=>[d.id,{...d,g:mib(d.go.median_bytes),r:mib(d.rust.median_bytes)}]));
+const counts = [100,1000,10000], jobs = counts.map(c=>values['jobs_'+c]);
+const pct = d=>Math.abs(d.reduction_pct).toFixed(1)+'%';
+const fmt = x=>x.toFixed(2);
+const svg = find('#scale');
+let selected=2;
+function draw(){
+  const w=svg.clientWidth, h=svg.clientHeight, bottom=h-45;
+  const step=Math.ceil(Math.max(...jobs.map(d=>Math.max(d.g,d.r)))/20)*5;
+  const x=i=>54+(w-93)*i/2, y=n=>bottom-n/(step*4)*(bottom-13);
+  let s='';
+  for(let i=0;i<=4;i++){
+    const t=i*step;
+    s+='<path d="M29 '+y(t)+'H'+(w-5)+'" stroke="var(--rule)" stroke-dasharray="'+(i?'3 4':'none')+'"/><text x="21" y="'+(y(t)+4)+'" text-anchor="end">'+t+'</text>';
+  }
+  for(const [k,col] of [['g','--go'],['r','--rs']]){
+    const coords = jobs.map((d,i)=>x(i)+','+y(d[k])).join(' ');
+    s+='<polyline points="'+coords+'" fill="none" stroke="var('+col+')" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.6"/>';
+  }
+  jobs.forEach((d,i)=>{
+    let xx=x(i);
+    s+='<g class="mark" data-i="'+i+'"><rect class="ghost" x="'+(xx-29)+'" y="0" width="58" height="'+h+'" rx="6"/>';
+    for(const [k,col,dy] of [['g','--go',-11],['r','--rs',17]]){
+      if(i===selected)s+='<circle cx="'+xx+'" cy="'+y(d[k])+'" r="9" fill="var('+col+')" opacity=".15"/>';
+      s+='<circle cx="'+xx+'" cy="'+y(d[k])+'" r="4" fill="var('+col+')"/><text class="amount" text-anchor="middle" x="'+xx+'" y="'+(y(d[k])+dy)+'">'+fmt(d[k])+'</text>';
+    }
+    s+='<text x="'+xx+'" text-anchor="middle" class="'+(i===selected?'chosen':'')+'" y="'+(h-5)+'">'+counts[i].toLocaleString('en-US')+' jobs</text></g>';
+  });
+  svg.innerHTML=s;
+  svg.querySelectorAll('.mark').forEach(g=>g.onclick=()=>select(+g.dataset.i));
+}
+function select(i){
+  selected=i;
+  const d=jobs[i], count=counts[i].toLocaleString('en-US');
+  find('#n').textContent=count+' jobs · Rust vs Go';
+  find('#rate').textContent=pct(d);
+  find('#diff').textContent=(d.g>=d.r?'less':'more')+' RAM · '+fmt(Math.abs(d.g-d.r))+' MiB';
+  document.querySelectorAll('.choice').forEach((b,n)=>b.setAttribute('aria-pressed',n===i));
+  draw();
+}
+counts.forEach((n,i)=>{
+  const b=document.createElement('button'); b.className='choice'; b.textContent=n.toLocaleString('en-US');
+  b.setAttribute('aria-label',b.textContent+' jobs'); b.onclick=()=>select(i); find('.options').append(b);
+});
+select(selected);
+new ResizeObserver(draw).observe(svg);
+const cases=[
+ ['dashboard','Open inbox','6 waiting of 10,000'],['folders','Search folders','100 folders · 10k jobs'],
+ ['transcript','Read transcript','4 MiB of messages'],['skills','List skills','500 Markdown files'],
+ ['status','Daemon status','Empty queue'],['version','Show version','No daemon']
+];
+const cap=Math.ceil(Math.max(...cases.map(([id])=>Math.max(values[id].g,values[id].r)))/20)*20;
+find('#rows').innerHTML='<div class="row"><span class="name">Task</span><span class="axis">'+[0,1,2,3,4].map(n=>'<span>'+cap*n/4+(n===4?' MiB':'')+'</span>').join('')+'</span><span><span class="key go">Go</span></span><span><span class="key rs">Rust</span></span><span>Saved</span></div>';
+function inspect(id){
+  const d=values[id];
+  document.querySelectorAll('button.row').forEach(b=>b.setAttribute('aria-pressed', b.dataset.id===id));
+  const range=k=>{const a=d[k].samples_bytes.map(mib);return fmt(Math.min(...a))+'–'+fmt(Math.max(...a))};
+  find('#command').textContent='pearl '+d.args.join(' ');
+  find('#range').textContent='Go '+range('go')+' MiB   ·   Rust '+range('rust')+' MiB   ·   '+fmt(Math.abs(d.g-d.r))+' MiB '+(d.g>=d.r?'saved':'more');
+}
+for(const [id,label,sub] of cases){
+  const d=values[id], b=document.createElement('button');
+  b.className='row';b.dataset.id=id;b.onclick=()=>inspect(id);
+  b.innerHTML='<span class="name"><b>'+label+'</b><small>'+sub+'</small></span><span class="bars"><span class="go" style="--width:'+100*d.g/cap+'%"></span><span class="rs" style="--width:'+100*d.r/cap+'%"></span></span><span class="num">'+fmt(d.g)+'</span><span class="num">'+fmt(d.r)+'</span><span class="saved">'+(d.g<d.r?'−':'')+pct(d)+'</span>';
+  find('#rows').append(b);
+}
+inspect('dashboard');
+const m=data.metadata;
+find('footer').textContent=(m.machine.cpu||m.machine.arch)+' · '+m.machine.os+' · '+m.samples+' runs per client, alternating order. Each measurement covers a fresh client process. The shared Go daemon and provider processes are excluded.';
+</script>
+</body>
+</html>

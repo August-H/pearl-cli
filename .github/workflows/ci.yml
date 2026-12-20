@@ -32,6 +32,10 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
+      - name: Rust format and lint
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
       - name: Check Go modules
         run: |
           go mod verify
@@ -145,29 +149,17 @@ jobs:
           go test -run='^$' -fuzz=FuzzChatGPTStreamParsing -fuzztime=5s ./agent
           go test -run='^$' -fuzz=FuzzUnifiedDiff -fuzztime=5s ./internal/workspacechanges
           go test -run='^$' -fuzz=FuzzResolveContainment -fuzztime=5s ./internal/workspacepath
-      - name: Build CLI (Unix)
-        if: runner.os != 'Windows'
+      - name: Build and test Rust client
         shell: bash
         run: |
           mkdir -p test-results/smoke
-          COMMIT="$(git rev-parse --short HEAD)"
-          DATE="$(date -u +%Y-%m-%d)"
-          go build -trimpath \
-            -ldflags "-s -w \
-              -X github.com/August-H/pearl-cli/cli.version=0.0.0-ci \
-              -X github.com/August-H/pearl-cli/cli.commit=${COMMIT} \
-              -X github.com/August-H/pearl-cli/cli.date=${DATE}" \
-            -o test-results/smoke/pearl ./cmd/pearl
-      - name: Build CLI (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path test-results/smoke | Out-Null
-          $commit = (git rev-parse --short HEAD).Trim()
-          $date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
-          go build -trimpath `
-            -ldflags "-s -w -X github.com/August-H/pearl-cli/cli.version=0.0.0-ci -X github.com/August-H/pearl-cli/cli.commit=$commit -X github.com/August-H/pearl-cli/cli.date=$date" `
-            -o test-results/smoke/pearl.exe ./cmd/pearl
+          EXT=""
+          [ "$RUNNER_OS" = "Windows" ] && EXT=".exe"
+          export PEARL_VERSION=0.0.0-ci PEARL_COMMIT="$(git rev-parse --short HEAD)" PEARL_DATE="$(date -u +%Y-%m-%d)"
+          cargo test --locked
+          cargo build --release --locked
+          cp "target/release/pearl$EXT" "test-results/smoke/pearl$EXT"
+          PEARL_TEST_BINARY="${GITHUB_WORKSPACE}/test-results/smoke/pearl$EXT" go test ./tests/functional -count=1 -timeout 5m
       - name: CLI smoke test (Unix)
         if: runner.os != 'Windows'
         shell: bash

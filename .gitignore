@@ -10,3 +10,4 @@ test-results/
 *.exe
 *.log
 .DS_Store
+/target/

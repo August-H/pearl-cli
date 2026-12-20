@@ -1,30 +1,34 @@
-MODULE := github.com/August-H/pearl-cli
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
-DATE := $(shell date -u +%Y-%m-%d)
-LDFLAGS := -s -w \
-	-X $(MODULE)/cli.version=$(VERSION) \
-	-X $(MODULE)/cli.commit=$(COMMIT) \
-	-X $(MODULE)/cli.date=$(DATE)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+DATE ?= $(shell date -u +%Y-%m-%d)
+CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
+RELEASE = $(CURDIR)/target/release/pearl
 
-.PHONY: build install test test-functional test-race clean
+.PHONY: build release install test test-functional test-race clean
 
-build:
-	go build -trimpath -ldflags "$(LDFLAGS)" -o pearl ./cmd/pearl
+release:
+	PEARL_VERSION="$(VERSION)" PEARL_COMMIT="$(COMMIT)" PEARL_DATE="$(DATE)" $(CARGO) build --locked --release
+
+build: release
+	install -m 755 "$(RELEASE)" pearl
 
 install: build
 	mkdir -p "$$(go env GOPATH)/bin"
 	install -m 755 pearl "$$(go env GOPATH)/bin/pearl"
 
-test:
-	go vet ./... && go test ./... -count=1 -timeout 5m
+test: release
+	$(CARGO) test --locked
+	go vet ./...
+	PEARL_TEST_BINARY="$(RELEASE)" go test ./... -count=1 -timeout 5m
 
-test-functional:
-	go test ./tests/functional -count=1 -timeout 5m
+test-functional: release
+	PEARL_TEST_BINARY="$(RELEASE)" go test ./tests/functional -count=1 -timeout 5m
 
-test-race:
-	go vet ./... && go test -race ./... -count=1 -timeout 5m
+test-race: release
+	go vet ./...
+	PEARL_TEST_BINARY="$(RELEASE)" go test -race ./... -count=1 -timeout 5m
 
 clean:
+	$(CARGO) clean
 	rm -f pearl
 	rm -rf test-results

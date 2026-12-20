@@ -18,11 +18,23 @@ curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercont
 irm https://raw.githubusercontent.com/August-H/pearl-cli/main/install.ps1 | iex
 ```
 
-**From source** (requires Go and a C toolchain for SQLite/cgo):
+**From source**
+
+Install stable Rust with Cargo, Go (see `go.mod`), and a C compiler for SQLite/cgo. Build this branch locally to try the Rust client. The installation scripts above fetch the latest published release.
 
 ```bash
 make install
 ```
+
+## Rust client and background engine
+
+`make release` builds `target/release/pearl`. The command parser, terminal UI, HTTP client, event stream, JSON exports, model picker, skills, service registration and autonomous session UI are Rust. The default binary embeds the Go engine for daemon work, SQLite, agent execution and sandboxing, provider sign-in and live requests, and verified updates. Existing workspaces and running Pearl daemons use the same socket API. The original Go client remains available for regression tests.
+
+When the engine is needed, Pearl stores a versioned executable in the private `runtime/` subdirectory of the config directory. It checks the cached file against the digest embedded at build time. A running daemon keeps its own version until restarted.
+
+To build just the Rust client without a Go toolchain, run `cargo build --release --locked --no-default-features`. It works with an existing daemon. Starting a daemon or using other engine-backed operations requires a matching `pearl-engine` executable beside the client. Build that helper separately with `go build -trimpath -o target/release/pearl-engine ./cmd/pearl-engine` if needed.
+
+`make test` runs the Rust unit tests and the Go suites, using the Rust executable for end-to-end CLI tests. The [memory benchmark](benchmarks/README.md) compares client peak RSS with the original Go build. Large JSON exports use an anonymous temporary file after 128 KiB so an incomplete result never reaches stdout on a daemon error.
 
 ## Quick start
 
