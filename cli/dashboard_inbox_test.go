@@ -58,8 +58,8 @@ func TestInboxDoesNotCaptureDraftsOrCommandOutput(t *testing.T) {
 			t.Fatalf("command should own the keyboard: %+v", view)
 		}
 	}
-	view := dashboardJobDetailsView{sections: []jobViewSection{{Title: "Overview"}, {Title: "Transcript"}, {Title: "Model used"}}}
-	view.focusTranscript()
+	view := jobViewState{sections: []jobViewSection{{Title: "Overview"}, {Title: "Transcript"}, {Title: "Model used"}}}
+	view.focusTranscript(80)
 	if view.selected != 1 || !view.sections[1].Expanded {
 		t.Fatalf("transcript is not open: %+v", view)
 	}

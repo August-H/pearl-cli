@@ -78,11 +78,13 @@ func (inbox dashboardInbox) shortcut(key rune) []string {
 	return nil
 }
 
-func (view *dashboardJobDetailsView) focusTranscript() {
+func (view *jobViewState) focusTranscript(width int) {
 	for index := range view.sections {
 		if view.sections[index].Title == "Transcript" {
 			view.sections[index].Expanded = true
 			view.selected = index
+			view.ensureLayoutCache(max(20, width))
+			view.scroll = view.cache.headers[index]
 			return
 		}
 	}
@@ -122,7 +124,9 @@ func (inbox dashboardInbox) writeHint(b *strings.Builder, view dashboardCommandV
 	if inbox.selected < inbox.waiting {
 		keys = "↑↓ select   r reply   : command"
 	}
-	if width < utf8.RuneCountInString(keys) {
+	if width >= utf8.RuneCountInString(keys)+15 {
+		keys += "   Ctrl+F find"
+	} else if width < utf8.RuneCountInString(keys) {
 		keys = ": command  ↑↓ select"
 	}
 	var right string

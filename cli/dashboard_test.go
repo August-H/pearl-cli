@@ -92,7 +92,7 @@ func TestDashboardInvalidCommandNoticeIsShort(t *testing.T) {
 }
 
 func TestDashboardJobsViewNavigatesAndUsesDashboardBackLabel(t *testing.T) {
-	view := dashboardJobsView{open: true, bodyHeight: 5}
+	view := dashboardJobsView{jobsListState: jobsListState{bodyHeight: 5}}
 	dashboardApplyJobsViewAction(&view, "next", 10)
 	if view.selected != 1 {
 		t.Fatalf("next selected %d, want 1", view.selected)
@@ -125,7 +125,7 @@ func TestDashboardJobsViewNavigatesAndUsesDashboardBackLabel(t *testing.T) {
 }
 
 func TestDashboardJobDetailsActionsKeepExpandableView(t *testing.T) {
-	view := dashboardJobDetailsView{
+	view := jobViewState{
 		sections: []jobViewSection{
 			{Title: "Overview", Expanded: true},
 			{Title: "Transcript"},
@@ -133,16 +133,16 @@ func TestDashboardJobDetailsActionsKeepExpandableView(t *testing.T) {
 		bodyHeight: 5,
 		totalLines: 12,
 	}
-	dashboardApplyJobDetailsAction(&view, "next")
-	dashboardApplyJobDetailsAction(&view, "toggle")
+	view.handle(0, "next")
+	view.handle(0, "toggle")
 	if view.selected != 1 || !view.sections[1].Expanded || !view.keepSelected {
 		t.Fatalf("job details action state = %#v", view)
 	}
-	dashboardApplyJobDetailsAction(&view, "page_down")
+	view.handle(0, "page_down")
 	if view.scroll != 4 {
 		t.Fatalf("job details page down scroll = %d, want 4", view.scroll)
 	}
-	dashboardApplyJobDetailsAction(&view, "collapse_all")
+	view.handle(0, "collapse_all")
 	for _, section := range view.sections {
 		if section.Expanded {
 			t.Fatalf("collapse all left a section expanded: %#v", view.sections)
@@ -151,7 +151,7 @@ func TestDashboardJobDetailsActionsKeepExpandableView(t *testing.T) {
 }
 
 func TestDashboardJobsViewMouseNavigation(t *testing.T) {
-	view := dashboardJobsView{open: true, bodyHeight: 3}
+	view := dashboardJobsView{jobsListState: jobsListState{bodyHeight: 3}}
 	now := time.Date(2026, time.October, 10, 12, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
 		sequence string
@@ -181,7 +181,7 @@ func TestDashboardJobsViewMouseNavigation(t *testing.T) {
 }
 
 func TestDashboardJobsWheelBurstsCanReachEveryJob(t *testing.T) {
-	view := dashboardJobsView{open: true, bodyHeight: 3}
+	view := dashboardJobsView{jobsListState: jobsListState{bodyHeight: 3}}
 	now := time.Date(2026, time.October, 10, 12, 0, 0, 0, time.UTC)
 	for selected := 1; selected < 10; selected++ {
 		for _, delay := range []time.Duration{0, 3 * time.Millisecond, 10 * time.Millisecond, 25 * time.Millisecond} {
@@ -209,7 +209,7 @@ func TestDashboardJobsWheelBurstsCanReachEveryJob(t *testing.T) {
 }
 
 func TestDashboardJobsWheelDoesNotDelayKeyboardOrDirectionChanges(t *testing.T) {
-	view := dashboardJobsView{open: true, bodyHeight: 3}
+	view := dashboardJobsView{jobsListState: jobsListState{bodyHeight: 3}}
 	now := time.Date(2026, time.October, 10, 12, 0, 0, 0, time.UTC)
 	for index, test := range []struct {
 		action   string
@@ -1916,7 +1916,7 @@ func TestRenderDashboardWorkspaceEmptyAndWaitingInputHints(t *testing.T) {
 	idleWithHistory := renderDashboardState(idleJobs, now, 100, false, nil, "", "", 0, dashboardCommandView{
 		workspace: root,
 	})
-	if !strings.Contains(idleWithHistory, `1 pending · 2 finished — type "jobs" to browse or Space for commands`) {
+	if !strings.Contains(idleWithHistory, `1 pending · 2 finished — Ctrl+F find jobs · Space for commands`) {
 		t.Fatalf("idle summary hint missing:\n%s", idleWithHistory)
 	}
 	if strings.Contains(idleWithHistory, "pending-one") || strings.Contains(idleWithHistory, "done-one") {

@@ -41,6 +41,10 @@ pearl
 
 The Inbox puts jobs waiting for input first. Use ↑/↓ to select a job, `r` to reply to a waiting job, or Enter to open its transcript. Press Esc to go back.
 
+Press **Ctrl+F** with an empty command box to find jobs. In `jobs` or `archive`, press `/` to filter by ID, prompt, status, folder, workspace, or test result. Combine words to narrow the list, including jobs inside folders. Enter keeps the filter, then ↑/↓ and Enter open a result. Press `a` to switch between this workspace and all workspaces.
+
+In job details, press `/` to search, then Enter to include folded sections. Use `n` and `N` to jump between matching lines. Esc clears the search, then takes you back to your filtered list.
+
 Press `:` to focus the command box, then type a command without the `pearl` prefix. Use ↑/↓ on an empty command line for history. To type `run`, `retry`, or `respond` while a question is selected, press `:` first so `r` doesn't open the reply editor.
 
 Or run the same workflow directly from your shell:
