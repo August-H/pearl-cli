@@ -227,6 +227,10 @@ func (s *jobsListState) folder(name string) (store.Folder, bool) {
 }
 
 func (s *jobsListState) screen(width, height int, color bool) jobsListScreen {
+	return s.screenWithQuitLabel(width, height, color, "Esc exit")
+}
+
+func (s *jobsListState) screenWithQuitLabel(width, height int, color bool, quitLabel string) jobsListScreen {
 	height = max(8, height)
 	bodyHeight := height - 5
 	if len(s.entries) > 0 {
@@ -240,7 +244,6 @@ func (s *jobsListState) screen(width, height int, color bool) jobsListScreen {
 	} else {
 		s.selected, s.scroll = 0, 0
 	}
-	quitLabel := "Esc exit"
 	if s.filter != "" {
 		quitLabel = "Esc clear"
 	} else if s.openFolder != "" {

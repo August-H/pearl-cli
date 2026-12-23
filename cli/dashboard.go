@@ -351,32 +351,6 @@ func dashboardValidateCommand(text string, running bool) (parsed []string, notic
 	return parsed, dashboardNotice{}, false, true
 }
 
-type dashboardJobsView struct {
-	open           bool
-	archived       bool
-	showAll        bool
-	folder         string
-	entries        []jobsListEntry
-	selected       int
-	scroll         int
-	bodyHeight     int
-	confirmArchive bool
-	notice         string
-	wheel          listWheelNavigation
-}
-
-type dashboardJobDetailsView struct {
-	job             store.Job
-	sections        []jobViewSection
-	selected        int
-	scroll          int
-	bodyHeight      int
-	totalLines      int
-	headerPositions []int
-	returnToJobs    bool
-	keepSelected    bool
-}
-
 type dashboardAutonomousView struct {
 	sessionID string
 	screen    autonomousScreen
@@ -574,8 +548,8 @@ func dashboardLoop(
 	commandView := dashboardCommandView{}
 	var commandCancel context.CancelFunc
 	var commandWait sync.WaitGroup
-	jobsView := dashboardJobsView{}
-	var jobDetailsView *dashboardJobDetailsView
+	var jobsView *dashboardJobsView
+	var jobDetailsView *jobViewState
 	var autonomousView *dashboardAutonomousView
 	var autonomousFormView *autonomousForm
 	var modelView *modelPickerState
@@ -583,7 +557,6 @@ func dashboardLoop(
 	dashboardWorkspace := currentWorkspace()
 	var jobs []store.Job
 	var workspaceJobs []store.Job
-	var archivedJobs []store.Job
 	var loadErr error
 	var folders []store.Folder
 	findFolder := func(name string) (store.Folder, bool) {
@@ -596,21 +569,6 @@ func dashboardLoop(
 		}
 		return store.Folder{}, false
 	}
-	listEntries := func() []jobsListEntry {
-		if jobsView.entries != nil {
-			return jobsView.entries
-		}
-		workspace := dashboardWorkspace
-		if jobsView.showAll {
-			workspace = ""
-		}
-		if jobsView.archived {
-			jobsView.entries = buildJobsListEntries(archivedJobs, nil, workspace, "")
-		} else {
-			jobsView.entries = buildJobsListEntries(jobs, folders, workspace, jobsView.folder)
-		}
-		return jobsView.entries
-	}
 	draw := func(refreshJobs bool) {
 		renderLock.Lock()
 		defer renderLock.Unlock()
@@ -619,7 +577,7 @@ func dashboardLoop(
 			inputLock.Unlock()
 			return
 		}
-		archiveOpen := jobsView.open && jobsView.archived
+		archiveOpen := jobsView != nil && jobsView.archived
 		autonomousID := ""
 		if autonomousView != nil {
 			autonomousID = autonomousView.sessionID
@@ -662,15 +620,17 @@ func dashboardLoop(
 					scoped = filterJobsForWorkspace(loadedJobs, dashboardWorkspace)
 				}
 				inputLock.Lock()
-				jobsView.entries = nil
 				if !archiveOpen && foldersErr == nil {
 					folders = loadedFolders
 				}
-				if archiveOpen {
-					if loadedErr == nil {
-						archivedJobs = loadedJobs
+				if jobsView != nil && jobsView.archived == archiveOpen {
+					if loadedErr != nil {
+						jobsView.notice = "Refresh failed: " + dashboardText(loadedErr.Error())
+					} else {
+						jobsView.update(loadedJobs, folders)
 					}
-				} else {
+				}
+				if !archiveOpen {
 					if loadedErr == nil {
 						jobs = loadedJobs
 						workspaceJobs = scoped
@@ -688,11 +648,7 @@ func dashboardLoop(
 		width := readWidth()
 		height := dashboardHeight(input)
 		inputLock.Lock()
-		if !jobsView.open {
-			jobsView.entries = nil
-			archivedJobs = nil
-		}
-		wantMouse := modelView != nil || autonomousFormView != nil || jobsView.open ||
+		wantMouse := modelView != nil || autonomousFormView != nil || jobsView != nil ||
 			autonomousView != nil && autonomousView.screen.showReasoning ||
 			jobDetailsView == nil && autonomousView == nil && mouseScroll
 		if wantMouse != mouseEnabled {
@@ -728,85 +684,13 @@ func dashboardLoop(
 			return
 		}
 		if jobDetailsView != nil {
-			view := *jobDetailsView
-			screen := renderJobViewScreenWithQuitLabel(
-				view.job, view.sections, width, height,
-				view.selected, view.scroll, color, "Esc back",
-			)
-			if view.keepSelected && view.selected >= 0 &&
-				view.selected < len(screen.HeaderPositions) {
-				header := screen.HeaderPositions[view.selected]
-				prevScroll := view.scroll
-				if view.bodyHeight == 0 || header < view.scroll {
-					view.scroll = header
-				} else if header >= view.scroll+screen.BodyHeight {
-					view.scroll = header - screen.BodyHeight + 1
-				}
-				if view.scroll != prevScroll {
-					screen = renderJobViewScreenWithQuitLabel(
-						view.job, view.sections, width, height,
-						view.selected, view.scroll, color, "Esc back",
-					)
-				}
-			}
-			view.scroll = min(
-				max(0, view.scroll), max(0, screen.TotalLines-screen.BodyHeight),
-			)
-			view.bodyHeight = screen.BodyHeight
-			view.totalLines = screen.TotalLines
-			view.headerPositions = screen.HeaderPositions
-			view.keepSelected = false
-			*jobDetailsView = view
+			screen := jobDetailsView.screen(width, height, color)
 			inputLock.Unlock()
 			frameRenderer.writeTo(output, screen.Frame, width, height)
 			return
 		}
-		if jobsView.open {
-			visibleEntries := listEntries()
-			jobsShowAll := jobsView.showAll
-			openFolder := jobsView.folder
-			bodyHeight := max(3, height-5)
-			if len(visibleEntries) == 0 {
-				jobsView.selected, jobsView.scroll = 0, 0
-			} else {
-				jobsView.selected = min(max(0, jobsView.selected), len(visibleEntries)-1)
-				if jobsView.selected < jobsView.scroll {
-					jobsView.scroll = jobsView.selected
-				} else if jobsView.selected >= jobsView.scroll+bodyHeight {
-					jobsView.scroll = jobsView.selected - bodyHeight + 1
-				}
-				jobsView.scroll = min(
-					max(0, jobsView.scroll), max(0, len(visibleEntries)-bodyHeight),
-				)
-			}
-			footer := jobsListEntriesFooter(
-				visibleEntries, jobsView.selected, "Esc back", !jobsView.archived, openFolder,
-			)
-			if jobsView.confirmArchive && len(visibleEntries) > 0 && !visibleEntries[jobsView.selected].isFolder() {
-				footer = fmt.Sprintf(
-					"Archive %s? y confirm · n cancel",
-					jobViewText(visibleEntries[jobsView.selected].job.ID),
-				)
-			} else if jobsView.notice != "" {
-				footer = jobsView.notice + " · " + footer
-			}
-			title := "Pearl"
-			if jobsView.archived {
-				title = "Pearl archive"
-			}
-			if jobsShowAll {
-				title += " · all workspaces"
-			}
-			empty := ""
-			if openFolder != "" {
-				title += " · " + openFolder
-				empty = "No jobs in this folder yet. Press n to create one."
-			}
-			screen := renderJobsListEntriesScreen(
-				visibleEntries, width, height, jobsView.selected, jobsView.scroll, color,
-				jobsListView{title: title, footer: footer, empty: empty, showWorkspace: jobsShowAll},
-			)
-			jobsView.bodyHeight = screen.BodyHeight
+		if jobsView != nil {
+			screen := jobsView.screen(width, height, color)
 			inputLock.Unlock()
 			frameRenderer.writeTo(output, screen.Frame, width, height)
 			return
@@ -969,6 +853,8 @@ func dashboardLoop(
 					responseView.addText(pasted)
 				} else if autonomousFormView != nil {
 					autonomousFormView.addText(pasted)
+				} else if jobDetailsView != nil || jobsView != nil {
+					dashboardPasteSearch(jobDetailsView, jobsView, pasted)
 				} else if len(commandInput.text)+len(pasted) > dashboardDraftLimit {
 					notice = errorNotice("Draft exceeds 1 MB; paste was not added.")
 				} else {
@@ -1013,9 +899,9 @@ func dashboardLoop(
 					continue
 				}
 			case jobDetailsView != nil:
-				dashboardApplyJobDetailsAction(jobDetailsView, action)
-			case jobsView.open:
-				if !dashboardApplyJobsViewAction(&jobsView, action, len(listEntries())) {
+				jobDetailsView.handle(0, action)
+			case jobsView != nil:
+				if !dashboardApplyJobsViewAction(jobsView, action, len(jobsView.entries)) {
 					inputLock.Unlock()
 					continue
 				}
@@ -1044,7 +930,7 @@ func dashboardLoop(
 		if character == '\r' {
 			inputLock.Lock()
 			composing := responseView == nil && autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
-				!jobsView.open
+				jobsView == nil
 			continued := false
 			if composing {
 				if prefix, ok := composerContinueLine(commandInput.text[:commandInput.cursor]); ok {
@@ -1078,7 +964,7 @@ func dashboardLoop(
 				continue
 			}
 			composing := responseView == nil && autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
-				!jobsView.open
+				jobsView == nil
 			if composing && len(commandInput.text) < dashboardDraftLimit {
 				commandInput.insert("\n")
 				history.reset()
@@ -1230,52 +1116,20 @@ func dashboardLoop(
 			continue
 		}
 		if jobDetailsView != nil {
-			back := false
-			action := ""
-			switch character {
-			case 3, 4, escapeKey:
-				back = true
-			case '\r', '\n', ' ':
-				action = "toggle"
-			case '\t':
-				action = "next"
-			case 'j':
-				action = "scroll_down"
-			case 'k':
-				action = "scroll_up"
-			case 'a', 'A':
-				action = "expand_all"
-			case 'c', 'C':
-				action = "collapse_all"
-			case 'g':
-				action = "home"
-			case 'G':
-				action = "end"
-			}
-			if back {
-				returnToJobs := jobDetailsView.returnToJobs
+			if back, _ := jobDetailsView.handle(character, ""); back {
 				jobDetailsView = nil
-				if !returnToJobs {
-					jobsView.open = false
-				}
-			} else {
-				dashboardApplyJobDetailsAction(jobDetailsView, action)
 			}
 			inputLock.Unlock()
 			draw(false)
 			continue
 		}
-		if jobsView.open {
-			navigationEntries := listEntries()
+		if jobsView != nil {
 			if jobsView.confirmArchive {
 				archiveJobID := ""
 				switch character {
 				case '\r', '\n', 'y', 'Y':
-					if len(navigationEntries) > 0 {
-						jobsView.selected = min(max(0, jobsView.selected), len(navigationEntries)-1)
-						if entry := navigationEntries[jobsView.selected]; !entry.isFolder() {
-							archiveJobID = entry.job.ID
-						}
+					if entry, ok := jobsView.current(); ok && !entry.isFolder() {
+						archiveJobID = entry.job.ID
 					}
 					jobsView.confirmArchive = false
 				case 3, 4, 'n', 'N', escapeKey:
@@ -1304,46 +1158,31 @@ func dashboardLoop(
 			openJobID := ""
 			refreshAfterToggle := false
 			editFolder := ""
-			var selectedEntry *jobsListEntry
-			if len(navigationEntries) > 0 {
-				jobsView.selected = min(max(0, jobsView.selected), len(navigationEntries)-1)
-				selectedEntry = &navigationEntries[jobsView.selected]
-			}
+			selectedEntry, hasEntry := jobsView.current()
 			preload := func(command string) {
 				commandInput.set(command)
 				selectedSuggestion, notice = 0, dashboardNotice{}
-				jobsView.open, jobsView.folder = false, ""
+				jobsView = nil
+			}
+			if jobsView.filtering || character == '/' || character == escapeKey || character == 3 || character == 4 {
+				if _, done, _ := jobsView.handle(character, "", time.Now()); done {
+					jobsView = nil
+				}
+				inputLock.Unlock()
+				draw(false)
+				continue
 			}
 			switch character {
-			case escapeKey:
-				if jobsView.folder == "" {
-					jobsView.open = false
-					break
-				}
-				closed := jobsView.folder
-				jobsView.folder, jobsView.notice = "", ""
-				jobsView.selected, jobsView.scroll = 0, 0
-				jobsView.entries = nil
-				for index, entry := range listEntries() {
-					if entry.isFolder() && entry.folder.Name == closed {
-						jobsView.selected = index
-					}
-				}
-			case 3, 4:
-				jobsView.open, jobsView.folder = false, ""
 			case 'a', 'A':
-				jobsView.showAll = !jobsView.showAll
-				jobsView.entries = nil
-				jobsView.selected, jobsView.scroll = 0, 0
-				jobsView.notice = ""
+				jobsView.toggleWorkspace(dashboardWorkspace)
 				refreshAfterToggle = true
 			case 'd', 'D':
-				if !jobsView.archived && selectedEntry != nil && !selectedEntry.isFolder() {
+				if !jobsView.archived && hasEntry && !selectedEntry.isFolder() {
 					jobsView.confirmArchive = true
 					jobsView.notice = ""
 				}
 			case ' ':
-				if jobsView.archived || selectedEntry == nil {
+				if jobsView.archived || !hasEntry {
 					break
 				}
 				if selectedEntry.isFolder() {
@@ -1352,19 +1191,19 @@ func dashboardLoop(
 					preload(command)
 				}
 			case 'n':
-				if !jobsView.archived && jobsView.folder != "" {
-					preload(jobsListFolderJobCommand(jobsView.folder))
+				if !jobsView.archived && jobsView.openFolder != "" {
+					preload(jobsListFolderJobCommand(jobsView.openFolder))
 				}
 			case 'f':
-				if !jobsView.archived && jobsView.folder == "" {
+				if !jobsView.archived && jobsView.openFolder == "" {
 					preload("folder create ")
 				}
 			case 'e', 'E':
 				if jobsView.archived {
 					break
 				}
-				editFolder = jobsView.folder
-				if editFolder == "" && selectedEntry != nil && selectedEntry.isFolder() {
+				editFolder = jobsView.openFolder
+				if editFolder == "" && hasEntry && selectedEntry.isFolder() {
 					editFolder = selectedEntry.folder.Name
 				}
 				if editFolder == "" {
@@ -1372,25 +1211,9 @@ func dashboardLoop(
 				} else {
 					jobsView.notice = "Choose a new directory for " + editFolder + " in the picker"
 				}
-			case '\r', '\n':
-				if selectedEntry == nil {
-					break
-				}
-				if selectedEntry.isFolder() {
-					jobsView.folder = selectedEntry.folder.Name
-					jobsView.entries = nil
-					jobsView.selected, jobsView.scroll, jobsView.notice = 0, 0, ""
-				} else {
-					openJobID = selectedEntry.job.ID
-				}
-			case '\t', 'j':
-				dashboardApplyJobsViewAction(&jobsView, "next", len(navigationEntries))
-			case 'k':
-				dashboardApplyJobsViewAction(&jobsView, "previous", len(navigationEntries))
-			case 'g':
-				dashboardApplyJobsViewAction(&jobsView, "home", len(navigationEntries))
-			case 'G':
-				dashboardApplyJobsViewAction(&jobsView, "end", len(navigationEntries))
+			case '\r', '\n', '\t', 'j', 'k', 'g', 'G':
+				result, _, _ := jobsView.handle(character, "", time.Now())
+				openJobID = result.JobID
 			}
 			inputLock.Unlock()
 			if editFolder != "" {
@@ -1428,13 +1251,9 @@ func dashboardLoop(
 				cancel()
 				inputLock.Lock()
 				if detailsErr != nil {
-					jobsView.open = false
-					notice = errorNotice("Jobs: " + detailsErr.Error())
+					jobsView.notice = "View failed: " + dashboardText(detailsErr.Error())
 				} else {
-					jobDetailsView = &dashboardJobDetailsView{
-						job: details.Job, sections: sections,
-						returnToJobs: true, keepSelected: true,
-					}
+					jobDetailsView = newJobViewState(details.Job, sections, "Esc back")
 				}
 				inputLock.Unlock()
 			}
@@ -1516,8 +1335,14 @@ func dashboardLoop(
 			commandInput.move("home", 1)
 		case 2:
 			commandInput.move("collapse", 1)
-		case 6:
-			commandInput.move("expand", 1)
+		case 6: // Ctrl+F finds jobs when there is no draft to move through.
+			if commandInput.text == "" && !commandView.running {
+				jobsView = newDashboardJobsView(dashboardWorkspace, false, false)
+				jobsView.filtering = true
+				jobsView.update(jobs, folders)
+			} else {
+				commandInput.move("expand", 1)
+			}
 		case 8, 127:
 			commandInput.backspace()
 			selectedSuggestion = 0
@@ -1639,25 +1464,17 @@ func dashboardLoop(
 				commandInput.set("")
 				selectedSuggestion = 0
 				commandView.commandMode = false
-				jobsView = dashboardJobsView{open: true, archived: true, showAll: showAll}
+				jobsView = newDashboardJobsView(dashboardWorkspace, true, showAll)
 				inputLock.Unlock()
 				draw(true)
 				continue
 			case "jobs":
 				switch {
-				case len(parsed) == 1:
+				case len(parsed) <= 2:
 					commandInput.set("")
 					selectedSuggestion = 0
 					commandView.commandMode = false
-					jobsView = dashboardJobsView{open: true}
-					inputLock.Unlock()
-					draw(true)
-					continue
-				case len(parsed) == 2 && (parsed[1] == "--all" || parsed[1] == "-a"):
-					commandInput.set("")
-					selectedSuggestion = 0
-					commandView.commandMode = false
-					jobsView = dashboardJobsView{open: true, showAll: true}
+					jobsView = newDashboardJobsView(dashboardWorkspace, false, len(parsed) == 2)
 					inputLock.Unlock()
 					draw(true)
 					continue
@@ -1675,12 +1492,9 @@ func dashboardLoop(
 					if detailsErr != nil {
 						notice = errorNotice("Jobs: " + detailsErr.Error())
 					} else {
-						jobsView.open = false
-						jobDetailsView = &dashboardJobDetailsView{
-							job: details.Job, sections: sections, keepSelected: true,
-						}
+						jobDetailsView = newJobViewState(details.Job, sections, "Esc back")
 						if shortcut != nil {
-							jobDetailsView.focusTranscript()
+							jobDetailsView.focusTranscript(readWidth())
 						}
 					}
 					inputLock.Unlock()
@@ -1949,7 +1763,7 @@ func dashboardApplyJobsViewActionAt(
 	jobCount int,
 	now time.Time,
 ) bool {
-	if view != nil && view.confirmArchive && (action == "scroll_up" || action == "scroll_down") {
+	if view != nil && view.confirmArchive {
 		return false
 	}
 	if view == nil || jobCount <= 0 {
@@ -1980,59 +1794,6 @@ func dashboardApplyJobsViewActionAt(
 	view.confirmArchive = false
 	view.notice = ""
 	return true
-}
-
-func dashboardApplyJobDetailsAction(
-	view *dashboardJobDetailsView,
-	action string,
-) {
-	if view == nil || len(view.sections) == 0 {
-		return
-	}
-	switch action {
-	case "previous":
-		view.selected = max(0, view.selected-1)
-		view.keepSelected = true
-	case "next":
-		view.selected = min(len(view.sections)-1, view.selected+1)
-		view.keepSelected = true
-	case "toggle":
-		view.sections[view.selected].Expanded = !view.sections[view.selected].Expanded
-		view.keepSelected = true
-	case "expand":
-		view.sections[view.selected].Expanded = true
-		view.keepSelected = true
-	case "collapse":
-		view.sections[view.selected].Expanded = false
-		view.keepSelected = true
-	case "expand_all":
-		for index := range view.sections {
-			view.sections[index].Expanded = true
-		}
-		view.keepSelected = true
-	case "collapse_all":
-		for index := range view.sections {
-			view.sections[index].Expanded = false
-		}
-		view.keepSelected = true
-	case "scroll_up":
-		view.scroll--
-	case "scroll_down":
-		view.scroll++
-	case "page_up":
-		view.scroll -= max(1, view.bodyHeight-1)
-	case "page_down":
-		view.scroll += max(1, view.bodyHeight-1)
-	case "home":
-		view.scroll = 0
-	case "end":
-		view.scroll = max(0, view.totalLines-view.bodyHeight)
-	default:
-		return
-	}
-	view.scroll = min(
-		max(0, view.scroll), max(0, view.totalLines-view.bodyHeight),
-	)
 }
 
 func dashboardNeedsInteractiveTerminal(arguments []string) bool {
@@ -3123,7 +2884,7 @@ func renderDashboardEmpty(jobs []store.Job, now time.Time, width int, color bool
 				if finishedCount > 0 {
 					counts = append(counts, fmt.Sprintf("%d finished", finishedCount))
 				}
-				hint = fmt.Sprintf("%s — type \"jobs\" to browse or Space for commands", strings.Join(counts, " · "))
+				hint = fmt.Sprintf("%s — Ctrl+F find jobs · Space for commands", strings.Join(counts, " · "))
 			} else {
 				hint = `Try "job <prompt>", "autonomous", "model", or press Space for all commands`
 			}
