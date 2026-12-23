@@ -124,7 +124,9 @@ func (inbox dashboardInbox) writeHint(b *strings.Builder, view dashboardCommandV
 	if inbox.selected < inbox.waiting {
 		keys = "↑↓ select   r reply   : command"
 	}
-	if width >= utf8.RuneCountInString(keys)+15 {
+	if width >= utf8.RuneCountInString(keys)+28 {
+		keys += "   Ctrl+F find   Ctrl+N new"
+	} else if width >= utf8.RuneCountInString(keys)+15 {
 		keys += "   Ctrl+F find"
 	} else if width < utf8.RuneCountInString(keys) {
 		keys = ": command  ↑↓ select"

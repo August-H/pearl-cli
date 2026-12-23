@@ -552,6 +552,7 @@ func dashboardLoop(
 	var jobDetailsView *jobViewState
 	var autonomousView *dashboardAutonomousView
 	var autonomousFormView *autonomousForm
+	var jobForm *dashboardJobForm
 	var modelView *modelPickerState
 	var responseView *responseEditor
 	dashboardWorkspace := currentWorkspace()
@@ -658,6 +659,12 @@ func dashboardLoop(
 				fmt.Fprint(output, jobsListMouseDisable)
 			}
 			mouseEnabled = wantMouse
+		}
+		if jobForm != nil {
+			frame := jobForm.render(width, height, color)
+			inputLock.Unlock()
+			frameRenderer.writeTo(output, frame, width, height)
+			return
 		}
 		if autonomousFormView != nil {
 			frame := autonomousFormView.render(width, height, color)
@@ -844,11 +851,15 @@ func dashboardLoop(
 				pasted, pasteErr := readComposerPaste(reader)
 				inputLock.Lock()
 				if pasteErr != nil {
-					if responseView != nil {
+					if jobForm != nil {
+						jobForm.notice = pasteErr.Error()
+					} else if responseView != nil {
 						responseView.notice = pasteErr.Error()
 					} else {
 						notice = errorNotice(pasteErr.Error())
 					}
+				} else if jobForm != nil {
+					jobForm.addText(pasted)
 				} else if responseView != nil {
 					responseView.addText(pasted)
 				} else if autonomousFormView != nil {
@@ -881,6 +892,8 @@ func dashboardLoop(
 			escapeSequence = ""
 			inputLock.Lock()
 			switch {
+			case jobForm != nil:
+				jobForm.applyAction(action)
 			case responseView != nil:
 				responseView.applyAction(action, readWidth())
 			case autonomousFormView != nil:
@@ -927,6 +940,45 @@ func dashboardLoop(
 			escapeSequence = "\x1b"
 			continue
 		}
+		inputLock.Lock()
+		if jobForm != nil {
+			refreshJobs := false
+			switch result := jobForm.handleKey(character); result {
+			case dashboardJobCancelled:
+				jobForm = nil
+			case dashboardJobSave, dashboardJobRun:
+				request, err := jobForm.request(result == dashboardJobRun)
+				if err != nil {
+					jobForm.notice = err.Error()
+					break
+				}
+				jobForm.notice = "Saving job…"
+				inputLock.Unlock()
+				draw(false)
+				requestContext, cancel := context.WithTimeout(sessionContext, 5*time.Second)
+				id, resultNotice := request.submit(requestContext, client)
+				cancel()
+				inputLock.Lock()
+				if id == "" {
+					jobForm.notice = resultNotice.text
+					break
+				}
+				jobForm = nil
+				refreshJobs = true
+				if jobsView != nil {
+					jobsView.notice = resultNotice.text
+				} else {
+					notice = resultNotice
+					if request.run && notice.level == noticeSuccess {
+						inboxSelection = id
+					}
+				}
+			}
+			inputLock.Unlock()
+			draw(refreshJobs)
+			continue
+		}
+		inputLock.Unlock()
 		if character == '\r' {
 			inputLock.Lock()
 			composing := responseView == nil && autonomousFormView == nil && modelView == nil && autonomousView == nil && jobDetailsView == nil &&
@@ -1173,6 +1225,20 @@ func dashboardLoop(
 				continue
 			}
 			switch character {
+			case 14: // Ctrl+N
+				if !jobsView.archived {
+					jobForm = newDashboardJobForm(dashboardWorkspace, folders)
+					name := jobsView.openFolder
+					if hasEntry && selectedEntry.isFolder() {
+						name = selectedEntry.folder.Name
+					}
+					for i, folder := range folders {
+						if folder.Name == name {
+							jobForm.target = i + 1
+							break
+						}
+					}
+				}
 			case 'a', 'A':
 				jobsView.toggleWorkspace(dashboardWorkspace)
 				refreshAfterToggle = true
@@ -1258,6 +1324,12 @@ func dashboardLoop(
 				inputLock.Unlock()
 			}
 			draw(refreshAfterToggle)
+			continue
+		}
+		if character == 14 { // Ctrl+N leaves the underlying draft and history untouched.
+			jobForm = newDashboardJobForm(dashboardWorkspace, folders)
+			inputLock.Unlock()
+			draw(false)
 			continue
 		}
 		if character == escapeKey {
@@ -1375,6 +1447,15 @@ func dashboardLoop(
 					continue
 				}
 				history.add(commandInput.text)
+			}
+			if parsed[0] == "job" && len(parsed) == 1 {
+				jobForm = newDashboardJobForm(dashboardWorkspace, folders)
+				commandInput.set("")
+				selectedSuggestion = 0
+				commandView.commandMode = false
+				inputLock.Unlock()
+				draw(false)
+				continue
 			}
 			if parsed[0] == "respond" {
 				inputLock.Unlock()
@@ -2884,9 +2965,9 @@ func renderDashboardEmpty(jobs []store.Job, now time.Time, width int, color bool
 				if finishedCount > 0 {
 					counts = append(counts, fmt.Sprintf("%d finished", finishedCount))
 				}
-				hint = fmt.Sprintf("%s — Ctrl+F find jobs · Space for commands", strings.Join(counts, " · "))
+				hint = fmt.Sprintf("%s — Ctrl+F find jobs · Ctrl+N new job", strings.Join(counts, " · "))
 			} else {
-				hint = `Try "job <prompt>", "autonomous", "model", or press Space for all commands`
+				hint = `Ctrl+N new job · Space for commands · Try "autonomous" or "model"`
 			}
 			fmt.Fprintln(&frame, dashboardPaint(
 				color, ansiDim, dashboardTruncate(hint, width),
