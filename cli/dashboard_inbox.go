@@ -124,12 +124,14 @@ func (inbox dashboardInbox) writeHint(b *strings.Builder, view dashboardCommandV
 	if inbox.selected < inbox.waiting {
 		keys = "↑↓ select   r reply   : command"
 	}
-	if width >= utf8.RuneCountInString(keys)+28 {
-		keys += "   Ctrl+F find   Ctrl+N new"
-	} else if width >= utf8.RuneCountInString(keys)+15 {
-		keys += "   Ctrl+F find"
-	} else if width < utf8.RuneCountInString(keys) {
+	if width < utf8.RuneCountInString(keys) {
 		keys = ": command  ↑↓ select"
+	}
+	for _, hint := range []string{"Ctrl+F find", "Ctrl+N new", "Ctrl+P commands", "Ctrl+R history"} {
+		if utf8.RuneCountInString(keys)+3+len(hint) > width {
+			break
+		}
+		keys += "   " + hint
 	}
 	var right string
 	hLabel := ""

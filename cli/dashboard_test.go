@@ -1899,7 +1899,7 @@ func TestRenderDashboardWorkspaceEmptyAndWaitingInputHints(t *testing.T) {
 	})
 	for _, want := range []string{
 		"No active jobs. Pearl is waiting for work.",
-		`Ctrl+N new job · Space for commands · Try "autonomous" or "model"`,
+		`Ctrl+N new job · Ctrl+P commands · Ctrl+R history`,
 		"Workspace: " + displayJobDirectory(root),
 	} {
 		if !strings.Contains(firstRun, want) {
@@ -1916,7 +1916,7 @@ func TestRenderDashboardWorkspaceEmptyAndWaitingInputHints(t *testing.T) {
 	idleWithHistory := renderDashboardState(idleJobs, now, 100, false, nil, "", "", 0, dashboardCommandView{
 		workspace: root,
 	})
-	if !strings.Contains(idleWithHistory, `1 pending · 2 finished — Ctrl+F find jobs · Ctrl+N new job`) {
+	if !strings.Contains(idleWithHistory, `1 pending · 2 finished — Ctrl+F find jobs · Ctrl+N new job · Ctrl+P commands`) {
 		t.Fatalf("idle summary hint missing:\n%s", idleWithHistory)
 	}
 	if strings.Contains(idleWithHistory, "pending-one") || strings.Contains(idleWithHistory, "done-one") {

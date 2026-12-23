@@ -553,6 +553,7 @@ func dashboardLoop(
 	var autonomousView *dashboardAutonomousView
 	var autonomousFormView *autonomousForm
 	var jobForm *dashboardJobForm
+	var palette *dashboardPalette
 	var modelView *modelPickerState
 	var responseView *responseEditor
 	dashboardWorkspace := currentWorkspace()
@@ -649,7 +650,7 @@ func dashboardLoop(
 		width := readWidth()
 		height := dashboardHeight(input)
 		inputLock.Lock()
-		wantMouse := modelView != nil || autonomousFormView != nil || jobsView != nil ||
+		wantMouse := palette != nil || modelView != nil || autonomousFormView != nil || jobsView != nil ||
 			autonomousView != nil && autonomousView.screen.showReasoning ||
 			jobDetailsView == nil && autonomousView == nil && mouseScroll
 		if wantMouse != mouseEnabled {
@@ -659,6 +660,12 @@ func dashboardLoop(
 				fmt.Fprint(output, jobsListMouseDisable)
 			}
 			mouseEnabled = wantMouse
+		}
+		if palette != nil {
+			frame := palette.render(width, height, color)
+			inputLock.Unlock()
+			frameRenderer.writeTo(output, frame, width, height)
+			return
 		}
 		if jobForm != nil {
 			frame := jobForm.render(width, height, color)
@@ -851,13 +858,17 @@ func dashboardLoop(
 				pasted, pasteErr := readComposerPaste(reader)
 				inputLock.Lock()
 				if pasteErr != nil {
-					if jobForm != nil {
+					if palette != nil {
+						palette.notice = pasteErr.Error()
+					} else if jobForm != nil {
 						jobForm.notice = pasteErr.Error()
 					} else if responseView != nil {
 						responseView.notice = pasteErr.Error()
 					} else {
 						notice = errorNotice(pasteErr.Error())
 					}
+				} else if palette != nil {
+					palette.addText(pasted)
 				} else if jobForm != nil {
 					jobForm.addText(pasted)
 				} else if responseView != nil {
@@ -892,6 +903,8 @@ func dashboardLoop(
 			escapeSequence = ""
 			inputLock.Lock()
 			switch {
+			case palette != nil:
+				palette.applyAction(action)
 			case jobForm != nil:
 				jobForm.applyAction(action)
 			case responseView != nil:
@@ -941,6 +954,21 @@ func dashboardLoop(
 			continue
 		}
 		inputLock.Lock()
+		if palette != nil {
+			if command, done := palette.handleKey(character); done {
+				palette = nil
+				if command != "" {
+					commandInput.set(command)
+					history.reset()
+					commandView.commandMode = true
+					selectedSuggestion = 0
+					notice = dashboardNotice{}
+				}
+			}
+			inputLock.Unlock()
+			draw(false)
+			continue
+		}
 		if jobForm != nil {
 			refreshJobs := false
 			switch result := jobForm.handleKey(character); result {
@@ -1324,6 +1352,16 @@ func dashboardLoop(
 				inputLock.Unlock()
 			}
 			draw(refreshAfterToggle)
+			continue
+		}
+		if character == 16 || character == 18 { // Ctrl+P commands, Ctrl+R history
+			var contextInbox dashboardInbox
+			if inbox.focused(commandView, commandInput.text) {
+				contextInbox = inbox
+			}
+			palette = newDashboardPalette(character == 18, history, contextInbox)
+			inputLock.Unlock()
+			draw(false)
 			continue
 		}
 		if character == 14 { // Ctrl+N leaves the underlying draft and history untouched.
@@ -2965,9 +3003,9 @@ func renderDashboardEmpty(jobs []store.Job, now time.Time, width int, color bool
 				if finishedCount > 0 {
 					counts = append(counts, fmt.Sprintf("%d finished", finishedCount))
 				}
-				hint = fmt.Sprintf("%s — Ctrl+F find jobs · Ctrl+N new job", strings.Join(counts, " · "))
+				hint = fmt.Sprintf("%s — Ctrl+F find jobs · Ctrl+N new job · Ctrl+P commands", strings.Join(counts, " · "))
 			} else {
-				hint = `Ctrl+N new job · Space for commands · Try "autonomous" or "model"`
+				hint = `Ctrl+N new job · Ctrl+P commands · Ctrl+R history`
 			}
 			fmt.Fprintln(&frame, dashboardPaint(
 				color, ansiDim, dashboardTruncate(hint, width),
@@ -3471,7 +3509,7 @@ func renderDashboardComposerWithView(
 	if view.running {
 		leftHint = "  Ctrl-C to cancel the running command"
 	} else if view.recalling {
-		leftHint = "  ↑/↓ history · Enter to run · type to edit"
+		leftHint = "  ↑/↓ history · Enter to run · type to edit · Ctrl+R search"
 	} else if len(suggestions) > 0 {
 		leftHint = fmt.Sprintf(
 			"  ↑/↓ choose %d/%d · Tab to fill · Enter to run · Ctrl-C exit",
@@ -3479,7 +3517,7 @@ func renderDashboardComposerWithView(
 			len(suggestions),
 		)
 	} else if view.commandMode || view.hasOutput() {
-		leftHint = "  Esc inbox · ↑/↓ history"
+		leftHint = "  Esc inbox · ↑/↓ history · Ctrl+P commands · Ctrl+R search history"
 	}
 	if leftHint != "" {
 		if color {

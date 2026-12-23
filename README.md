@@ -47,6 +47,8 @@ Press **Ctrl+F** with an empty command box to find jobs. In `jobs` or `archive`,
 
 In job details, press `/` to search, then Enter to include folded sections. Use `n` and `N` to jump between matching lines. Esc clears the search, then takes you back to your filtered list.
 
+Press **Ctrl+P** to search commands and descriptions, or **Ctrl+R** to search commands you’ve sent this session. Tab switches between them. The command picker includes shortcuts for the selected Inbox job. Enter loads the selection into the command box for editing. Press Enter again to run it, or Esc inside the picker to keep your original draft.
+
 Press `:` to focus the command box, then type a command without the `pearl` prefix. Use ↑/↓ on an empty command line for history. To type `run`, `retry`, or `respond` while a question is selected, press `:` first so `r` doesn't open the reply editor.
 
 Or run the same workflow directly from your shell:
