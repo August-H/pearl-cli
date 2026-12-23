@@ -41,6 +41,8 @@ pearl
 
 The Inbox puts jobs waiting for input first. Use ↑/↓ to select a job, `r` to reply to a waiting job, or Enter to open its transcript. Press Esc to go back.
 
+Press **Ctrl+N** or type `job` to open the New job form. Write a prompt (Ctrl+J adds a line), optionally name the job, then choose a saved folder or the current workspace. Tab moves between fields. Use ←/→ to choose **Save pending** or **Run in background**, then Enter to confirm. Ctrl+N also works on the Jobs board and selects the open or highlighted folder.
+
 Press **Ctrl+F** with an empty command box to find jobs. In `jobs` or `archive`, press `/` to filter by ID, prompt, status, folder, workspace, or test result. Combine words to narrow the list, including jobs inside folders. Enter keeps the filter, then ↑/↓ and Enter open a result. Press `a` to switch between this workspace and all workspaces.
 
 In job details, press `/` to search, then Enter to include folded sections. Use `n` and `N` to jump between matching lines. Esc clears the search, then takes you back to your filtered list.
